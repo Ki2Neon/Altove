@@ -21,7 +21,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          $wixTools = Join-Path $env:RUNNER_TEMP 'altove-wix'
+          dotnet tool install wix --version 6.0.2 --tool-path $wixTools --allow-roll-forward
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $wixTools -Encoding utf8
+
       - name: Build and package Windows x64
+        id: package
         shell: pwsh
         env:
           ALTOVE_BUILD_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
@@ -32,12 +41,33 @@ jobs:
             $label = $env:GITHUB_SHA.Substring(0, 12)
           }
           & ./.github/scripts/build-windows.ps1 -Label $label
+          & ./.github/scripts/build-installer.ps1 -Label $label
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "label=$label" -Encoding utf8
+
+      - name: Check installer upgrade and uninstall
+        shell: pwsh
+        env:
+          ALTOVE_PACKAGE_LABEL: ${{ steps.package.outputs.label }}
+        run: |
+          & ./.github/scripts/build-installer.ps1 -Label upgrade-fixture -ProductVersion 0.0.0 -OutputDirectory target/installer-test/fixture
+          & ./.github/scripts/test-installer.ps1 `
+            -MsiPath target/installer-test/fixture/Altove-upgrade-fixture-windows-x64.msi `
+            -UpgradeMsiPath "target/ci-dist/Altove-${env:ALTOVE_PACKAGE_LABEL}-windows-x64.msi" `
+            -ExpectedExecutable target/ci-windows/x86_64-pc-windows-msvc/release/altove.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: Altove-installer-logs
+          path: target/installer-test/*.log
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Altove-windows-x64
           path: |
             target/ci-dist/*.zip
+            target/ci-dist/*.msi
             target/ci-dist/*.sha256
           if-no-files-found: error
 
@@ -68,9 +98,10 @@ jobs:
             exit 1
           fi
           archive="Altove-${RELEASE_TAG}-windows-x64.zip"
-          sha256sum --check "$archive.sha256"
+          installer="Altove-${RELEASE_TAG}-windows-x64.msi"
+          sha256sum --check "$archive.sha256" "$installer.sha256"
           args=(--verify-tag --generate-notes)
           if [[ "$RELEASE_TAG" == *-* ]]; then
             args+=(--prerelease)
           fi
-          gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" "${args[@]}"
+          gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" "$installer" "$installer.sha256" "${args[@]}"

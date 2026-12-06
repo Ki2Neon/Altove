@@ -1,0 +1,80 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Altove"
+           Manufacturer="Ki2Neon"
+           Version="$(ProductVersion)"
+           UpgradeCode="{3B270C42-C114-4AFC-ABA9-F6E0B6D17334}"
+           Scope="perUser">
+    <SummaryInformation Description="Altove $(DisplayVersion) for Windows x64" />
+    <MediaTemplate EmbedCab="yes" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Altove is already installed."
+                  Schedule="afterInstallInitialize" />
+
+    <Property Id="LIMITUI" Value="1" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Ki2Neon/Altove" />
+    <Property Id="ARPCOMMENTS" Value="Altove $(DisplayVersion)" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="ALTOVE_WINDOWS_BUILD">
+      <RegistrySearch Id="ReadWindowsBuild"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber"
+                      Type="raw" />
+    </Property>
+    <Launch Condition="Installed OR (VersionNT64 AND ALTOVE_WINDOWS_BUILD &gt;= 22000)"
+            Message="Altove requires Windows 11 (x64)." />
+
+    <Property Id="ALTOVE_PREVIOUS_INSTALLFOLDER">
+      <RegistrySearch Id="ReadAltoveInstallFolder"
+                      Root="HKCU"
+                      Key="Software\Altove\Installer"
+                      Name="InstallFolder"
+                      Type="raw" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER"
+                 Action="UsePreviousAltoveFolder"
+                 Value="[ALTOVE_PREVIOUS_INSTALLFOLDER]"
+                 Before="CostFinalize"
+                 Condition="ALTOVE_PREVIOUS_INSTALLFOLDER AND NOT INSTALLFOLDER" />
+    <SetProperty Id="INSTALLFOLDER"
+                 Action="UseDefaultAltoveFolder"
+                 Value="[LocalAppDataFolder]Programs\Altove"
+                 Before="CostFinalize"
+                 Condition="NOT ALTOVE_PREVIOUS_INSTALLFOLDER AND NOT INSTALLFOLDER" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Altove">
+        <Component Id="AltoveApp" Guid="{7940A852-E902-4D1E-B576-9512111B50E1}">
+          <File Id="AltoveExe" Name="altove.exe" Source="$(AppExe)" KeyPath="yes" />
+          <RemoveFolder Id="RemoveAltoveInstallFolder" On="uninstall" />
+        </Component>
+        <Component Id="AltoveNotice" Guid="{E92CE73C-684A-4217-BF19-5CF0FB6EDD2B}">
+          <File Id="MaterialNotice" Name="material-symbols-LICENSE.txt"
+                Source="$(NoticeFile)" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="AltoveStartMenu" Guid="{9F4957D8-E551-4A89-8375-869AB336AB68}">
+        <Shortcut Id="AltoveStartMenuShortcut"
+                  Name="Altove"
+                  Target="[INSTALLFOLDER]altove.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\Altove\Installer"
+                       Name="InstallFolder"
+                       Type="string"
+                       Value="[INSTALLFOLDER]"
+                       KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Altove" Title="Altove">
+      <ComponentRef Id="AltoveApp" />
+      <ComponentRef Id="AltoveNotice" />
+      <ComponentRef Id="AltoveStartMenu" />
+    </Feature>
+  </Package>
+</Wix>
