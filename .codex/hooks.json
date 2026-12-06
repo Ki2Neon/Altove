@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "& (Join-Path (git rev-parse --show-toplevel) '.codex/hooks/auto-commit.ps1')",
+            "timeout": 120,
+            "statusMessage": "Saving uncommitted Altove changes"
+          }
+        ]
+      }
+    ]
+  }
+}
