@@ -13,6 +13,17 @@ using Microsoft.Win32.SafeHandles;
 namespace Altove.UiTests;
 
 public readonly record struct WindowClient(int Width, int Height, uint Dpi);
+public readonly record struct WindowBounds(int X, int Y, int Width, int Height);
+
+public enum WindowHit
+{
+    Client = 1,
+    Caption = 2,
+    Minimize = 8,
+    Maximize = 9,
+    Top = 12,
+    Close = 20,
+}
 
 // One disposable fixture per PowerShell worker. The job also owns Altove's native menu helper.
 public sealed class PrivateDesktop : IDisposable
@@ -192,20 +203,94 @@ public sealed class PrivateDesktop : IDisposable
         Post(window, right ? 0x0205u : 0x0202u, 0, point);
     }
 
+    public WindowBounds Bounds(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        return WithPhysicalCoordinates(() =>
+        {
+            if (!GetWindowRect(window, out var rect))
+                throw LastError("GetWindowRect");
+            return new WindowBounds(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
+        });
+    }
+
+    public void DragRight(IntPtr window, int clientX, int clientY, int offsetX, int offsetY)
+    {
+        RequireClientPoint(window, clientX, clientY);
+        RequireClientPoint(window, clientX + offsetX, clientY + offsetY);
+        int start = PackedPoint(clientX, clientY);
+        int end = PackedPoint(clientX + offsetX, clientY + offsetY);
+        Send(window, 0x0204, start, 2); // WM_RBUTTONDOWN, MK_RBUTTON
+        try
+        {
+            Send(window, 0x0200, end, 2); // WM_MOUSEMOVE, MK_RBUTTON
+        }
+        finally
+        {
+            // The pointer ends at the same client coordinates if the window moves with it.
+            Send(window, 0x0205, start); // WM_RBUTTONUP
+        }
+    }
+
+    public int TopFrameHeight(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        return WithPhysicalCoordinates(() =>
+        {
+            if (!GetWindowRect(window, out var rect))
+                throw LastError("GetWindowRect");
+            var clientOrigin = new Point();
+            if (!ClientToScreen(window, ref clientOrigin))
+                throw LastError("ClientToScreen");
+            return clientOrigin.Y - rect.Top;
+        });
+    }
+
+    public WindowHit HitTest(IntPtr window, int clientX, int clientY, bool primeMouse = true)
+    {
+        RequireClientPoint(window, clientX, clientY);
+        if (primeMouse)
+        {
+            // GPUI 0.2.2 uses the last mouse position for its window control hitboxes.
+            Send(window, 0x0200, PackedPoint(clientX, clientY)); // WM_MOUSEMOVE
+        }
+        return (WindowHit)Send(window, 0x0084, PackedScreenPoint(window, clientX, clientY)); // WM_NCHITTEST
+    }
+
+    public void ClickNonClient(IntPtr window, int clientX, int clientY, WindowHit hit, bool doubleClick = false)
+    {
+        RequireClientPoint(window, clientX, clientY);
+        int point = PackedScreenPoint(window, clientX, clientY);
+        Post(window, doubleClick ? 0x00a3u : 0x00a1u, (uint)hit, point);
+        Post(window, 0x00a2, (uint)hit, point); // WM_NCLBUTTONUP
+    }
+
+    public bool IsMaximized(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        return IsZoomed(window);
+    }
+
+    public bool IsMinimized(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        return IsIconic(window);
+    }
+
+    public void Restore(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        Post(window, 0x0112, 0xf120, 0); // WM_SYSCOMMAND / SC_RESTORE
+    }
+
     public void Wheel(IntPtr window, int clientX, int clientY, int delta, bool horizontal = false)
     {
         RequireClientPoint(window, clientX, clientY);
         if (delta is < short.MinValue or > short.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(delta));
-        Point screen = WithPhysicalCoordinates(() =>
-        {
-            var point = new Point { X = clientX, Y = clientY };
-            if (!ClientToScreen(window, ref point))
-                throw LastError("ClientToScreen");
-            return point;
-        });
         Post(window, 0x0200, 0, PackedPoint(clientX, clientY));
-        Post(window, horizontal ? 0x020eu : 0x020au, unchecked((uint)(delta << 16)), PackedPoint(screen.X, screen.Y));
+        Post(window, horizontal ? 0x020eu : 0x020au, unchecked((uint)(delta << 16)),
+            PackedScreenPoint(window, clientX, clientY));
     }
 
     public void TypeText(IntPtr window, string text)
@@ -409,6 +494,15 @@ public sealed class PrivateDesktop : IDisposable
 
     private static int PackedPoint(int x, int y) => (x & 0xffff) | ((y & 0xffff) << 16);
 
+    private static int PackedScreenPoint(IntPtr window, int x, int y) =>
+        WithPhysicalCoordinates(() =>
+        {
+            var point = new Point { X = x, Y = y };
+            if (!ClientToScreen(window, ref point))
+                throw LastError("ClientToScreen");
+            return PackedPoint(point.X, point.Y);
+        });
+
     private static T WithPhysicalCoordinates<T>(Func<T> action)
     {
         var previous = SetThreadDpiAwarenessContext(new IntPtr(-4)); // PER_MONITOR_AWARE_V2
@@ -422,6 +516,15 @@ public sealed class PrivateDesktop : IDisposable
     {
         if (!PostMessageW(window, message, (UIntPtr)parameter, new IntPtr(argument)))
             throw LastError($"PostMessageW (0x{message:x})");
+    }
+
+    private static int Send(IntPtr window, uint message, int argument, uint parameter = 0)
+    {
+        const uint AbortIfHung = 0x0002;
+        if (SendMessageTimeoutW(window, message, (UIntPtr)parameter, new IntPtr(argument),
+            AbortIfHung, 1000, out var result) == IntPtr.Zero)
+            throw LastError($"SendMessageTimeoutW (0x{message:x})");
+        return unchecked((int)result.ToInt64());
     }
 
     private static Win32Exception LastError(string operation) => new(Marshal.GetLastWin32Error(), operation);
@@ -501,6 +604,12 @@ public sealed class PrivateDesktop : IDisposable
     private static extern int GetClassNameW(IntPtr window, StringBuilder className, int max);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetClientRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll", SetLastError = true)]
@@ -509,6 +618,9 @@ public sealed class PrivateDesktop : IDisposable
     private static extern bool ClientToScreen(IntPtr window, ref Point point);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool PostMessageW(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, UIntPtr wparam,
+        IntPtr lparam, uint flags, uint timeout, out IntPtr result);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateJobObjectW(IntPtr security, string name);
     [DllImport("kernel32.dll", SetLastError = true)]

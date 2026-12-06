@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering as Compare,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -20,6 +20,7 @@ const PREVIEW_ROWS: usize = 128;
 const EVENT_CAPACITY: usize = 32;
 const DELIVERY_INTERVAL: Duration = Duration::from_millis(25);
 const WATCH_RETRY: Duration = Duration::from_millis(75);
+const SIZE_UPDATE_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -138,6 +139,11 @@ pub enum Event {
         entries: Arc<[Entry]>,
         warning: Option<String>,
     },
+    FolderSizes {
+        key: RequestKey,
+        path: PathBuf,
+        entries: Arc<[Entry]>,
+    },
     Failed {
         key: RequestKey,
         path: PathBuf,
@@ -149,11 +155,25 @@ pub enum Event {
     },
 }
 
+#[derive(Clone)]
 struct Request {
     key: RequestKey,
     path: PathBuf,
     cancelled: Arc<AtomicBool>,
     options: ListingOptions,
+}
+
+struct SizeWork {
+    view: u64,
+    // No folder filter for the first pass after listing.
+    folders: Option<HashSet<OsString>>,
+    ready: Instant,
+}
+
+struct SizeListing {
+    request: Request,
+    entries: Arc<[Entry]>,
+    lane: Lane,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +195,9 @@ struct State {
     classify: VecDeque<Request>,
     local: VecDeque<Request>,
     remote: VecDeque<Request>,
+    size_listings: HashMap<u64, SizeListing>,
+    local_sizes: VecDeque<SizeWork>,
+    remote_sizes: VecDeque<SizeWork>,
     watch_paths: HashMap<u64, PathBuf>,
     watch_dirty: HashMap<u64, DirtyWatch>,
     watch_revision: u64,
@@ -183,7 +206,23 @@ struct State {
 
 struct DirtyWatch {
     path: PathBuf,
-    rearm: bool,
+    change: WatchChange,
+}
+
+enum WatchChange {
+    Listing { rearm: bool },
+    Sizes(HashSet<OsString>),
+}
+
+impl WatchChange {
+    fn merge(&mut self, new: Self) {
+        match (self, new) {
+            (Self::Listing { rearm }, Self::Listing { rearm: other }) => *rearm |= other,
+            (current, change @ Self::Listing { .. }) => *current = change,
+            (Self::Sizes(folders), Self::Sizes(new)) => folders.extend(new),
+            (Self::Listing { .. }, Self::Sizes(_)) => {}
+        }
+    }
 }
 
 impl State {
@@ -195,12 +234,49 @@ impl State {
         }
     }
 
+    fn sizes(&mut self, lane: Lane) -> &mut VecDeque<SizeWork> {
+        match lane {
+            Lane::Local => &mut self.local_sizes,
+            Lane::Remote => &mut self.remote_sizes,
+            Lane::Classify => unreachable!(),
+        }
+    }
+
+    fn queue_sizes(&mut self, view: u64, folders: Option<HashSet<OsString>>) {
+        let Some(listing) = self.size_listings.get(&view) else {
+            return;
+        };
+        let queue = self.sizes(listing.lane);
+        if let Some(pending) = queue.iter_mut().find(|pending| pending.view == view) {
+            if let (Some(pending), Some(folders)) = (&mut pending.folders, folders) {
+                pending.extend(folders);
+            }
+        } else {
+            let now = Instant::now();
+            // Group writes with a fixed deadline so continuous writes still update sizes.
+            let ready = if folders.is_some() {
+                now + SIZE_UPDATE_DELAY
+            } else {
+                now
+            };
+            queue.push_back(SizeWork {
+                view,
+                folders,
+                ready,
+            });
+        }
+    }
+
     fn cancel(&mut self, view: u64) {
         if let Some(request) = self.active.remove(&view) {
             request.store(true, Ordering::Relaxed);
         }
         for lane in [Lane::Classify, Lane::Local, Lane::Remote] {
             self.queue(lane).retain(|request| request.key.view != view);
+        }
+        self.size_listings.remove(&view);
+        for lane in [Lane::Local, Lane::Remote] {
+            self.sizes(lane).retain(|sizes| sizes.view != view);
         }
     }
 }
@@ -221,9 +297,12 @@ pub fn start() -> (Browser, flume::Receiver<Event>) {
         thread::spawn(move || classify_requests(shared));
     }
     for lane in [Lane::Local, Lane::Remote] {
-        let shared = shared.clone();
-        let sender = sender.clone();
-        thread::spawn(move || list_directories(shared, lane, sender));
+        let list_shared = shared.clone();
+        let list_sender = sender.clone();
+        thread::spawn(move || list_directories(list_shared, lane, list_sender));
+        let size_shared = shared.clone();
+        let size_sender = sender.clone();
+        thread::spawn(move || measure_folders(size_shared, lane, size_sender));
     }
     {
         let shared = shared.clone();
@@ -392,32 +471,188 @@ fn list_directories(shared: Arc<Shared>, lane: Lane, sender: flume::Sender<Event
             path,
             cancelled,
             options,
-        } = request;
-        let result = read_entries(&path, options, &cancelled, |entries| {
+        } = &request;
+        let result = read_entries(path, *options, cancelled, |entries| {
             let _ = sender.try_send(Event::Preview {
-                key,
+                key: *key,
                 path: path.clone(),
                 entries: entries.into(),
             });
         });
-        let event = match result {
-            Ok(Some(Listing { entries, warning })) => Event::Finished {
-                key,
-                path,
-                entries: entries.into(),
-                warning,
-            },
-            Err(error) => Event::Failed {
-                key,
-                path,
-                message: error.to_string(),
-            },
+        let Listing { entries, warning } = match result {
+            Ok(Some(listing)) => listing,
+            Err(error) => {
+                let event = Event::Failed {
+                    key: *key,
+                    path: path.clone(),
+                    message: error.to_string(),
+                };
+                if !deliver(&sender, event, cancelled) {
+                    break;
+                }
+                continue;
+            }
             Ok(None) => continue,
         };
-        if !deliver(&sender, event, &cancelled) {
+        let entries: Arc<[Entry]> = entries.into();
+        let event = Event::Finished {
+            key: *key,
+            path: path.clone(),
+            entries: entries.clone(),
+            warning,
+        };
+        if !deliver(&sender, event, cancelled) {
             break;
         }
+        if entries
+            .iter()
+            .take_while(|entry| entry.kind == EntryKind::Directory)
+            .any(|entry| !entry.metadata.is_reparse_point())
+        {
+            let mut state = shared.state.lock().unwrap();
+            if !state.shutdown && !cancelled.load(Ordering::Relaxed) {
+                let view = key.view;
+                state.size_listings.insert(
+                    view,
+                    SizeListing {
+                        request,
+                        entries,
+                        lane,
+                    },
+                );
+                state.queue_sizes(view, None);
+                shared.pending.notify_all();
+            }
+        }
     }
+}
+
+fn measure_folders(shared: Arc<Shared>, lane: Lane, sender: flume::Sender<Event>) {
+    loop {
+        let (request, mut entries, folders) = {
+            let mut state = shared.state.lock().unwrap();
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                let queue = state.sizes(lane);
+                let now = Instant::now();
+                if let Some(index) = queue.iter().position(|pending| pending.ready <= now) {
+                    let pending = queue.remove(index).unwrap();
+                    // Take the newest sizes so updates to distinct folders compose.
+                    let listing = &state.size_listings[&pending.view];
+                    break (
+                        listing.request.clone(),
+                        listing.entries.clone(),
+                        pending.folders,
+                    );
+                }
+                state = if let Some(ready) = queue.iter().map(|pending| pending.ready).min() {
+                    shared
+                        .pending
+                        .wait_timeout(state, ready.saturating_duration_since(now))
+                        .unwrap()
+                        .0
+                } else {
+                    shared.pending.wait(state).unwrap()
+                };
+            }
+        };
+        let Request {
+            key,
+            path,
+            cancelled,
+            options,
+        } = request;
+        if cancelled.load(Ordering::Relaxed) {
+            continue;
+        }
+        let mut updates = Vec::new();
+        for (index, entry) in entries
+            .iter()
+            .take_while(|entry| entry.kind == EntryKind::Directory)
+            .enumerate()
+        {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            if !entry.metadata.is_reparse_point()
+                && folders
+                    .as_ref()
+                    .is_none_or(|folders| folders.contains(&entry.name))
+            {
+                let size = folder_size(&entry.path, &cancelled).ok().flatten();
+                if size != entry.metadata.size {
+                    updates.push((index, size));
+                }
+            }
+        }
+        if updates.is_empty() || cancelled.load(Ordering::Relaxed) {
+            continue;
+        }
+        let entries_mut = Arc::make_mut(&mut entries);
+        for (index, size) in updates {
+            entries_mut[index].metadata.size = size;
+        }
+        if options.sort == Column::Size {
+            sort_entries(entries_mut, options);
+        }
+        {
+            let mut state = shared.state.lock().unwrap();
+            let Some(listing) = state
+                .size_listings
+                .get_mut(&key.view)
+                .filter(|listing| Arc::ptr_eq(&listing.request.cancelled, &cancelled))
+            else {
+                continue;
+            };
+            listing.entries = entries.clone();
+        }
+        if !deliver(
+            &sender,
+            Event::FolderSizes { key, path, entries },
+            &cancelled,
+        ) {
+            return;
+        }
+    }
+}
+
+fn folder_size(path: &Path, cancelled: &AtomicBool) -> std::io::Result<Option<u64>> {
+    if cancelled.load(Ordering::Relaxed) || is_reparse_point(&fs::symlink_metadata(path)?) {
+        return Ok(None);
+    }
+    let mut directories = vec![fs::read_dir(path)?];
+    let mut total = 0u64;
+    while let Some(directory) = directories.last_mut() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some(item) = directory.next() else {
+            directories.pop();
+            continue;
+        };
+        let item = item?;
+        let metadata = item.metadata()?;
+        if metadata.is_dir() && !is_reparse_point(&metadata) {
+            directories.push(fs::read_dir(item.path())?);
+        } else if metadata.is_file() {
+            total = total
+                .checked_add(metadata.len())
+                .ok_or_else(|| std::io::Error::other("Folder size exceeds u64"))?;
+        }
+    }
+    Ok(Some(total))
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
 }
 
 fn deliver(sender: &flume::Sender<Event>, mut event: Event, cancelled: &AtomicBool) -> bool {
@@ -629,7 +864,22 @@ fn monitor_directories(shared: Arc<Shared>, sender: flume::Sender<Event>) {
             sync_watchers(&shared, &mut watchers, paths);
         }
         let mut full = false;
-        for (view, DirtyWatch { path, rearm }) in dirty {
+        for (view, DirtyWatch { path, change }) in dirty {
+            let rearm = match change {
+                WatchChange::Listing { rearm } => rearm,
+                WatchChange::Sizes(folders) => {
+                    let mut state = shared.state.lock().unwrap();
+                    if state
+                        .size_listings
+                        .get(&view)
+                        .is_some_and(|listing| listing.request.path == path)
+                    {
+                        state.queue_sizes(view, Some(folders));
+                        shared.pending.notify_all();
+                    }
+                    continue;
+                }
+            };
             if rearm
                 && watchers
                     .get(&view)
@@ -643,7 +893,7 @@ fn monitor_directories(shared: Arc<Shared>, sender: flume::Sender<Event>) {
                 Ok(()) => {}
                 Err(flume::TrySendError::Disconnected(_)) => return,
                 Err(flume::TrySendError::Full(Event::Changed { view, path })) => {
-                    mark_dirty(&shared, view, &path, false);
+                    mark_dirty(&shared, view, &path, WatchChange::Listing { rearm: false });
                     full = true;
                 }
                 Err(flume::TrySendError::Full(_)) => unreachable!(),
@@ -667,7 +917,7 @@ fn sync_watchers(
             let watcher = attach_watcher(shared.clone(), view, path.clone()).ok();
             if watcher.is_some() {
                 // Reconcile changes between the original read and watcher installation.
-                mark_dirty(shared, view, &path, false);
+                mark_dirty(shared, view, &path, WatchChange::Listing { rearm: false });
             }
             (path, watcher)
         });
@@ -681,29 +931,17 @@ fn attach_watcher(
 ) -> notify::Result<RecommendedWatcher> {
     let observed_path = path.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        use notify::{EventKind, event::ModifyKind};
-
-        let Ok(event) = event else {
-            mark_dirty(&shared, view, &observed_path, false);
-            return;
+        let change = match event {
+            Ok(event) => watch_change(&observed_path, &event),
+            Err(_) => Some(WatchChange::Listing { rearm: false }),
         };
-        if matches!(event.kind, EventKind::Access(_)) {
-            return;
-        }
-        let rearm = matches!(
-            event.kind,
-            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-        ) && event.paths.iter().any(|path| path == &observed_path);
-        if event.paths.is_empty()
-            || event
-                .paths
-                .iter()
-                .any(|path| path.starts_with(&observed_path))
-        {
-            mark_dirty(&shared, view, &observed_path, rearm);
+        if let Some(change) = change {
+            mark_dirty(&shared, view, &observed_path, change);
         }
     })?;
-    let directory = watcher.watch(&path, RecursiveMode::NonRecursive);
+    let directory = watcher
+        .watch(&path, RecursiveMode::Recursive)
+        .or_else(|_| watcher.watch(&path, RecursiveMode::NonRecursive));
     let parent_watched = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -714,7 +952,49 @@ fn attach_watcher(
     Ok(watcher)
 }
 
-fn mark_dirty(shared: &Shared, view: u64, path: &Path, rearm: bool) {
+fn watch_change(root: &Path, event: &notify::Event) -> Option<WatchChange> {
+    use notify::{EventKind, event::ModifyKind};
+
+    if matches!(event.kind, EventKind::Access(_)) {
+        return None;
+    }
+    if event.need_rescan() || event.paths.is_empty() {
+        return Some(WatchChange::Listing { rearm: false });
+    }
+
+    let root_replaced = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
+    let mut folders = HashSet::new();
+    let mut refresh = false;
+    let mut rearm = false;
+    for path in &event.paths {
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let mut components = relative.components();
+        match (components.next(), components.next()) {
+            (None, _) => {
+                refresh = true;
+                rearm |= root_replaced;
+            }
+            (Some(_), None) => refresh = true,
+            (Some(folder), Some(_)) => {
+                folders.insert(folder.as_os_str().to_owned());
+            }
+        }
+    }
+    if refresh {
+        Some(WatchChange::Listing { rearm })
+    } else {
+        (!folders.is_empty()).then_some(WatchChange::Sizes(folders))
+    }
+}
+
+fn mark_dirty(shared: &Shared, view: u64, path: &Path, change: WatchChange) {
+    use std::collections::hash_map::Entry;
+
     let mut state = shared.state.lock().unwrap();
     if !state.shutdown
         && state
@@ -722,14 +1002,15 @@ fn mark_dirty(shared: &Shared, view: u64, path: &Path, rearm: bool) {
             .get(&view)
             .is_some_and(|active| active == path)
     {
-        state
-            .watch_dirty
-            .entry(view)
-            .and_modify(|watch| watch.rearm |= rearm)
-            .or_insert_with(|| DirtyWatch {
-                path: path.to_owned(),
-                rearm,
-            });
+        match state.watch_dirty.entry(view) {
+            Entry::Occupied(mut entry) => entry.get_mut().change.merge(change),
+            Entry::Vacant(entry) => {
+                entry.insert(DirtyWatch {
+                    path: path.to_owned(),
+                    change,
+                });
+            }
+        }
         shared.pending.notify_all();
     }
 }
@@ -764,6 +1045,71 @@ mod tests {
         fs::remove_dir(root.join("folder")).unwrap();
         fs::remove_dir(root).unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn folder_sizes_follow_initial_listing_and_sort_empty_and_nested_folders() {
+        use std::ffi::OsStr;
+
+        let root = std::env::temp_dir().join(format!("altove-folder-sizes-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(root.join("a/nested")).unwrap();
+        fs::create_dir(root.join("z")).unwrap();
+        fs::write(root.join("a/direct"), b"AB").unwrap();
+        fs::write(root.join("a/nested/deeper"), b"CDE").unwrap();
+        fs::write(root.join("file"), b"F").unwrap();
+
+        let key = RequestKey {
+            view: 1,
+            generation: 1,
+        };
+        let (browser, receiver) = start();
+        browser.request_ordered(
+            key,
+            root.clone(),
+            ListingOptions {
+                sort: Column::Size,
+                ..ListingOptions::default()
+            },
+        );
+        let receive_final = || loop {
+            let event = receiver.recv_timeout(Duration::from_secs(5)).ok()?;
+            if !matches!(event, Event::Preview { .. }) {
+                return Some(event);
+            }
+        };
+        let initial = receive_final();
+        let sized = receive_final();
+        drop(browser);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(matches!(
+            initial,
+            Some(Event::Finished { key: actual, path, entries, warning: None })
+                if actual == key && path == root && entries[0].name == "a"
+                    && entries[0].metadata.size.is_none()
+        ));
+        let Some(Event::FolderSizes {
+            key: actual,
+            path,
+            entries,
+        }) = sized
+        else {
+            panic!("missing measured folder sizes: {sized:?}");
+        };
+        assert_eq!((actual, path), (key, root));
+        let sizes: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.name.as_os_str(), entry.metadata.size))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                (OsStr::new("z"), Some(0)),
+                (OsStr::new("a"), Some(5)),
+                (OsStr::new("file"), Some(1))
+            ]
+        );
     }
 
     #[cfg(windows)]

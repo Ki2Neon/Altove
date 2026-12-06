@@ -7,8 +7,8 @@ use std::time::SystemTime;
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, ExternalPaths, FontWeight, MouseButton,
-    MouseDownEvent, ObjectFit, Render, RenderImage, Stateful, UniformList, UniformListScrollHandle,
-    Window, div, img, prelude::*, px, uniform_list,
+    MouseDownEvent, ObjectFit, Pixels, Render, RenderImage, Stateful, UniformList,
+    UniformListScrollHandle, Window, WindowControlArea, div, img, prelude::*, px, uniform_list,
 };
 
 use crate::input::InputEvent;
@@ -20,12 +20,17 @@ use crate::theme::{self, Role, color};
 use super::controls::column_label;
 use super::icons::{Icon, icon};
 use super::{
-    Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TAB_LIMIT, TabDrag, model::ItemId,
+    Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TAB_LIMIT, TabDrag,
+    model::ItemId, window_chrome,
 };
 
 const SIDEBAR_WIDTH: f32 = 196.;
 const PANE_WIDTH: f32 = 280.;
 const ASSET_LIMIT: usize = 16 * 1024 * 1024;
+pub(super) const TAB_ROW_HEIGHT: Pixels = px(45.);
+const TAB_HEIGHT: Pixels = px(36.);
+const CAPTION_BUTTON_WIDTH: f32 = 46.;
+pub(super) const CAPTION_BUTTONS_WIDTH: Pixels = px(CAPTION_BUTTON_WIDTH * 3.);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct AssetKey {
@@ -516,15 +521,20 @@ impl Explorer {
 
     fn tab_row(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let owner = window.window_handle();
-        div()
+        let native_chrome = window_chrome::is_installed(window);
+        let tabs = div()
+            .when(native_chrome, |row| {
+                let scroll = self.tab_strip.clone();
+                let tab_count = self.tabs.len();
+                row.on_children_prepainted(move |bounds, window, _| {
+                    window_chrome::tab_controls(&bounds, &scroll, tab_count, window);
+                })
+            })
             .flex()
+            .relative()
+            .min_w_0()
             .items_center()
-            .px_3()
-            .pt_2()
             .gap_2()
-            .bg(color(Role::Bar))
-            .border_b_1()
-            .border_color(color(Role::Border))
             .child(
                 div()
                     .id("tabs")
@@ -546,7 +556,7 @@ impl Explorer {
                             .flex()
                             .flex_shrink_0()
                             .items_center()
-                            .h(px(36.))
+                            .h(TAB_HEIGHT)
                             .px_1()
                             .rounded_t_md()
                             .border_1()
@@ -605,6 +615,69 @@ impl Explorer {
                         this.receive_tab(*drag, None, window, cx)
                     })),
             )
+            .when(self.modal_settings, |tabs| {
+                tabs.child(div().absolute().inset_0().occlude().bg(theme::scrim()))
+            });
+        let maximize_icon = if window.is_maximized() {
+            Icon::FilterNone
+        } else {
+            Icon::CropSquare
+        };
+        let caption_ink = color(if window.is_window_active() {
+            Role::Ink
+        } else {
+            Role::Muted
+        });
+        div()
+            .when(native_chrome, |row| {
+                row.on_children_prepainted(window_chrome::titlebar)
+            })
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .h(TAB_ROW_HEIGHT)
+            .pl_3()
+            // Leave the top edge to the Windows resize frame.
+            .pt(px(8.))
+            .bg(color(Role::Bar))
+            .border_b_1()
+            .border_color(color(Role::Border))
+            .child(tabs)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(48.))
+                    .h(TAB_HEIGHT)
+                    .when(!native_chrome, |gap| {
+                        gap.window_control_area(WindowControlArea::Drag)
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .w(CAPTION_BUTTONS_WIDTH)
+                    .children(
+                        [
+                            (WindowControlArea::Min, Icon::Remove),
+                            (WindowControlArea::Max, maximize_icon),
+                            (WindowControlArea::Close, Icon::Close),
+                        ]
+                        .map(|(area, symbol)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(CAPTION_BUTTON_WIDTH))
+                                .h(TAB_HEIGHT)
+                                .when(!native_chrome, |button| button.window_control_area(area))
+                                .when(window.is_window_hovered(), |button| {
+                                    button.hover(|style| style.bg(color(Role::Hover)))
+                                })
+                                .child(icon(symbol, px(16.), caption_ink))
+                        }),
+                    ),
+            )
     }
 
     fn sidebar(&mut self, cx: &Context<Self>) -> impl IntoElement {
@@ -652,10 +725,21 @@ impl Explorer {
                 .map(|path| AssetTarget::Path(path.to_owned()))
                 .or_else(|| location.place().map(AssetTarget::Place));
             let icon = target.and_then(|target| self.asset(target, 20, false, None));
+            let menu_location = location.clone();
             panel = panel.child(
-                nav_row(("place", index), label, symbol, icon, selected).on_click(
-                    cx.listener(move |this, _, _, cx| this.visit_location(location.clone(), cx)),
-                ),
+                nav_row(("place", index), label, symbol, icon, selected)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.visit_location(location.clone(), cx)
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.sidebar_menu(menu_location.clone(), event.position, window, cx);
+                        }),
+                    ),
             );
         }
         panel = panel.child(
@@ -670,6 +754,7 @@ impl Explorer {
             let location = Location::Folder(path.clone());
             let selected = this_place.as_ref() == Some(&location);
             let icon = self.asset(AssetTarget::Path(path.clone()), 20, false, None);
+            let menu_location = location.clone();
             panel = panel.child(
                 nav_row(
                     ("pin", index),
@@ -683,8 +768,9 @@ impl Explorer {
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        this.pin_menu(path.clone(), event.position, cx)
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.sidebar_menu(menu_location.clone(), event.position, window, cx);
                     }),
                 ),
             );
@@ -1690,7 +1776,7 @@ impl Render for Explorer {
                 root.child(self.render_popup(cx))
             })
             .when(self.modal_settings, |root| {
-                root.child(self.settings_panel(cx))
+                root.child(self.settings_panel(TAB_ROW_HEIGHT, cx))
             })
     }
 }

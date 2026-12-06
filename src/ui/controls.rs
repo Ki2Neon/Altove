@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, Pixels, Point, ScrollHandle, SharedString, Window,
@@ -12,7 +12,7 @@ use windows::Win32::{
 use crate::{
     browser::RequestKey,
     native_menu::{MenuAction, MenuRequest, MenuResult, MenuTarget, NativeOutcome},
-    prefs::{Column, ContextMenuStyle, GroupBy, Layout, Preferences, Startup},
+    prefs::{Column, ContextMenuStyle, GroupBy, Layout, Preferences, Startup, StoredPath},
     shell,
     theme::{Role, Theme, color},
 };
@@ -67,7 +67,7 @@ enum PopupKind {
     Context(MenuFallback),
     Options(Options, Point<Pixels>),
     Tab(u64, Point<Pixels>),
-    Pin(PathBuf, Point<Pixels>),
+    Sidebar(Location, Point<Pixels>),
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +82,7 @@ enum Options {
 enum Toggle {
     SingleClick,
     Checkboxes,
+    RightDragWindow,
     Extensions,
     Hidden,
     System,
@@ -96,6 +97,7 @@ impl Toggle {
         match self {
             Self::SingleClick => &mut prefs.single_click,
             Self::Checkboxes => &mut prefs.checkboxes,
+            Self::RightDragWindow => &mut prefs.right_drag_window,
             Self::Extensions => &mut prefs.show_extensions,
             Self::Hidden => &mut prefs.show_hidden,
             Self::System => &mut prefs.show_system,
@@ -110,6 +112,7 @@ impl Toggle {
         match self {
             Self::SingleClick => prefs.single_click,
             Self::Checkboxes => prefs.checkboxes,
+            Self::RightDragWindow => prefs.right_drag_window,
             Self::Extensions => prefs.show_extensions,
             Self::Hidden => prefs.show_hidden,
             Self::System => prefs.show_system,
@@ -146,7 +149,7 @@ enum Control {
     OpenParent,
     Reveal(PathBuf),
     OpenTab(Location),
-    OpenPath(PathBuf),
+    OpenLocation(Location),
     CopyPath,
     PasteInto(PathBuf),
     Pin(PathBuf),
@@ -166,7 +169,7 @@ impl Control {
             Self::Command(Cmd::Refresh) => Icon::Refresh,
             Self::Command(Cmd::NewFolder) => Icon::FolderAdd,
             Self::Command(Cmd::Properties) => Icon::Info,
-            Self::Command(Cmd::Activate) | Self::OpenPath(_) => Icon::FolderOpen,
+            Self::Command(Cmd::Activate) | Self::OpenLocation(_) => Icon::FolderOpen,
             Self::Command(Cmd::Copy) => Icon::Copy,
             Self::Command(Cmd::Cut) => Icon::Cut,
             Self::Command(Cmd::Paste) | Self::PasteInto(_) => Icon::Paste,
@@ -591,15 +594,31 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(super) fn pin_menu(&mut self, path: PathBuf, at: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(super) fn sidebar_menu(
+        &mut self,
+        location: Location,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_menu();
-        self.popup = Some(Popup::new(PopupKind::Pin(path, at)));
+        window.focus(&self.list_focus);
+        self.popup = Some(Popup::new(PopupKind::Sidebar(location, at)));
         cx.notify();
+    }
+
+    fn pin_choice(&self, path: &Path) -> Choice {
+        let path_key = StoredPath::from_path(path);
+        if self.settings.0.0.borrow().pins.contains(&path_key) {
+            Choice::new("ホームから固定解除", Control::Unpin(path.to_path_buf()))
+        } else {
+            Choice::new("ホームに固定", Control::Pin(path.to_path_buf()))
+        }
     }
 
     fn context_choices(&self, fallback: &MenuFallback) -> Vec<Choice> {
         use Control::{
-            Command as Dispatch, CopyPath, EmptyBin, OpenParent, OpenTab, PasteInto, Pin, Restore,
+            Command as Dispatch, CopyPath, EmptyBin, OpenParent, OpenTab, PasteInto, Restore,
             Reveal, Settings, Show,
         };
 
@@ -660,10 +679,8 @@ impl Explorer {
                             .if_enabled(!busy),
                     );
                 }
-                if item.is_some_and(Item::directory) && tab.location != Some(Location::Home) {
-                    choices.push(Choice::new("ホームに固定", Pin(path.to_path_buf())));
-                }
                 if item.is_some_and(Item::directory) {
+                    choices.push(self.pin_choice(path));
                     choices.push(
                         Choice::new("フォルダーに貼り付け", PasteInto(path.to_path_buf()))
                             .if_enabled(!busy),
@@ -761,18 +778,15 @@ impl Explorer {
                     Choice::new("タブを閉じる", Control::CloseTab(*view)),
                 ],
             ),
-            PopupKind::Pin(path, at) => (
-                *at,
-                vec![
-                    Choice::new("開く", Control::OpenPath(path.clone())),
-                    Choice::new(
-                        "新しいタブで開く",
-                        Control::OpenTab(Location::Folder(path.clone())),
-                    )
-                    .if_enabled(self.tabs.len() < TAB_LIMIT),
-                    Choice::new("ホームから固定解除", Control::Unpin(path.clone())),
-                ],
-            ),
+            PopupKind::Sidebar(location, at) => {
+                let mut choices = vec![
+                    Choice::new("開く", Control::OpenLocation(location.clone())),
+                    Choice::new("新しいタブで開く", Control::OpenTab(location.clone()))
+                        .if_enabled(self.tabs.len() < TAB_LIMIT),
+                ];
+                choices.extend(location.path().map(|path| self.pin_choice(path)));
+                (*at, choices)
+            }
         }
     }
 
@@ -1064,7 +1078,7 @@ impl Explorer {
             Control::OpenParent => self.open_selection_parent(window, cx),
             Control::Reveal(path) => self.submit(shell::Action::Reveal(path), window, cx),
             Control::OpenTab(location) => self.add_tab(location, window, cx),
-            Control::OpenPath(path) => self.visit(path, cx),
+            Control::OpenLocation(location) => self.visit_location(location, cx),
             Control::CopyPath => {
                 let mut paths = self.current().selected_paths();
                 paths.sort();

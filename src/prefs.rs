@@ -192,6 +192,7 @@ pub struct Preferences {
     pub default_view: ViewPrefs,
     pub single_click: bool,
     pub checkboxes: bool,
+    pub right_drag_window: bool,
     pub show_extensions: bool,
     pub show_hidden: bool,
     pub show_system: bool,
@@ -219,6 +220,7 @@ impl Default for Preferences {
             default_view: ViewPrefs::default(),
             single_click: false,
             checkboxes: false,
+            right_drag_window: false,
             show_extensions: false,
             show_hidden: false,
             show_system: false,
@@ -461,6 +463,15 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
+    fn right_drag_window_defaults_to_off_for_existing_settings() {
+        let settings: SettingsFile =
+            serde_json::from_str(r#"{"version":1,"single_click":true}"#).unwrap();
+        assert!(!Preferences::default().right_drag_window);
+        assert!(!settings.preferences.right_drag_window);
+        assert!(settings.preferences.single_click);
+    }
+
+    #[test]
     fn context_menu_style_defaults_and_preserves_explicit_selection() {
         for (json, expected) in [
             (
@@ -533,11 +544,13 @@ mod tests {
         store.save(&preferences);
         preferences.startup = Startup::ThisPc;
         preferences.theme = Theme::Dracula;
+        preferences.right_drag_window = true;
         store.save(&preferences);
         drop(store);
         let reopened = read(&path);
         assert_eq!(reopened.startup, Startup::ThisPc);
         assert_eq!(reopened.theme, Theme::Dracula);
+        assert!(reopened.right_drag_window);
         assert_eq!(reopened.pins[0].path(), folder);
         assert_eq!(reopened.recents[0].path(), folder);
         assert_eq!(reopened.view(&folder).layout, Layout::Tiles);

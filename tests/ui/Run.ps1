@@ -2,7 +2,7 @@
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Run')]
-    [ValidateSet('ContextMenu', 'ThemeGroups', 'NativeMenu', IgnoreCase = $false)]
+    [ValidateSet('ContextMenu', 'ThemeGroups', 'NativeMenu', 'TitleBar', 'QuickAccess', 'WindowDrag', 'FolderSizes', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -28,6 +28,10 @@ if ($List) {
     'ContextMenu   Dracula で右クリックメニュー・アイコン・閉じた後の描画を検証'
     'ThemeGroups   テーマのライト・ダーク分類と配色変更後の描画を検証'
     'NativeMenu    Windows クラシックメニューを非表示デスクトップで描画して検証'
+    'TitleBar      タブとウィンドウ操作が同じ行にあり、両方操作できることを検証'
+    'QuickAccess   左ペインとホームの右クリックメニュー、固定解除を検証'
+    'WindowDrag    右ドラッグの既定値・ウィンドウの移動・通常の右クリックを検証'
+    'FolderSizes   空フォルダーと配下にファイルがあるフォルダーのサイズ表示を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }
