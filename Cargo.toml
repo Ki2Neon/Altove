@@ -3,6 +3,9 @@ name = "altove"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+ui-test-visuals = ["windows/Win32_System_StationsAndDesktops"]
+
 [dependencies]
 flume = "0.11.1"
 gpui = "0.2.2"

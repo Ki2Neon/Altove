@@ -1,0 +1,535 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+namespace Altove.UiTests;
+
+public readonly record struct WindowClient(int Width, int Height, uint Dpi);
+
+// One disposable fixture per PowerShell worker. The job also owns Altove's native menu helper.
+public sealed class PrivateDesktop : IDisposable
+{
+    private const uint DesktopReadObjects = 0x0001;
+    private const uint DesktopAccess = 0x01ff;
+    private const uint UserObjectName = 2;
+    private const uint UseStandardHandles = 0x00000100;
+    private const uint ExtendedStartupInfo = 0x00080000;
+    private const uint UnicodeEnvironment = 0x00000400;
+    private const uint NoConsole = 0x08000000;
+    private const uint KillOnJobClose = 0x00002000;
+    private const int ExtendedJobLimits = 9;
+    private const int HandleListAttribute = 0x00020002;
+    private const int JobListAttribute = 0x0002000d;
+    private const uint ObjectSignaled = 0;
+    private const uint WaitTimedOut = 258;
+
+    private IntPtr desktop;
+    private SafeFileHandle job;
+    private SafeFileHandle process;
+    private bool disposed;
+
+    public string DesktopName { get; }
+    public string InputDesktopBefore { get; }
+    public string PreferencesPath { get; }
+    public string StandardOutputPath { get; }
+    public string StandardErrorPath { get; }
+    public IntPtr DesktopHandle => desktop;
+    public uint ProcessId { get; }
+
+    public PrivateDesktop(string executable, string folder, string caseDirectory, string settingsJson)
+    {
+        string directory = Path.GetFullPath(caseDirectory);
+        Directory.CreateDirectory(directory);
+        string copy = Path.Combine(directory, "altove.exe");
+        File.Copy(Path.GetFullPath(executable), copy);
+
+        string profile = Path.Combine(directory, "local-app-data");
+        string temporary = Path.Combine(directory, "tmp");
+        Directory.CreateDirectory(temporary);
+        PreferencesPath = Path.Combine(profile, "Altove", "settings.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(PreferencesPath));
+        if (!string.IsNullOrEmpty(settingsJson))
+            File.WriteAllText(PreferencesPath, settingsJson, new UTF8Encoding(false));
+        StandardOutputPath = Path.Combine(directory, "stdout.log");
+        StandardErrorPath = Path.Combine(directory, "stderr.log");
+
+        InputDesktopBefore = ActiveInputDesktop();
+        string name = "AltoveTest-" + Guid.NewGuid().ToString("N");
+        DesktopName = ObjectName(GetProcessWindowStation()) + "\\" + name;
+        try
+        {
+            desktop = CreateDesktopW(name, IntPtr.Zero, IntPtr.Zero, 0, DesktopAccess, IntPtr.Zero);
+            if (desktop == IntPtr.Zero)
+                throw LastError("CreateDesktopW");
+
+            job = CreateJobObjectW(IntPtr.Zero, null);
+            if (job.IsInvalid)
+                throw LastError("CreateJobObjectW");
+            var limits = new JobLimits { Basic = new BasicJobLimits { Flags = KillOnJobClose } };
+            if (!SetInformationJobObject(job, ExtendedJobLimits, ref limits, (uint)Marshal.SizeOf<JobLimits>()))
+                throw LastError("SetInformationJobObject");
+
+            var info = Launch(copy, folder, directory, profile, temporary);
+            using var thread = new SafeFileHandle(info.Thread, true);
+            process = new SafeFileHandle(info.Process, true);
+            ProcessId = info.ProcessId;
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public static string ActiveInputDesktop()
+    {
+        IntPtr handle = OpenInputDesktop(0, false, DesktopReadObjects);
+        if (handle == IntPtr.Zero)
+            throw LastError("OpenInputDesktop");
+        try { return ObjectName(handle); }
+        finally { CloseDesktop(handle); }
+    }
+
+    public string ReadStandardError()
+    {
+        using var file = new FileStream(StandardErrorPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(file, Encoding.UTF8);
+        return reader.ReadToEnd();
+    }
+
+    public IntPtr WaitForWindow(string expectedTitle = null, int timeoutMs = 10000)
+    {
+        var timer = Stopwatch.StartNew();
+        do
+        {
+            var window = FindWindow(expectedTitle);
+            if (window != IntPtr.Zero)
+                return window;
+            if (WaitForSingleObject(process, 0) == ObjectSignaled)
+                throw new InvalidOperationException($"Altove exited before its window appeared ({ExitCode()}). See {StandardErrorPath}");
+            Thread.Sleep(25);
+        } while (timer.ElapsedMilliseconds < timeoutMs);
+        throw new TimeoutException($"Altove window '{expectedTitle ?? "(any title)"}' did not appear. See {StandardErrorPath}");
+    }
+
+    public IntPtr FindWindow(string expectedTitle = null)
+    {
+        ThrowIfDisposed();
+        foreach (var window in Windows())
+        {
+            var title = new StringBuilder(512);
+            GetWindowTextW(window, title, title.Capacity);
+            if (title.Length != 0 && (expectedTitle == null || title.ToString() == expectedTitle))
+                return window;
+        }
+        return IntPtr.Zero;
+    }
+
+    public IReadOnlyList<IntPtr> Windows(bool includeChildProcesses = false)
+    {
+        ThrowIfDisposed();
+        var windows = new List<IntPtr>();
+        bool enumerated = EnumDesktopWindows(desktop, (window, _) =>
+        {
+            GetWindowThreadProcessId(window, out uint pid);
+            if (IsWindowVisible(window) && (pid == ProcessId || (includeChildProcesses && InJob(pid))))
+                windows.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        if (!enumerated && Marshal.GetLastWin32Error() != 0)
+            throw LastError("EnumDesktopWindows");
+        return windows;
+    }
+
+    public IntPtr FindNativeMenu() =>
+        Windows(includeChildProcesses: true).FirstOrDefault(window => HasClass(window, "#32768"));
+
+    public void DismissNativeMenu(IntPtr menu)
+    {
+        var windows = Windows(includeChildProcesses: true);
+        if (!windows.Contains(menu) || !HasClass(menu, "#32768"))
+            throw new ArgumentException("Expected the native menu on this fixture's private desktop", nameof(menu));
+
+        GetWindowThreadProcessId(menu, out uint menuProcess);
+        foreach (var window in windows)
+        {
+            GetWindowThreadProcessId(window, out uint pid);
+            if (pid == menuProcess && HasClass(window, "AltoveNativeMenuOwner"))
+            {
+                Post(window, 0x001f, 0, 0); // WM_CANCELMODE
+                return;
+            }
+        }
+        throw new InvalidOperationException("The native menu owner is unavailable on this fixture's private desktop");
+    }
+
+    public WindowClient Client(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        return WithPhysicalCoordinates(() =>
+        {
+            if (!GetClientRect(window, out var rect))
+                throw LastError("GetClientRect");
+            uint dpi = GetDpiForWindow(window);
+            return new WindowClient(rect.Right - rect.Left, rect.Bottom - rect.Top, dpi == 0 ? 96 : dpi);
+        });
+    }
+
+    public void Click(IntPtr window, int clientX, int clientY, bool right = false)
+    {
+        RequireClientPoint(window, clientX, clientY);
+        int point = PackedPoint(clientX, clientY);
+        Post(window, 0x0200, 0, point); // WM_MOUSEMOVE
+        Post(window, right ? 0x0204u : 0x0201u, right ? 2u : 1u, point);
+        Post(window, right ? 0x0205u : 0x0202u, 0, point);
+    }
+
+    public void Wheel(IntPtr window, int clientX, int clientY, int delta, bool horizontal = false)
+    {
+        RequireClientPoint(window, clientX, clientY);
+        if (delta is < short.MinValue or > short.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(delta));
+        Point screen = WithPhysicalCoordinates(() =>
+        {
+            var point = new Point { X = clientX, Y = clientY };
+            if (!ClientToScreen(window, ref point))
+                throw LastError("ClientToScreen");
+            return point;
+        });
+        Post(window, 0x0200, 0, PackedPoint(clientX, clientY));
+        Post(window, horizontal ? 0x020eu : 0x020au, unchecked((uint)(delta << 16)), PackedPoint(screen.X, screen.Y));
+    }
+
+    public void TypeText(IntPtr window, string text)
+    {
+        RequireOwnedWindow(window);
+        foreach (char unit in text)
+            Post(window, 0x0102, unit, 1); // WM_CHAR, one UTF-16 unit
+    }
+
+    public void Key(IntPtr window, int vk)
+    {
+        RequireOwnedWindow(window);
+        if (vk is < 1 or > 254)
+            throw new ArgumentOutOfRangeException(nameof(vk));
+        Post(window, 0x0100, (uint)vk, 1); // WM_KEYDOWN
+        Post(window, 0x0101, (uint)vk, unchecked((int)0xc0000001));
+    }
+
+    public int Close(int timeoutMs = 5000)
+    {
+        ThrowIfDisposed();
+        if (timeoutMs < 0)
+            throw new ArgumentOutOfRangeException(nameof(timeoutMs));
+        var window = FindWindow();
+        if (window != IntPtr.Zero)
+            Post(window, 0x0010, 0, 0); // WM_CLOSE
+        uint waited = WaitForSingleObject(process, (uint)timeoutMs);
+        if (waited == WaitTimedOut)
+            throw new TimeoutException($"Altove did not exit after WM_CLOSE. See {StandardErrorPath}");
+        if (waited != ObjectSignaled)
+            throw LastError("WaitForSingleObject");
+        int code = ExitCode();
+        if (ActiveInputDesktop() != InputDesktopBefore)
+            throw new InvalidOperationException("The input desktop changed during the test");
+        return code;
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+            return;
+        disposed = true;
+        // Close the job before the desktop to clean up Altove and its helper on timeouts.
+        job?.Dispose();
+        if (process != null && !process.IsInvalid)
+        {
+            WaitForSingleObject(process, 3000);
+            process.Dispose();
+        }
+        if (desktop != IntPtr.Zero)
+        {
+            CloseDesktop(desktop);
+            desktop = IntPtr.Zero;
+        }
+    }
+
+    private ProcessInfo Launch(string executable, string folder, string directory, string profile, string temporary)
+    {
+        using var input = OpenHandle("NUL", 0x80000000, 3); // GENERIC_READ, OPEN_EXISTING
+        using var output = OpenHandle(StandardOutputPath, 0x40000000, 1); // GENERIC_WRITE, CREATE_NEW
+        using var error = OpenHandle(StandardErrorPath, 0x40000000, 1);
+        var standardHandles = new[] { input.DangerousGetHandle(), output.DangerousGetHandle(), error.DangerousGetHandle() };
+        var jobs = new[] { job.DangerousGetHandle() };
+        var environment = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (DictionaryEntry variable in Environment.GetEnvironmentVariables())
+            environment[(string)variable.Key] = (string)variable.Value;
+        environment["LOCALAPPDATA"] = profile;
+        environment["TEMP"] = temporary;
+        environment["TMP"] = temporary;
+        environment["ALTOVE_PERF"] = "1";
+        environment["ALTOVE_UI_TEST_DESKTOP"] = DesktopName;
+        var block = new StringBuilder();
+        foreach (var variable in environment)
+            block.Append(variable.Key).Append('=').Append(variable.Value).Append('\0');
+        block.Append('\0');
+        var command = new StringBuilder(QuotePath(executable));
+        if (!string.IsNullOrEmpty(folder))
+            command.Append(' ').Append(QuotePath(Path.GetFullPath(folder)));
+
+        IntPtr bytes = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref bytes);
+        if (bytes == IntPtr.Zero)
+            throw LastError("InitializeProcThreadAttributeList (size)");
+        IntPtr attributes = Marshal.AllocHGlobal(bytes);
+        IntPtr env = IntPtr.Zero;
+        bool initialized = false;
+        var handlePin = default(GCHandle);
+        var jobPin = default(GCHandle);
+        try
+        {
+            if (!InitializeProcThreadAttributeList(attributes, 2, 0, ref bytes))
+                throw LastError("InitializeProcThreadAttributeList");
+            initialized = true;
+            handlePin = GCHandle.Alloc(standardHandles, GCHandleType.Pinned);
+            jobPin = GCHandle.Alloc(jobs, GCHandleType.Pinned);
+            SetAttribute(attributes, HandleListAttribute, handlePin, standardHandles.Length);
+            SetAttribute(attributes, JobListAttribute, jobPin, jobs.Length);
+            env = Marshal.StringToHGlobalUni(block.ToString());
+            var startup = new StartupInfoEx
+            {
+                Info = new StartupInfo
+                {
+                    Size = Marshal.SizeOf<StartupInfoEx>(),
+                    Desktop = DesktopName,
+                    Flags = UseStandardHandles,
+                    Input = standardHandles[0],
+                    Output = standardHandles[1],
+                    Error = standardHandles[2],
+                },
+                Attributes = attributes,
+            };
+            if (!CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, true,
+                ExtendedStartupInfo | UnicodeEnvironment | NoConsole, env, directory, ref startup, out var result))
+                throw LastError("CreateProcessW on private desktop");
+            return result;
+        }
+        finally
+        {
+            if (initialized)
+                DeleteProcThreadAttributeList(attributes);
+            if (handlePin.IsAllocated)
+                handlePin.Free();
+            if (jobPin.IsAllocated)
+                jobPin.Free();
+            Marshal.FreeHGlobal(attributes);
+            Marshal.FreeHGlobal(env);
+        }
+    }
+
+    private static void SetAttribute(IntPtr attributes, int name, GCHandle values, int count)
+    {
+        if (!UpdateProcThreadAttribute(attributes, 0, (UIntPtr)name, values.AddrOfPinnedObject(),
+            (UIntPtr)(count * IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
+            throw LastError($"UpdateProcThreadAttribute (0x{name:x})");
+    }
+
+    private static SafeFileHandle OpenHandle(string path, uint access, uint creation)
+    {
+        var security = new SecurityAttributes { Size = Marshal.SizeOf<SecurityAttributes>(), Inherit = true };
+        var handle = CreateFileW(path, access, 0x00000007, ref security, creation, 0x00000080, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = LastError($"CreateFileW ({path})");
+            handle.Dispose();
+            throw error;
+        }
+        return handle;
+    }
+
+    private static string QuotePath(string path)
+    {
+        int trailing = path.Length - path.TrimEnd('\\').Length;
+        return "\"" + path + new string('\\', trailing) + "\"";
+    }
+
+    private void RequireOwnedWindow(IntPtr window)
+    {
+        if (!Windows().Contains(window))
+            throw new ArgumentException("Expected the Altove test process window on its private desktop", nameof(window));
+    }
+
+    private void RequireClientPoint(IntPtr window, int x, int y)
+    {
+        var client = Client(window);
+        if (x < 0 || y < 0 || x >= client.Width || y >= client.Height)
+            throw new ArgumentOutOfRangeException(nameof(x), $"Point ({x}, {y}) is outside the test window");
+    }
+
+    private bool InJob(uint pid)
+    {
+        using var candidate = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        return !candidate.IsInvalid && IsProcessInJob(candidate, job, out bool result) && result;
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (disposed)
+            throw new ObjectDisposedException(nameof(PrivateDesktop));
+    }
+
+    private int ExitCode()
+    {
+        if (!GetExitCodeProcess(process, out uint code))
+            throw LastError("GetExitCodeProcess");
+        return unchecked((int)code);
+    }
+
+    private static string ObjectName(IntPtr handle)
+    {
+        var name = new StringBuilder(256);
+        if (!GetUserObjectInformationW(handle, UserObjectName, name, (uint)name.Capacity * sizeof(char), out _))
+            throw LastError("GetUserObjectInformationW");
+        return name.ToString();
+    }
+
+    private static bool HasClass(IntPtr window, string windowClass)
+    {
+        var name = new StringBuilder(64);
+        return GetClassNameW(window, name, name.Capacity) > 0 && name.ToString() == windowClass;
+    }
+
+    private static int PackedPoint(int x, int y) => (x & 0xffff) | ((y & 0xffff) << 16);
+
+    private static T WithPhysicalCoordinates<T>(Func<T> action)
+    {
+        var previous = SetThreadDpiAwarenessContext(new IntPtr(-4)); // PER_MONITOR_AWARE_V2
+        if (previous == IntPtr.Zero)
+            throw LastError("SetThreadDpiAwarenessContext");
+        try { return action(); }
+        finally { SetThreadDpiAwarenessContext(previous); }
+    }
+
+    private static void Post(IntPtr window, uint message, uint parameter, int argument)
+    {
+        if (!PostMessageW(window, message, (UIntPtr)parameter, new IntPtr(argument)))
+            throw LastError($"PostMessageW (0x{message:x})");
+    }
+
+    private static Win32Exception LastError(string operation) => new(Marshal.GetLastWin32Error(), operation);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { internal int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { internal int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        internal int Size;
+        internal IntPtr Descriptor;
+        [MarshalAs(UnmanagedType.Bool)] internal bool Inherit;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfo
+    {
+        internal int Size;
+        internal string Reserved, Desktop, Title;
+        internal uint X, Y, Width, Height, ColumnCount, RowCount, Fill, Flags;
+        internal ushort Show, ReservedSize;
+        internal IntPtr ReservedData, Input, Output, Error;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfoEx { internal StartupInfo Info; internal IntPtr Attributes; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInfo
+    {
+        internal IntPtr Process, Thread;
+        internal uint ProcessId, ThreadId;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BasicJobLimits
+    {
+        internal long ProcessTime, JobTime;
+        internal uint Flags;
+        internal UIntPtr MinimumWorkingSet, MaximumWorkingSet;
+        internal uint ActiveProcessLimit;
+        internal UIntPtr Affinity;
+        internal uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        internal ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobLimits
+    {
+        internal BasicJobLimits Basic;
+        internal IoCounters Io;
+        internal UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+    }
+
+    private delegate bool EnumWindow(IntPtr window, IntPtr parameter);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr security);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetUserObjectInformationW(IntPtr handle, uint index, StringBuilder output, uint bytes, out uint required);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumDesktopWindows(IntPtr desktop, EnumWindow callback, IntPtr parameter);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr window, StringBuilder title, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(IntPtr window, StringBuilder className, int max);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetClientRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool ClientToScreen(IntPtr window, ref Point point);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool PostMessageW(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateJobObjectW(IntPtr security, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(SafeFileHandle job, int infoClass, ref JobLimits limits, uint bytes);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeFileHandle OpenProcess(uint access, bool inherit, uint processId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool IsProcessInJob(SafeFileHandle process, SafeFileHandle job, [MarshalAs(UnmanagedType.Bool)] out bool result);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(IntPtr attributes, int count, uint flags, ref IntPtr bytes);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(IntPtr attributes, uint flags, UIntPtr name, IntPtr values, UIntPtr size, IntPtr oldValue, IntPtr oldSize);
+    [DllImport("kernel32.dll")]
+    private static extern void DeleteProcThreadAttributeList(IntPtr attributes);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(string program, StringBuilder command, IntPtr processSecurity, IntPtr threadSecurity,
+        bool inherit, uint flags, IntPtr environment, string directory, ref StartupInfoEx startup, out ProcessInfo process);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, ref SecurityAttributes security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(SafeFileHandle process, uint timeout);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(SafeFileHandle process, out uint code);
+}

@@ -1,0 +1,172 @@
+#requires -Version 7.2
+[CmdletBinding(DefaultParameterSetName = 'Run')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Run')]
+    [ValidateSet('ContextMenu', 'ThemeGroups', 'NativeMenu', IgnoreCase = $false)]
+    [string[]]$Scenario,
+
+    [Parameter(Mandatory, ParameterSetName = 'List')]
+    [switch]$List,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$Binary,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateRange(1, 8)]
+    [int]$Parallel = 2,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateRange(5, 180)]
+    [int]$TimeoutSeconds = 45,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$OutputRoot
+)
+
+$ErrorActionPreference = 'Stop'
+if ($List) {
+    'ContextMenu   Dracula で右クリックメニュー・アイコン・閉じた後の描画を検証'
+    'ThemeGroups   テーマのライト・ダーク分類と配色変更後の描画を検証'
+    'NativeMenu    Windows クラシックメニューを非表示デスクトップで描画して検証'
+    return
+}
+if (!$IsWindows) { throw 'UI テストには Windows が必要' }
+
+function Stop-Worker($Worker) {
+    if (!$Worker.HasExited) {
+        try { $Worker.Kill($true) }
+        catch [System.InvalidOperationException] {
+            if (!$Worker.HasExited) { throw }
+        }
+        if (!$Worker.WaitForExit(5000)) {
+            throw "UI テストワーカー PID $($Worker.Id) が終了しない"
+        }
+    }
+}
+
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+if (!$OutputRoot) { $OutputRoot = Join-Path $repo 'target/ui-test-runs' }
+$outputBase = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
+$runDirectory = Join-Path $outputBase "$stamp-$([Guid]::NewGuid().ToString('N'))"
+[void][IO.Directory]::CreateDirectory($runDirectory)
+Write-Host "Artifacts  $runDirectory"
+
+if ($Binary) {
+    $exe = (Resolve-Path -LiteralPath $Binary).Path
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {
+        throw "Altove の exe が見つからない: $exe"
+    }
+} else {
+    $nativeVisual = $Scenario -contains 'NativeMenu'
+    $targetName = if ($nativeVisual) { 'ui-test-build-native' } else { 'ui-test-build' }
+    $buildDirectory = Join-Path $repo "target/$targetName"
+    $buildLog = Join-Path $runDirectory 'build.log'
+    $previousBuildDir = $env:CARGO_BUILD_BUILD_DIR
+    Push-Location -LiteralPath $repo
+    try {
+        if (!$previousBuildDir) {
+            $env:CARGO_BUILD_BUILD_DIR = Join-Path $repo 'target'
+        }
+        $cargoArguments = @('build', '--locked', '--release', '--target-dir', $buildDirectory)
+        if ($nativeVisual) { $cargoArguments += '--features', 'ui-test-visuals' }
+        & cargo @cargoArguments *> $buildLog
+        if ($LASTEXITCODE -ne 0) {
+            throw "Release ビルド失敗 ($LASTEXITCODE): $buildLog"
+        }
+    } finally {
+        $env:CARGO_BUILD_BUILD_DIR = $previousBuildDir
+        Pop-Location
+    }
+    $exe = Join-Path $buildDirectory 'release/altove.exe'
+}
+
+$cases = [Collections.Generic.Queue[string]]::new()
+foreach ($name in ($Scenario | Select-Object -Unique)) { $cases.Enqueue($name) }
+$running = [Collections.Generic.List[object]]::new()
+$results = [Collections.Generic.List[object]]::new()
+$peakWorkers = 0
+$workerScript = Join-Path $PSScriptRoot 'Run-Case.ps1'
+
+try {
+    while ($cases.Count -or $running.Count) {
+        while ($cases.Count -and $running.Count -lt $Parallel) {
+            $name = $cases.Dequeue()
+            $directory = Join-Path $runDirectory $name
+            [void][IO.Directory]::CreateDirectory($directory)
+
+            $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            foreach ($argument in @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $workerScript,
+                '-Scenario', $name, '-Binary', $exe, '-Directory', $directory
+            )) { [void]$start.ArgumentList.Add($argument) }
+
+            $process = [Diagnostics.Process]::Start($start)
+            $running.Add([pscustomobject]@{
+                Name = $name
+                Directory = $directory
+                Process = $process
+                Stopwatch = [Diagnostics.Stopwatch]::StartNew()
+                Output = $process.StandardOutput.ReadToEndAsync()
+                Errors = $process.StandardError.ReadToEndAsync()
+            })
+            $peakWorkers = [Math]::Max($peakWorkers, $running.Count)
+        }
+
+        for ($index = $running.Count - 1; $index -ge 0; $index--) {
+            $work = $running[$index]
+            $timedOut = !$work.Process.HasExited -and $work.Stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds
+            if (!$work.Process.HasExited -and !$timedOut) { continue }
+            if ($timedOut) { Stop-Worker $work.Process }
+            $work.Stopwatch.Stop()
+            [IO.File]::WriteAllText((Join-Path $work.Directory 'worker.stdout.log'), $work.Output.GetAwaiter().GetResult())
+            [IO.File]::WriteAllText((Join-Path $work.Directory 'worker.stderr.log'), $work.Errors.GetAwaiter().GetResult())
+
+            $resultPath = Join-Path $work.Directory 'result.json'
+            if ($timedOut -or !(Test-Path -LiteralPath $resultPath)) {
+                $status = if ($timedOut) { 'timed_out' } else { 'failed' }
+                $reason = if ($timedOut) { "Exceeded ${TimeoutSeconds}s" } else { "Worker exited $($work.Process.ExitCode) before reporting" }
+                $result = [ordered]@{
+                    scenario = $work.Name
+                    status = $status
+                    reason = $reason
+                    duration_ms = $work.Stopwatch.ElapsedMilliseconds
+                }
+                $result | ConvertTo-Json | Set-Content -LiteralPath $resultPath -Encoding utf8
+            } else {
+                $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json -AsHashtable
+                if ($work.Process.ExitCode -ne 0 -and $result.status -eq 'passed') {
+                    $result.status = 'failed'
+                    $result.reason = "Worker exited $($work.Process.ExitCode)"
+                    $result | ConvertTo-Json | Set-Content -LiteralPath $resultPath -Encoding utf8
+                }
+            }
+            $results.Add($result)
+            Write-Host "$($result.status.ToUpperInvariant())  $($work.Name)  $($result.duration_ms) ms"
+            if ($result.reason) { Write-Host "  $($result.reason)" }
+            $work.Process.Dispose()
+            $running.RemoveAt($index)
+        }
+        if ($running.Count) { Start-Sleep -Milliseconds 100 }
+    }
+} finally {
+    foreach ($work in $running) {
+        try { Stop-Worker $work.Process }
+        catch { Write-Warning $_.Exception.Message }
+        finally { $work.Process.Dispose() }
+    }
+}
+
+[ordered]@{
+    binary = $exe
+    parallel = $Parallel
+    peak_workers = $peakWorkers
+    timeout_seconds = $TimeoutSeconds
+    scenarios = $results.ToArray()
+} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $runDirectory 'summary.json') -Encoding utf8
+if ($results.Where({ $_.status -ne 'passed' }).Count) { exit 1 }
+exit 0

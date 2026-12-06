@@ -1,0 +1,34 @@
+# Windows UI のバックグラウンド検証
+
+Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行する。ケースごとに別の Windows デスクトップと Altove プロセスを作り、指定したケースを並列で走らせる。どのケースも入力デスクトップを切り替えず、作成したウィンドウだけに操作を送る。
+
+## 実行
+
+リポジトリのルートで実行する。
+
+```powershell
+& ./tests/ui/Run.ps1 -List
+& ./tests/ui/Run.ps1 -Scenario ContextMenu,ThemeGroups,NativeMenu -Parallel 3
+```
+
+`-Scenario` に変更境界だけを指定する。上の例は3ケースを選ぶ。既定では Release をテスト専用の出力先へ一度ビルドする。既存の exe を使う場合は PowerShell から次のように指定する。
+
+```powershell
+& ./tests/ui/Run.ps1 -Scenario ContextMenu -Binary ./target/context-menu/release/altove.exe
+```
+
+## ケース
+
+- `ContextMenu` は Dracula 配色で右クリックし、Altove メニューの背景・項目・アイコンが描画され、Esc で閉じることを確認する。
+- `ThemeGroups` は設定でライトとダークが別の領域に並び、テーマ選択で設定画面の配色が切り替わることを確認する。
+- `NativeMenu` は Windows が生成するクラシックメニューのウィンドウとその描画を検証する。選択した項目の実行はこのケースの対象外。
+
+ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。このビルドでは、テストランナーが指定した非入力デスクトップ上でのみ最前面チェックを省き、Windows のメニューを実際に描画する。通常の Release の最前面制御は、このケースでは未検証。`-Binary` と `NativeMenu` を併用するなら、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
+
+## 証跡と隔離
+
+- `target/ui-test-runs/<run>/summary.json` にケース別の結果を出す。各ケースのディレクトリに PNG、Altove の標準出力・標準エラー、ワーカーのログ、`result.json` が残る。`-OutputRoot` で出力先を選べる。
+- 各プロセスは専用の `LOCALAPPDATA` を使う。テスト用の exe もケース単位で複製するため、実行中の通常版と別のファイルを使う。
+- 既定で各ケース45秒まで実行する。失敗またはタイムアウトが1件でもあれば、実行コマンドは終了コード1を返す。タイムアウトや中断時は、そのケース用のプロセスと子プロセスを終了する。
+
+新しい検証では `tests/ui/Scenarios.cs` に独立したケースを追加し、`Run.ps1` のケース一覧へ登録する。

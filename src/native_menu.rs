@@ -50,6 +50,10 @@ use crate::shell::{NativePidl, item_context_menu};
 #[path = "native_menu/icons.rs"]
 mod icons;
 
+#[cfg(feature = "ui-test-visuals")]
+#[path = "native_menu/test_desktop.rs"]
+mod test_desktop;
+
 const WORKER_ARG: &str = "--altove-native-menu-worker";
 const FIRST_NATIVE_ID: u32 = 32;
 const LAST_NATIVE_ID: u32 = 0x7fff;
@@ -696,8 +700,12 @@ fn worker_menu(
         return Err("Windows からメニュー項目を取得できない".into());
     }
     write_message(&mut *output, &WireEvent::Prepared).map_err(|error| error.to_string())?;
+    #[cfg(feature = "ui-test-visuals")]
+    let private_visual_test = test_desktop::allows_background_menu(parent_window);
+    #[cfg(not(feature = "ui-test-visuals"))]
+    let private_visual_test = false;
     if !unsafe { IsWindow(Some(parent_window)) }.as_bool()
-        || unsafe { GetForegroundWindow() } != parent_window
+        || (!private_visual_test && unsafe { GetForegroundWindow() } != parent_window)
     {
         return Err("Altove のウィンドウが最前面にない".into());
     }
@@ -706,7 +714,7 @@ fn worker_menu(
         version2: menu.cast().ok(),
     };
     let _ = unsafe { ShowWindow(host.0, SW_SHOWNOACTIVATE) };
-    if !unsafe { SetForegroundWindow(host.0) }.as_bool() {
+    if !private_visual_test && !unsafe { SetForegroundWindow(host.0) }.as_bool() {
         return Err("Windows メニューにフォーカスを移せない".into());
     }
     let ready = write_message(&mut *output, &WireEvent::Ready(host.0.0 as isize));
