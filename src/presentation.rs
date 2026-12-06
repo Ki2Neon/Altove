@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 #[path = "presentation/assets.rs"]
 mod assets;
+pub(crate) mod devices;
 #[path = "presentation/namespace.rs"]
 mod namespace;
 
@@ -38,6 +39,7 @@ pub struct ShellRow {
 
 #[derive(Clone, Debug)]
 pub struct KnownFolder {
+    pub kind: crate::prefs::KnownLocation,
     pub name: OsString,
     pub path: PathBuf,
 }

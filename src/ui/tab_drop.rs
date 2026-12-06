@@ -1,8 +1,8 @@
-use gpui::{App, Context, Global, Window, point, px};
+use gpui::{App, Context, Global, Pixels, Point, Window, point, px};
 use windows::Win32::{
     Foundation::{HWND, POINT},
-    Graphics::Gdi::ScreenToClient,
-    UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, WindowFromPoint},
+    Graphics::Gdi::{ClientToScreen, ScreenToClient},
+    UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
 };
 
 use super::{Explorer, TabDrag, owner_hwnd};
@@ -26,7 +26,12 @@ pub(super) fn forget_tab_drag(drag: TabDrag, app: &mut App) {
 }
 
 impl Explorer {
-    pub(super) fn drop_tab_across_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn drop_tab_across_windows(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let source = window.window_handle();
         let Some(drag) = cx.try_global::<TabDragState>().and_then(|state| state.0) else {
             return;
@@ -35,17 +40,29 @@ impl Explorer {
             return;
         }
         forget_tab_drag(drag, cx);
-        if self.operation.is_some() || self.find_tab(drag.tab).is_none() {
+        if !self.can_transfer_tabs() || self.find_tab(drag.tab).is_none() {
             return;
         }
-        let mut screen_position = POINT::default();
-        if unsafe { GetCursorPos(&mut screen_position) }.is_err() {
+        let scale = window.scale_factor();
+        let mut screen_position = POINT {
+            x: (f32::from(position.x) * scale).round() as i32,
+            y: (f32::from(position.y) * scale).round() as i32,
+        };
+        let owner = HWND(owner_hwnd(window) as *mut _);
+        if !unsafe { ClientToScreen(owner, &mut screen_position) }.as_bool() {
             return;
         }
         // GPUI captures the mouse, so the release reaches the source window.
         let hit = unsafe { WindowFromPoint(screen_position) };
         let target = unsafe { GetAncestor(hit, GA_ROOT) }.0 as isize;
-        if target == 0 || target == owner_hwnd(window) {
+        let viewport = window.viewport_size();
+        if target == owner_hwnd(window)
+            || (target == 0
+                && position.x >= px(0.)
+                && position.x < viewport.width
+                && position.y >= px(0.)
+                && position.y < viewport.height)
+        {
             return;
         }
         cx.stop_active_drag(window);
@@ -66,8 +83,15 @@ impl Explorer {
                     true
                 });
                 if found.unwrap_or(false) {
-                    break;
+                    return;
                 }
+            }
+            if let Some(source) = source.downcast::<Self>() {
+                let _ = source.update(app, |this, window, cx| {
+                    if let Some(index) = this.find_tab(drag.tab) {
+                        this.move_tab_to_window(index, window, cx);
+                    }
+                });
             }
         });
     }
@@ -93,21 +117,36 @@ impl Explorer {
         {
             return;
         }
-        let target = if strip.contains(&pointer) {
-            let unscrolled_pointer = pointer - self.tab_strip.offset();
-            self.tabs.iter().enumerate().find_map(|(index, tab)| {
-                self.tab_strip
-                    .bounds_for_item(index)
-                    .filter(|bounds| bounds.contains(&unscrolled_pointer))
-                    .map(|_| tab.id)
-            })
-        } else {
-            None
-        };
+        let target = self.tab_insertion(pointer);
         let previous_count = self.tabs.len();
         self.receive_tab(drag, target, window, cx);
         if self.tabs.len() > previous_count {
             window.activate_window();
         }
+    }
+
+    pub(super) fn tab_insertion(&self, pointer: Point<Pixels>) -> Option<u64> {
+        let strip = self.tab_strip.bounds();
+        if pointer.x >= strip.right() {
+            return None;
+        }
+        let pointer = pointer - self.tab_strip.offset();
+        self.tabs.iter().enumerate().find_map(|(index, tab)| {
+            self.tab_strip
+                .bounds_for_item(index)
+                .filter(|bounds| pointer.x < bounds.left() + bounds.size.width / 2.)
+                .map(|_| tab.id)
+        })
+    }
+
+    pub(super) fn cancel_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = cx.try_global::<TabDragState>().and_then(|state| state.0) else {
+            return false;
+        };
+        if drag.window != window.window_handle() {
+            return false;
+        }
+        forget_tab_drag(drag, cx);
+        cx.stop_active_drag(window)
     }
 }

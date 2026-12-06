@@ -1,0 +1,804 @@
+use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    sync::Arc,
+};
+
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, POINT, WAIT_OBJECT_0},
+        Graphics::Gdi::{
+            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
+            DeleteDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+        },
+        System::Threading::{CreateEventW, INFINITE, SetEvent},
+        UI::{
+            Shell::{CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, SEE_MASK_UNICODE},
+            WindowsAndMessaging::{
+                DispatchMessageW, GetMenuItemInfoW, GetSubMenu, MENUITEMINFOW, MFS_CHECKED,
+                MFS_DEFAULT, MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE,
+                MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, MWMO_INPUTAVAILABLE,
+                MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, WM_QUIT,
+                WM_UNINITMENUPOPUP,
+            },
+        },
+    },
+    core::PWSTR,
+};
+
+use super::*;
+
+const MAX_ITEMS: u32 = 512;
+const MAX_DEPTH: usize = 32;
+const MAX_LABEL_UNITS: u32 = 4096;
+const MAX_BITMAP_SIZE: i32 = 64;
+const BITMAP_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemedAction {
+    Open { branch: u64, position: u32 },
+    Back { branch: u64 },
+    Invoke { branch: u64, position: u32 },
+}
+
+impl ThemedAction {
+    pub fn branch(self) -> u64 {
+        match self {
+            Self::Open { branch, .. } | Self::Back { branch } | Self::Invoke { branch, .. } => {
+                branch
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThemedContent {
+    pub branch: u64,
+    pub title: Option<String>,
+    pub rows: Vec<ThemedRow>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThemedRow {
+    pub title: String,
+    pub shortcut: Option<String>,
+    pub kind: ThemedRowKind,
+    pub enabled: bool,
+    pub checked: bool,
+    pub default_item: bool,
+    pub equivalent: Option<MenuAction>,
+    pub bitmap: Option<MenuBitmap>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemedRowKind {
+    Separator,
+    Submenu(u32),
+    Command(u32),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MenuBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Input {
+    Action(ThemedAction),
+    Confirm,
+}
+
+pub(super) fn wait(
+    token: u64,
+    state: &State,
+    results: &Sender<MenuResult>,
+    helper: &mut MenuHelper,
+    actions: Receiver<ThemedAction>,
+    timing: Option<MenuTiming>,
+) -> Result<NativeOutcome, String> {
+    let input = helper.input.as_mut().expect("worker input");
+    let mut deadline = Some(Instant::now() + STARTUP_TIMEOUT);
+    let mut authorized = false;
+    loop {
+        let Some(phase) = menu_phase(state, token) else {
+            return Ok(NativeOutcome::Dismissed);
+        };
+        if phase == Phase::Confirmed && !authorized {
+            write_message(&mut *input, &Input::Confirm).map_err(|error| error.to_string())?;
+            authorized = true;
+            deadline = None;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("Windows のメニューから応答がない".into());
+        }
+        if phase == Phase::Opening
+            && deadline.is_none()
+            && let Ok(action) = actions.try_recv()
+        {
+            write_message(&mut *input, &Input::Action(action))
+                .map_err(|error| error.to_string())?;
+            deadline = Some(Instant::now() + STARTUP_TIMEOUT);
+        }
+        match helper.events.recv_timeout(POLL) {
+            Ok(WireEvent::Parked) => {
+                if let Some(timing) = timing {
+                    timing.sample("ole_ready");
+                }
+            }
+            Ok(WireEvent::Themed(content)) => {
+                if let Some(timing) = timing {
+                    timing.sample(if content.title.is_none() {
+                        "themed_root"
+                    } else {
+                        "themed_submenu"
+                    });
+                }
+                results
+                    .send_timeout(
+                        MenuResult {
+                            token,
+                            result: Ok(NativeOutcome::Themed(content)),
+                        },
+                        POLL,
+                    )
+                    .map_err(|_| "Windows の項目を表示できない".to_owned())?;
+                deadline = None;
+            }
+            Ok(WireEvent::Selected) => {
+                if !request_confirmation(token, state, results)? {
+                    return Ok(NativeOutcome::Dismissed);
+                }
+                deadline = Some(Instant::now() + CONFIRM_TIMEOUT);
+            }
+            Ok(WireEvent::Invoked) => return Ok(NativeOutcome::Invoked),
+            Ok(WireEvent::Dismissed) => return Ok(NativeOutcome::Dismissed),
+            Ok(WireEvent::Failed(error)) => return Err(error),
+            Ok(_) => return Err("Windows メニューの応答が無効".into()),
+            Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                return Err("Windows のメニューが終了した".into());
+            }
+        }
+    }
+}
+
+/// Stdin is read on a plain thread so the COM STA can dispatch Windows messages while idle.
+struct StaInput {
+    input: Receiver<Input>,
+    ready: Arc<OwnedHandle>,
+}
+
+impl StaInput {
+    fn listen() -> Result<Self, String> {
+        let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+            .map_err(|error| error.to_string())?;
+        let ready = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
+        let signal = ready.clone();
+        let (output, input) = flume::bounded(1);
+        thread::Builder::new()
+            .name("altove-shell-menu-input".into())
+            .spawn(move || {
+                let mut stdin = io::stdin().lock();
+                while let Ok(Some(message)) = read_message(&mut stdin) {
+                    if output.send(message).is_err() {
+                        break;
+                    }
+                    let _ = unsafe { SetEvent(HANDLE(signal.as_raw_handle())) };
+                }
+                drop(output);
+                let _ = unsafe { SetEvent(HANDLE(signal.as_raw_handle())) };
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self { input, ready })
+    }
+
+    fn next(&self) -> Result<Option<Input>, String> {
+        loop {
+            match self.input.try_recv() {
+                Ok(input) => return Ok(Some(input)),
+                Err(flume::TryRecvError::Disconnected) => return Ok(None),
+                Err(flume::TryRecvError::Empty) => {}
+            }
+            let handles = [HANDLE(self.ready.as_raw_handle())];
+            let event = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if event == WAIT_OBJECT_0 {
+                continue;
+            }
+            if event.0 != WAIT_OBJECT_0.0 + 1 {
+                return Err(Error::from_win32().to_string());
+            }
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if message.message == WM_QUIT {
+                    return Ok(None);
+                }
+                unsafe { DispatchMessageW(&message) };
+            }
+        }
+    }
+}
+
+struct Branch {
+    menu: HMENU,
+    title: String,
+}
+
+#[derive(Clone, Copy)]
+enum Node {
+    Submenu(HMENU),
+    Command(u32),
+}
+
+impl Node {
+    fn still_present(&self, menu: HMENU, position: u32) -> bool {
+        let mut item = menu_item(MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU);
+        if unsafe { GetMenuItemInfoW(menu, position, true, &mut item) }.is_err()
+            || (item.fType & (MFT_OWNERDRAW | MFT_SEPARATOR)).0 != 0
+            || (item.fState & MFS_DISABLED).0 != 0
+        {
+            return false;
+        }
+        match self {
+            Self::Submenu(submenu) => item.hSubMenu == *submenu,
+            Self::Command(ordinal) => {
+                item.hSubMenu.is_invalid() && item.wID == FIRST_NATIVE_ID + ordinal
+            }
+        }
+    }
+}
+
+struct Session<'a> {
+    root: HMENU,
+    command_count: u32,
+    context: &'a IContextMenu,
+    handlers: MenuHandlers,
+    target: &'a WireTarget,
+    branches: Vec<Branch>,
+    nodes: Vec<(u32, Node)>,
+    revision: u64,
+}
+
+impl Session<'_> {
+    fn menu(&self) -> HMENU {
+        self.branches.last().map_or(self.root, |branch| branch.menu)
+    }
+
+    fn notify(&self, menu: HMENU, position: u32, message: u32) {
+        let wparam = WPARAM(menu.0 as usize);
+        let lparam = LPARAM(position as isize);
+        unsafe {
+            if let Some(handler) = &self.handlers.version3 {
+                let mut result = LRESULT(0);
+                let _ = handler.HandleMenuMsg2(message, wparam, lparam, Some(&mut result));
+            } else if let Some(handler) = &self.handlers.version2 {
+                let _ = handler.HandleMenuMsg(message, wparam, lparam);
+            }
+        }
+    }
+
+    fn content(&mut self) -> ThemedContent {
+        self.revision += 1;
+        self.nodes.clear();
+        let menu = self.menu();
+        let mut budget = BITMAP_BYTES;
+        let mut rows = Vec::new();
+        let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
+        for position in 0..count.min(MAX_ITEMS) {
+            let Some((row, node)) = self.row(menu, position, &mut budget) else {
+                continue;
+            };
+            if row.kind == ThemedRowKind::Separator
+                && rows
+                    .last()
+                    .is_none_or(|row: &ThemedRow| row.kind == ThemedRowKind::Separator)
+            {
+                continue;
+            }
+            if row.enabled
+                && let Some(node) = node
+            {
+                self.nodes.push((position, node));
+            }
+            rows.push(row);
+        }
+        if rows
+            .last()
+            .is_some_and(|row| row.kind == ThemedRowKind::Separator)
+        {
+            rows.pop();
+        }
+        ThemedContent {
+            branch: self.revision,
+            title: self.branches.last().map(|branch| branch.title.clone()),
+            rows,
+        }
+    }
+
+    fn row(
+        &self,
+        menu: HMENU,
+        position: u32,
+        budget: &mut usize,
+    ) -> Option<(ThemedRow, Option<Node>)> {
+        let mut item =
+            menu_item(MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_BITMAP | MIIM_STRING);
+        unsafe { GetMenuItemInfoW(menu, position, true, &mut item) }.ok()?;
+        let kind = if (item.fType & MFT_OWNERDRAW).0 != 0 {
+            return None;
+        } else if (item.fType & MFT_SEPARATOR).0 != 0 {
+            ThemedRowKind::Separator
+        } else if !item.hSubMenu.is_invalid() {
+            ThemedRowKind::Submenu(position)
+        } else if ordinal(item.wID, self.command_count).is_some() {
+            ThemedRowKind::Command(position)
+        } else {
+            return None;
+        };
+
+        let (title, shortcut) = if kind == ThemedRowKind::Separator {
+            (String::new(), None)
+        } else {
+            item_label(menu, position, item.cch)?
+        };
+        let node = match kind {
+            ThemedRowKind::Separator => None,
+            ThemedRowKind::Submenu(_) => Some(Node::Submenu(item.hSubMenu)),
+            ThemedRowKind::Command(_) => ordinal(item.wID, self.command_count).map(Node::Command),
+        };
+        let equivalent = match &node {
+            Some(Node::Command(ordinal)) => {
+                command_action(self.target, command_verb(self.context, *ordinal).as_deref())
+            }
+            _ => None,
+        };
+        let bitmap = copy_bitmap(item.hbmpItem, *budget);
+        if let Some(bitmap) = &bitmap {
+            *budget -= bitmap.bgra.len();
+        }
+        Some((
+            ThemedRow {
+                title,
+                shortcut,
+                enabled: (item.fState & MFS_DISABLED).0 == 0,
+                checked: (item.fState & MFS_CHECKED).0 != 0,
+                default_item: (item.fState & MFS_DEFAULT).0 != 0,
+                kind,
+                equivalent,
+                bitmap,
+            },
+            node,
+        ))
+    }
+
+    fn node(&self, position: u32) -> Result<&Node, String> {
+        self.nodes
+            .iter()
+            .find_map(|(item_position, node)| {
+                (*item_position == position && node.still_present(self.menu(), position))
+                    .then_some(node)
+            })
+            .ok_or_else(|| "Windows の項目が変更された".to_owned())
+    }
+
+    fn open(&mut self, position: u32) -> Result<(), String> {
+        let Node::Submenu(menu) = *self.node(position)? else {
+            return Err("Windows のサブメニューを開けない".into());
+        };
+        if self.branches.len() >= MAX_DEPTH
+            || self.root == menu
+            || self.branches.iter().any(|branch| branch.menu == menu)
+        {
+            return Err("Windows のサブメニュー階層を表示できない".into());
+        }
+        let (item, _) = self
+            .row(self.menu(), position, &mut 0)
+            .ok_or("Windows のサブメニュー名を取得できない")?;
+        self.notify(menu, position, WM_INITMENUPOPUP);
+        let current = unsafe { GetSubMenu(self.menu(), position as i32) };
+        if current != menu {
+            return Err("Windows のサブメニューが変更された".into());
+        }
+        self.branches.push(Branch {
+            menu,
+            title: item.title,
+        });
+        Ok(())
+    }
+
+    fn back(&mut self) {
+        if let Some(branch) = self.branches.pop() {
+            self.notify(branch.menu, 0, WM_UNINITMENUPOPUP);
+        }
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        while !self.branches.is_empty() {
+            self.back();
+        }
+        self.notify(self.root, 0, WM_UNINITMENUPOPUP);
+    }
+}
+
+pub(super) fn worker(request: WireRequest, output: &mut impl Write) -> Result<WireEvent, String> {
+    let parent = HWND(request.owner as *mut _);
+    if !unsafe { IsWindow(Some(parent)) }.as_bool() {
+        return Err("Altove のウィンドウを利用できない".into());
+    }
+    let input = StaInput::listen()?;
+    let host = MenuWindow::new()?;
+    let (context, _items) = create_menu(host.0, &request.target)?;
+    let popup = Popup(unsafe { CreatePopupMenu() }.map_err(|error| error.to_string())?);
+    let mut flags = CMF_EXTENDEDVERBS;
+    if matches!(&request.target, WireTarget::Paths(paths) if paths.len() == 1) {
+        flags |= CMF_CANRENAME;
+    }
+    let query =
+        unsafe { context.QueryContextMenu(popup.0, 0, FIRST_NATIVE_ID, LAST_NATIVE_ID, flags) };
+    query.ok().map_err(|error| error.to_string())?;
+    let mut session = Session {
+        root: popup.0,
+        command_count: query.0 as u32 & 0xffff,
+        target: &request.target,
+        handlers: MenuHandlers {
+            version3: context.cast().ok(),
+            version2: context.cast().ok(),
+        },
+        context: &context,
+        branches: Vec::new(),
+        nodes: Vec::new(),
+        revision: 0,
+    };
+    session.notify(session.root, 0, WM_INITMENUPOPUP);
+    loop {
+        write_message(&mut *output, &WireEvent::Themed(session.content()))
+            .map_err(|error| error.to_string())?;
+        let Some(Input::Action(action)) = input.next()? else {
+            return Ok(WireEvent::Dismissed);
+        };
+        if action.branch() != session.revision {
+            return Err("Windows メニューの表示先が変わった".into());
+        }
+        match action {
+            ThemedAction::Open { position, .. } => session.open(position)?,
+            ThemedAction::Back { .. } => session.back(),
+            ThemedAction::Invoke { position, .. } => {
+                let Node::Command(ordinal) = *session.node(position)? else {
+                    return Err("Windows の操作を実行できない".into());
+                };
+                write_message(&mut *output, &WireEvent::Selected)
+                    .map_err(|error| error.to_string())?;
+                if !matches!(input.next()?, Some(Input::Confirm))
+                    || !unsafe { IsWindow(Some(parent)) }.as_bool()
+                {
+                    return Ok(WireEvent::Dismissed);
+                }
+                if !matches!(session.node(position)?, Node::Command(current) if *current == ordinal)
+                {
+                    return Err("Windows の項目が変更された".into());
+                }
+                invoke(
+                    &context,
+                    host.0,
+                    ordinal,
+                    POINT {
+                        x: request.x,
+                        y: request.y,
+                    },
+                )?;
+                return Ok(WireEvent::Invoked);
+            }
+        }
+    }
+}
+
+fn invoke(context: &IContextMenu, hwnd: HWND, ordinal: u32, position: POINT) -> Result<(), String> {
+    let verb = ordinal as usize;
+    let command = CMINVOKECOMMANDINFOEX {
+        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+        hwnd,
+        lpVerb: PCSTR(verb as *const u8),
+        lpVerbW: PCWSTR(verb as *const u16),
+        nShow: SW_SHOWNORMAL.0,
+        ptInvoke: position,
+        ..Default::default()
+    };
+    // The extended structure begins with the layout consumed by InvokeCommand.
+    unsafe { context.InvokeCommand((&raw const command).cast()) }.map_err(|error| error.to_string())
+}
+
+fn ordinal(id: u32, command_count: u32) -> Option<u32> {
+    (FIRST_NATIVE_ID..=LAST_NATIVE_ID)
+        .contains(&id)
+        .then(|| id - FIRST_NATIVE_ID)
+        .filter(|ordinal| *ordinal < command_count)
+}
+
+fn menu_item(mask: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_MASK) -> MENUITEMINFOW {
+    MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: mask,
+        ..Default::default()
+    }
+}
+
+fn item_label(menu: HMENU, position: u32, length: u32) -> Option<(String, Option<String>)> {
+    if !(1..=MAX_LABEL_UNITS).contains(&length) {
+        return None;
+    }
+    let mut label = vec![0; length as usize + 1];
+    let mut item = menu_item(MIIM_STRING);
+    item.dwTypeData = PWSTR(label.as_mut_ptr());
+    item.cch = label.len() as u32;
+    unsafe { GetMenuItemInfoW(menu, position, true, &mut item) }.ok()?;
+    display_label(&String::from_utf16_lossy(
+        label.split(|unit| *unit == 0).next()?,
+    ))
+}
+
+fn display_label(label: &str) -> Option<(String, Option<String>)> {
+    let (title, shortcut) = label
+        .split_once('\t')
+        .map_or((label, None), |(title, key)| (title, Some(key)));
+    let mut chars = title.trim().chars().peekable();
+    let mut display = String::new();
+    while let Some(character) = chars.next() {
+        if character == '&' {
+            if chars.next_if_eq(&'&').is_some() {
+                display.push('&');
+            }
+        } else {
+            display.push(character);
+        }
+    }
+    (!display.is_empty()).then(|| {
+        (
+            display,
+            shortcut.filter(|key| !key.is_empty()).map(str::to_owned),
+        )
+    })
+}
+
+fn copy_bitmap(bitmap: HBITMAP, budget: usize) -> Option<MenuBitmap> {
+    // Small pseudo-handles describe system art and callback drawing, not transferable bitmaps.
+    let value = bitmap.0 as isize;
+    if value <= 32 || budget < 4 {
+        return None;
+    }
+    let mut object = BITMAP::default();
+    let read = unsafe {
+        GetObjectW(
+            HGDIOBJ(bitmap.0),
+            size_of::<BITMAP>() as i32,
+            Some((&raw mut object).cast()),
+        )
+    };
+    if read != size_of::<BITMAP>() as i32
+        || !(1..=MAX_BITMAP_SIZE).contains(&object.bmWidth)
+        || !(1..=MAX_BITMAP_SIZE).contains(&object.bmHeight)
+    {
+        return None;
+    }
+    let (width, height) = (object.bmWidth, object.bmHeight);
+    let size = (width * height * 4) as usize;
+    if size > budget {
+        return None;
+    }
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        return None;
+    }
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = vec![0; size];
+    let copied = unsafe {
+        GetDIBits(
+            dc,
+            bitmap,
+            0,
+            height as u32,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        )
+    };
+    let _ = unsafe { DeleteDC(dc) };
+    if copied != height {
+        return None;
+    }
+    if !bgra.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+    }
+    Some(MenuBitmap {
+        width: width as u32,
+        height: height as u32,
+        bgra,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::{
+        Win32::{
+            Foundation::{E_NOTIMPL, S_OK},
+            UI::{
+                Shell::{IContextMenu_Impl, IContextMenu2_Impl, IContextMenu3_Impl},
+                WindowsAndMessaging::{MF_POPUP, MF_STRING},
+            },
+        },
+        core::{HRESULT, implement},
+    };
+
+    #[test]
+    fn themed_labels_keep_literal_ampersands_and_shortcut_text() {
+        assert_eq!(
+            display_label("&Foo && Bar\tCtrl+F"),
+            Some(("Foo & Bar".into(), Some("Ctrl+F".into())))
+        );
+        assert_eq!(
+            display_label("フォルダー(&F)"),
+            Some(("フォルダー(F)".into(), None))
+        );
+        assert_eq!(display_label("&"), None);
+    }
+
+    #[test]
+    fn themed_command_ids_must_be_inside_this_contexts_reserved_range() {
+        assert_eq!(ordinal(FIRST_NATIVE_ID - 1, 2), None);
+        assert_eq!(ordinal(FIRST_NATIVE_ID, 2), Some(0));
+        assert_eq!(ordinal(FIRST_NATIVE_ID + 1, 2), Some(1));
+        assert_eq!(ordinal(FIRST_NATIVE_ID + 2, 2), None);
+        assert_eq!(ordinal(LAST_NATIVE_ID + 1, u32::MAX), None);
+    }
+
+    #[test]
+    fn live_hmenu_rejects_changed_disabled_and_owner_drawn_actions() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnableMenuItem, MF_BYPOSITION, MF_GRAYED, MF_OWNERDRAW, MF_STRING,
+        };
+
+        let popup = Popup(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe { AppendMenuW(popup.0, MF_STRING, FIRST_NATIVE_ID as usize, w!("&Windows")) }
+            .unwrap();
+        unsafe {
+            AppendMenuW(
+                popup.0,
+                MF_OWNERDRAW,
+                FIRST_NATIVE_ID as usize + 1,
+                PCWSTR::null(),
+            )
+        }
+        .unwrap();
+        assert!(Node::Command(0).still_present(popup.0, 0));
+        assert!(!Node::Command(1).still_present(popup.0, 0));
+        assert!(!Node::Command(1).still_present(popup.0, 1));
+        let _ = unsafe { EnableMenuItem(popup.0, 0, MF_BYPOSITION | MF_GRAYED) };
+        assert!(!Node::Command(0).still_present(popup.0, 0));
+    }
+
+    #[implement(IContextMenu3)]
+    struct DynamicMenu {
+        child: HMENU,
+        invoked: Arc<AtomicU32>,
+    }
+
+    impl IContextMenu_Impl for DynamicMenu_Impl {
+        fn QueryContextMenu(&self, _: HMENU, _: u32, _: u32, _: u32, _: u32) -> HRESULT {
+            S_OK
+        }
+
+        fn InvokeCommand(&self, command: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
+            let ordinal = unsafe { (*command).lpVerb.0 } as u32;
+            self.invoked.store(ordinal, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn GetCommandString(
+            &self,
+            _: usize,
+            _: u32,
+            _: *const u32,
+            _: PSTR,
+            _: u32,
+        ) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    impl IContextMenu2_Impl for DynamicMenu_Impl {
+        fn HandleMenuMsg(&self, _: u32, _: WPARAM, _: LPARAM) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl IContextMenu3_Impl for DynamicMenu_Impl {
+        fn HandleMenuMsg2(
+            &self,
+            message: u32,
+            popup: WPARAM,
+            _: LPARAM,
+            _: *mut LRESULT,
+        ) -> windows::core::Result<()> {
+            if message == WM_INITMENUPOPUP
+                && popup.0 == self.child.0 as usize
+                && unsafe { GetMenuItemCount(Some(self.child)) } == 0
+            {
+                unsafe {
+                    AppendMenuW(
+                        self.child,
+                        MF_STRING,
+                        (FIRST_NATIVE_ID + 3) as usize,
+                        w!("Dynamic &Action"),
+                    )
+                }?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dynamic_submenu_populates_on_open_and_keeps_original_ordinal() {
+        let root = Popup(unsafe { CreatePopupMenu() }.unwrap());
+        let child = unsafe { CreatePopupMenu() }.unwrap();
+        unsafe { AppendMenuW(root.0, MF_POPUP, child.0 as usize, w!("&Expand")) }.unwrap();
+        let invoked = Arc::new(AtomicU32::new(u32::MAX));
+        let handler: IContextMenu3 = DynamicMenu {
+            child,
+            invoked: invoked.clone(),
+        }
+        .into();
+        let context = handler.cast::<IContextMenu>().unwrap();
+        let mut session = Session {
+            root: root.0,
+            context: &context,
+            target: &WireTarget::Background(Vec::new()),
+            command_count: 4,
+            handlers: MenuHandlers {
+                version3: Some(handler),
+                version2: None,
+            },
+            branches: Vec::new(),
+            nodes: Vec::new(),
+            revision: 0,
+        };
+        let root_content = session.content();
+        assert_eq!(root_content.rows[0].kind, ThemedRowKind::Submenu(0));
+        assert_eq!(unsafe { GetMenuItemCount(Some(child)) }, 0);
+        session.open(0).unwrap();
+        let nested = session.content();
+        assert_ne!(nested.branch, root_content.branch);
+        assert_eq!(nested.title.as_deref(), Some("Expand"));
+        assert_eq!(nested.rows[0].title, "Dynamic Action");
+        let Node::Command(command) = *session.node(0).unwrap() else {
+            panic!("expected a Windows command")
+        };
+        invoke(&context, HWND::default(), command, POINT::default()).unwrap();
+        assert_eq!(invoked.load(Ordering::Relaxed), 3);
+        session.back();
+        assert!(session.content().title.is_none());
+    }
+}

@@ -105,6 +105,22 @@ public sealed class PrivateDesktop : IDisposable
         return reader.ReadToEnd();
     }
 
+    public void LaunchAnother(string folder)
+    {
+        ThrowIfDisposed();
+        string directory = Path.GetDirectoryName(StandardOutputPath);
+        string profile = Path.GetDirectoryName(Path.GetDirectoryName(PreferencesPath));
+        string logName = "launcher-" + Guid.NewGuid().ToString("N");
+        var launch = Launch(Path.Combine(directory, "altove.exe"), folder, directory, profile,
+            Path.Combine(directory, "tmp"), logName);
+        using var thread = new SafeFileHandle(launch.Thread, true);
+        using var launcher = new SafeFileHandle(launch.Process, true);
+        if (WaitForSingleObject(launcher, 6000) != ObjectSignaled)
+            throw new TimeoutException("The additional launch did not hand off to the original Altove process.");
+        if (!GetExitCodeProcess(launcher, out uint code) || code != 0)
+            throw new InvalidOperationException("The additional launch failed. See " + Path.Combine(directory, logName + ".stderr.log"));
+    }
+
     public IntPtr WaitForWindow(string expectedTitle = null, int timeoutMs = 10000)
     {
         var timer = Stopwatch.StartNew();
@@ -152,6 +168,17 @@ public sealed class PrivateDesktop : IDisposable
     public IntPtr FindNativeMenu() =>
         Windows(includeChildProcesses: true).FirstOrDefault(window => HasClass(window, "#32768"));
 
+    public IReadOnlyList<IntPtr> ExplorerWindows() =>
+        Windows().Where(window => HasClass(window, "Zed::Window")).ToArray();
+
+    public string Title(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        var title = new StringBuilder(512);
+        GetWindowTextW(window, title, title.Capacity);
+        return title.ToString();
+    }
+
     public void DismissNativeMenu(IntPtr menu)
     {
         var windows = Windows(includeChildProcesses: true);
@@ -190,6 +217,69 @@ public sealed class PrivateDesktop : IDisposable
         Post(window, 0x0200, 0, point); // WM_MOUSEMOVE
         Post(window, right ? 0x0204u : 0x0201u, right ? 2u : 1u, point);
         Post(window, right ? 0x0205u : 0x0202u, 0, point);
+    }
+
+    public void Drag(IntPtr window, int fromX, int fromY, int toX, int toY, Action beforeRelease = null)
+    {
+        RequireClientPoint(window, fromX, fromY);
+        if (toX is < short.MinValue or > short.MaxValue || toY is < short.MinValue or > short.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(toX));
+        int start = PackedPoint(fromX, fromY);
+        Post(window, 0x0200, 0, start);
+        Post(window, 0x0201, 1, start);
+        try
+        {
+            for (int step = 1; step <= 5; step++)
+            {
+                int x = fromX + (toX - fromX) * step / 5;
+                int y = fromY + (toY - fromY) * step / 5;
+                Post(window, 0x0200, 1, PackedPoint(x, y));
+                Thread.Sleep(35);
+            }
+            beforeRelease?.Invoke();
+        }
+        finally
+        {
+            Post(window, 0x0202, 0, PackedPoint(toX, toY));
+        }
+    }
+
+    public void OffsetWindow(IntPtr window, int deltaX, int deltaY)
+    {
+        RequireOwnedWindow(window);
+        WithPhysicalCoordinates(() =>
+        {
+            if (!GetWindowRect(window, out Rect bounds))
+                throw LastError("GetWindowRect");
+            const uint preserveSizeOrderAndActivation = 0x0001 | 0x0004 | 0x0010;
+            if (!SetWindowPos(window, IntPtr.Zero, bounds.Left + deltaX, bounds.Top + deltaY,
+                0, 0, preserveSizeOrderAndActivation))
+                throw LastError("SetWindowPos");
+            return true;
+        });
+    }
+
+    public void DragBetweenWindows(IntPtr from, int fromX, int fromY, IntPtr to, int toX, int toY)
+    {
+        RequireClientPoint(to, toX, toY);
+        Point target = WithPhysicalCoordinates(() =>
+        {
+            var point = new Point { X = toX, Y = toY };
+            var origin = new Point();
+            if (!ClientToScreen(to, ref point) || !ClientToScreen(from, ref origin))
+                throw LastError("ClientToScreen");
+            return new Point { X = point.X - origin.X, Y = point.Y - origin.Y };
+        });
+        Drag(from, fromX, fromY, target.X, target.Y);
+    }
+
+    public void NavigationButton(IntPtr window, int x, int y, bool forward)
+    {
+        RequireClientPoint(window, x, y);
+        uint button = (forward ? 2u : 1u) << 16;
+        int point = PackedPoint(x, y);
+        Post(window, 0x020b, button, point); // WM_XBUTTONDOWN
+        Post(window, 0x020c, button, point); // WM_XBUTTONUP
     }
 
     public void Wheel(IntPtr window, int clientX, int clientY, int delta, bool horizontal = false)
@@ -262,11 +352,14 @@ public sealed class PrivateDesktop : IDisposable
         }
     }
 
-    private ProcessInfo Launch(string executable, string folder, string directory, string profile, string temporary)
+    private ProcessInfo Launch(string executable, string folder, string directory, string profile, string temporary,
+        string logName = null)
     {
         using var input = OpenHandle("NUL", 0x80000000, 3); // GENERIC_READ, OPEN_EXISTING
-        using var output = OpenHandle(StandardOutputPath, 0x40000000, 1); // GENERIC_WRITE, CREATE_NEW
-        using var error = OpenHandle(StandardErrorPath, 0x40000000, 1);
+        string outputPath = logName == null ? StandardOutputPath : Path.Combine(directory, logName + ".stdout.log");
+        string errorPath = logName == null ? StandardErrorPath : Path.Combine(directory, logName + ".stderr.log");
+        using var output = OpenHandle(outputPath, 0x40000000, 1); // GENERIC_WRITE, CREATE_NEW
+        using var error = OpenHandle(errorPath, 0x40000000, 1);
         var standardHandles = new[] { input.DangerousGetHandle(), output.DangerousGetHandle(), error.DangerousGetHandle() };
         var jobs = new[] { job.DangerousGetHandle() };
         var environment = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -501,6 +594,10 @@ public sealed class PrivateDesktop : IDisposable
     private static extern int GetClassNameW(IntPtr window, StringBuilder className, int max);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetClientRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll", SetLastError = true)]

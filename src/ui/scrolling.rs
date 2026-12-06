@@ -1,17 +1,23 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, EntityId, GlobalElementId, Hitbox,
     HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent, Size, Style,
-    Window, div, fill, point, prelude::*, px, relative, size,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollHandle, ScrollWheelEvent, Size,
+    Style, Window, div, fill, point, prelude::*, px, relative, size,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_ACTION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
 use crate::theme::{Role, color};
 
 const BAR_WIDTH: Pixels = px(10.);
 const MIN_THUMB: Pixels = px(20.);
+const WHEEL_DURATION: Duration = Duration::from_millis(140);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Axis {
@@ -59,7 +65,32 @@ fn clamp_offset(value: Pixels, range: Pixels) -> Pixels {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct WheelState(Rc<RefCell<WheelBatch>>);
+pub(super) struct WheelState(Rc<RefCell<WheelMotion>>);
+
+#[derive(Default)]
+struct WheelMotion {
+    batch: WheelBatch,
+    smooth: bool,
+    precise: bool,
+    animation: Option<WheelAnimation>,
+    revision: u64,
+    detents: Option<Point<f32>>,
+}
+
+struct WheelAnimation {
+    axis: Axis,
+    handle: ScrollHandle,
+    from: Pixels,
+    target: Pixels,
+    visible: Pixels,
+    started: Instant,
+}
+
+fn interpolate_wheel(from: Pixels, to: Pixels, elapsed: Duration) -> Pixels {
+    let progress = (elapsed.as_secs_f32() / WHEEL_DURATION.as_secs_f32()).clamp(0., 1.);
+    let ease = 1. - (1. - progress).powi(3);
+    from + (to - from) * ease
+}
 
 #[derive(Default)]
 struct WheelBatch {
@@ -107,6 +138,29 @@ impl WheelBatch {
 }
 
 impl WheelState {
+    pub(super) fn set_smooth(&self, smooth: bool) {
+        let mut state = self.0.borrow_mut();
+        if state.smooth == smooth {
+            return;
+        }
+        state.smooth = smooth;
+        if smooth {
+            state.detents = Some(point(
+                system_wheel_amount(SPI_GETWHEELSCROLLCHARS),
+                system_wheel_amount(SPI_GETWHEELSCROLLLINES),
+            ));
+        } else {
+            state.animation = None;
+        }
+    }
+
+    pub(super) fn cancel_animation(&self) {
+        let mut state = self.0.borrow_mut();
+        state.animation = None;
+        state.batch.delta = Point::default();
+        state.precise = false;
+    }
+
     pub(super) fn handle(
         &self,
         event: &ScrollWheelEvent,
@@ -118,47 +172,155 @@ impl WheelState {
     ) {
         app.stop_propagation();
         let delta = event.delta.pixel_delta(window.line_height());
-        if !self.0.borrow_mut().push(delta, event.modifiers.shift) {
-            return;
+        {
+            let mut state = self.0.borrow_mut();
+            if !state.batch.queued || state.batch.shift != event.modifiers.shift {
+                state.precise = false;
+            }
+            let precise = state
+                .detents
+                .is_some_and(|detents| precise_wheel(event.delta, detents));
+            state.precise |= precise;
+            if !state.batch.push(delta, event.modifiers.shift) {
+                return;
+            }
         }
         let state = self.clone();
         // Windows supplies separate wheel messages for the two axes of a touchpad.
-        window.on_next_frame(move |_, app| {
-            let batch = std::mem::take(&mut *state.0.borrow_mut());
+        window.on_next_frame(move |window, app| {
+            let mut wheel = state.0.borrow_mut();
+            let batch = std::mem::take(&mut wheel.batch);
+            wheel.revision = wheel.revision.wrapping_add(1);
+            let revision = wheel.revision;
+            let smooth = wheel.smooth && !wheel.precise;
+            let (axis, delta) = batch.movement();
+            let mut continuation = wheel.animation.take().filter(|animation| {
+                smooth
+                    && axis == animation.axis
+                    && animation.axis.offset(&animation.handle) == animation.visible
+                    && (delta > px(0.)) == (animation.target > animation.visible)
+            });
             let action = batch.action(|axis| {
                 let handle = match axis {
-                    Axis::Horizontal => horizontal.as_ref()?,
-                    Axis::Vertical => vertical.as_ref()?,
+                    Axis::Horizontal => horizontal.clone()?,
+                    Axis::Vertical => vertical.clone()?,
                 };
-                Some((
-                    handle,
-                    axis.offset(handle),
-                    axis.length(handle.max_offset()),
-                ))
+                let range = axis.length(handle.max_offset());
+                let offset = continuation
+                    .as_ref()
+                    .map_or_else(|| axis.offset(&handle), |animation| animation.target);
+                Some((handle, offset, range))
             });
-            if let Some((axis, handle, target)) = action
-                && axis.set_offset(handle, target)
-            {
+            if let Some((axis, handle, target)) = action {
+                if !smooth {
+                    if axis.set_offset(&handle, target) {
+                        app.notify(view);
+                    }
+                    return;
+                }
+                let from = axis.offset(&handle);
+                continuation = Some(WheelAnimation {
+                    axis,
+                    handle,
+                    from,
+                    target,
+                    visible: from,
+                    started: Instant::now(),
+                });
+            }
+            if let Some(animation) = continuation {
+                wheel.animation = Some(animation);
+                drop(wheel);
+                state.request_frame(revision, view, window);
+            }
+        });
+        window.refresh();
+    }
+
+    fn request_frame(&self, revision: u64, view: EntityId, window: &mut Window) {
+        let state = self.clone();
+        window.on_next_frame(move |window, app| {
+            let mut wheel = state.0.borrow_mut();
+            if revision != wheel.revision || wheel.batch.queued {
+                return;
+            }
+            let Some(mut animation) = wheel.animation.take() else {
+                return;
+            };
+            let axis = animation.axis;
+            let handle = &animation.handle;
+            if axis.offset(handle) != animation.visible {
+                return;
+            }
+            let elapsed = animation.started.elapsed();
+            let requested = interpolate_wheel(animation.from, animation.target, elapsed);
+            if axis.set_offset(handle, requested) {
                 app.notify(view);
+            }
+            animation.visible = axis.offset(handle);
+            if elapsed < WHEEL_DURATION && animation.visible != animation.target {
+                wheel.animation = Some(animation);
+                drop(wheel);
+                state.request_frame(revision, view, window);
             }
         });
         window.refresh();
     }
 }
 
+fn system_wheel_amount(action: SYSTEM_PARAMETERS_INFO_ACTION) -> f32 {
+    let mut amount = 3u32;
+    // The two GET actions write one u32 to the supplied pointer.
+    let _ = unsafe {
+        SystemParametersInfoW(
+            action,
+            0,
+            Some((&mut amount as *mut u32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    amount as f32
+}
+
+fn precise_wheel(delta: ScrollDelta, detents: Point<f32>) -> bool {
+    let ScrollDelta::Lines(lines) = delta else {
+        return true;
+    };
+    // GPUI on Windows emits line deltas for both input devices. Sub-detent
+    // deltas can pass through without adding a second layer of interpolation.
+    let fractional = |lines: f32, detent: f32| {
+        if lines == 0. || detent == 0. {
+            return false;
+        }
+        let ticks = lines / detent;
+        (ticks - ticks.round()).abs() > 0.001
+    };
+    fractional(lines.x, detents.x) || fractional(lines.y, detents.y)
+}
+
 pub(super) fn scrollbars(
     vertical: Option<ScrollHandle>,
     horizontal: Option<ScrollHandle>,
 ) -> impl IntoElement {
+    scrollbars_with_wheel(vertical, horizontal, None)
+}
+
+pub(super) fn scrollbars_with_wheel(
+    vertical: Option<ScrollHandle>,
+    horizontal: Option<ScrollHandle>,
+    wheel: Option<WheelState>,
+) -> impl IntoElement {
     div().absolute().inset_0().child(Scrollbars {
         vertical,
         horizontal,
+        wheel,
     })
 }
 
 struct Scrollbars {
     vertical: Option<ScrollHandle>,
     horizontal: Option<ScrollHandle>,
+    wheel: Option<WheelState>,
 }
 
 impl IntoElement for Scrollbars {
@@ -285,10 +447,10 @@ impl Element for Scrollbars {
         _: &mut App,
     ) {
         if let Some(bar) = bars.vertical.take() {
-            bar.paint(&bars.drag, window);
+            bar.paint(&bars.drag, self.wheel.clone(), window);
         }
         if let Some(bar) = bars.horizontal.take() {
-            bar.paint(&bars.drag, window);
+            bar.paint(&bars.drag, self.wheel.clone(), window);
         }
     }
 }
@@ -354,7 +516,7 @@ impl Bar {
         })
     }
 
-    fn paint(self, drag: &DragState, window: &mut Window) {
+    fn paint(self, drag: &DragState, wheel: Option<WheelState>, window: &mut Window) {
         let Self {
             axis,
             handle,
@@ -387,6 +549,9 @@ impl Bar {
                 return;
             }
             let hit = axis.coordinate(event.position) - origin;
+            if let Some(wheel) = &wheel {
+                wheel.cancel_animation();
+            }
             if (thumb.start..=thumb.start + thumb.length).contains(&hit) {
                 down_drag.set(Some(Drag {
                     axis,
@@ -443,6 +608,35 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_interpolation_stays_between_endpoints_at_and_past_duration() {
+        assert_eq!(
+            interpolate_wheel(px(-80.), px(-20.), Duration::ZERO),
+            px(-80.)
+        );
+        let halfway = interpolate_wheel(px(-80.), px(-20.), WHEEL_DURATION / 2);
+        assert!(px(-80.) < halfway && halfway < px(-20.));
+        assert_eq!(
+            interpolate_wheel(px(-80.), px(-20.), WHEEL_DURATION),
+            px(-20.)
+        );
+        assert_eq!(
+            interpolate_wheel(px(-20.), px(-80.), WHEEL_DURATION * 2),
+            px(-80.)
+        );
+    }
+
+    #[test]
+    fn precise_wheel_distinguishes_full_detents_from_fractional_lines() {
+        let detents = point(3., 6.);
+        assert!(!precise_wheel(ScrollDelta::Lines(point(-6., 6.)), detents));
+        assert!(precise_wheel(ScrollDelta::Lines(point(0., 5.95)), detents));
+        assert!(precise_wheel(
+            ScrollDelta::Pixels(point(px(0.), px(8.))),
+            detents
+        ));
+    }
 
     #[test]
     fn wheel_selects_only_the_dominant_axis_and_breaks_ties_vertically() {

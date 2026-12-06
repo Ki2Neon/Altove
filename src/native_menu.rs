@@ -49,6 +49,9 @@ use crate::shell::{NativePidl, item_context_menu};
 
 #[path = "native_menu/icons.rs"]
 mod icons;
+#[path = "native_menu/themed.rs"]
+mod themed;
+pub use themed::{ThemedAction, ThemedContent, ThemedRowKind};
 
 #[cfg(feature = "ui-test-visuals")]
 #[path = "native_menu/test_desktop.rs"]
@@ -67,7 +70,13 @@ pub struct MenuRequest {
     pub x: i32,
     pub y: i32,
     pub target: MenuTarget,
-    pub include_altove_items: bool,
+    pub presentation: MenuPresentation,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum MenuPresentation {
+    Classic { include_altove_items: bool },
+    Themed,
 }
 
 pub enum MenuTarget {
@@ -97,6 +106,7 @@ pub enum NativeOutcome {
     Selected,
     Invoked,
     AppAction(MenuAction),
+    Themed(ThemedContent),
 }
 
 pub struct MenuResult {
@@ -104,10 +114,10 @@ pub struct MenuResult {
     pub result: Result<NativeOutcome, String>,
 }
 
-#[derive(Clone, Copy)]
 struct ActiveMenu {
     token: u64,
     phase: Phase,
+    themed: Option<Sender<ThemedAction>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,20 +131,23 @@ type State = Arc<Mutex<Option<ActiveMenu>>>;
 
 pub struct NativeMenu {
     requests: Sender<QueuedMenu>,
+    queued: Option<Receiver<QueuedMenu>>,
     active: State,
 }
 
 struct QueuedMenu {
     request: MenuRequest,
     started: Instant,
+    themed: Option<Receiver<ThemedAction>>,
 }
 
 pub fn start() -> (NativeMenu, Receiver<MenuResult>) {
     let (requests, request_rx) = flume::bounded::<QueuedMenu>(1);
+    let queued = request_rx.clone();
     let (results, result_rx) = flume::bounded(8);
     let active = State::default();
     let worker_state = active.clone();
-    let _ = thread::Builder::new()
+    let broker = thread::Builder::new()
         .name("altove-native-menu".into())
         .spawn(move || {
             let helpers = HelperPool::shared();
@@ -143,14 +156,22 @@ pub fn start() -> (NativeMenu, Receiver<MenuResult>) {
                 let token = request.request.token;
                 let result = run_menu(request, &worker_state, &results, &helpers, perf);
                 let mut state = worker_state.lock().unwrap();
-                if state.is_some_and(|menu| menu.token == token) {
+                if state.as_ref().is_some_and(|menu| menu.token == token) {
                     *state = None;
                     drop(state);
                     let _ = results.send_timeout(MenuResult { token, result }, POLL);
                 }
             }
         });
-    (NativeMenu { requests, active }, result_rx)
+    let queued = broker.is_ok().then_some(queued);
+    (
+        NativeMenu {
+            requests,
+            queued,
+            active,
+        },
+        result_rx,
+    )
 }
 
 impl NativeMenu {
@@ -159,16 +180,28 @@ impl NativeMenu {
         if active.is_some() {
             return Err("Windows のメニューは処理中".into());
         }
+        // A replacement can be requested before the broker has read the canceled request.
+        if let Some(queued) = &self.queued {
+            let _ = queued.try_recv();
+        }
         let token = request.token;
+        let (actions, themed) = if matches!(request.presentation, MenuPresentation::Themed) {
+            let (sender, receiver) = flume::bounded(1);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
         self.requests
             .try_send(QueuedMenu {
                 request,
                 started: Instant::now(),
+                themed,
             })
             .map_err(|_| "Windows のメニューを起動できない".to_owned())?;
         *active = Some(ActiveMenu {
             token,
             phase: Phase::Opening,
+            themed: actions,
         });
         Ok(())
     }
@@ -187,9 +220,22 @@ impl NativeMenu {
 
     pub fn cancel(&self) {
         let mut active = self.active.lock().unwrap();
-        if active.is_some_and(|menu| menu.phase != Phase::Confirmed) {
+        if active
+            .as_ref()
+            .is_some_and(|menu| menu.phase != Phase::Confirmed)
+        {
             *active = None;
         }
+    }
+
+    pub fn themed_action(&self, token: u64, action: ThemedAction) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|menu| menu.token == token && menu.phase == Phase::Opening)
+            .and_then(|menu| menu.themed.as_ref())
+            .is_some_and(|actions| actions.try_send(action).is_ok())
     }
 }
 
@@ -205,7 +251,7 @@ struct WireRequest {
     x: i32,
     y: i32,
     target: WireTarget,
-    include_altove_items: bool,
+    presentation: MenuPresentation,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -225,6 +271,7 @@ enum WireEvent {
     Dismissed,
     Invoked,
     AppAction(MenuAction),
+    Themed(ThemedContent),
     Failed(String),
 }
 
@@ -246,6 +293,7 @@ fn menu_phase(state: &State, token: u64) -> Option<Phase> {
     state
         .lock()
         .unwrap()
+        .as_ref()
         .filter(|menu| menu.token == token)
         .map(|menu| menu.phase)
 }
@@ -410,7 +458,11 @@ fn run_menu(
     helpers: &HelperPool,
     perf: bool,
 ) -> Result<NativeOutcome, String> {
-    let QueuedMenu { request, started } = queued;
+    let QueuedMenu {
+        request,
+        started,
+        themed,
+    } = queued;
     if menu_phase(state, request.token).is_none() {
         return Ok(NativeOutcome::Dismissed);
     }
@@ -418,7 +470,7 @@ fn run_menu(
         owner: request.owner,
         x: request.x,
         y: request.y,
-        include_altove_items: request.include_altove_items,
+        presentation: request.presentation,
         target: match request.target {
             MenuTarget::Paths(paths) => WireTarget::Paths(
                 paths
@@ -438,15 +490,19 @@ fn run_menu(
         timing.sample("dispatch");
     }
     let mut popup_window = None;
-    let result = wait_for_menu(
-        request.token,
-        state,
-        results,
-        helper.input.as_mut().expect("worker input"),
-        &helper.events,
-        &mut popup_window,
-        timing,
-    );
+    let result = if let Some(actions) = themed {
+        themed::wait(request.token, state, results, &mut helper, actions, timing)
+    } else {
+        wait_for_menu(
+            request.token,
+            state,
+            results,
+            helper.input.as_mut().expect("worker input"),
+            &helper.events,
+            &mut popup_window,
+            timing,
+        )
+    };
     helper.finish(
         popup_window,
         result.is_ok() && menu_phase(state, request.token).is_some(),
@@ -501,29 +557,15 @@ fn wait_for_menu(
                 deadline = Some(Instant::now() + STARTUP_TIMEOUT);
             }
             Ok(WireEvent::Selected) => {
-                let mut active = state.lock().unwrap();
-                let Some(menu) = active
-                    .as_mut()
-                    .filter(|menu| menu.token == token && menu.phase == Phase::Opening)
-                else {
+                if !request_confirmation(token, state, results)? {
                     return Ok(NativeOutcome::Dismissed);
-                };
-                menu.phase = Phase::Selected;
-                drop(active);
-                results
-                    .send_timeout(
-                        MenuResult {
-                            token,
-                            result: Ok(NativeOutcome::Selected),
-                        },
-                        POLL,
-                    )
-                    .map_err(|_| "メニューの確認を要求できない".to_owned())?;
+                }
                 deadline = Some(Instant::now() + CONFIRM_TIMEOUT);
             }
             Ok(WireEvent::Dismissed) => return Ok(NativeOutcome::Dismissed),
             Ok(WireEvent::Invoked) => return Ok(NativeOutcome::Invoked),
             Ok(WireEvent::AppAction(action)) => return Ok(NativeOutcome::AppAction(action)),
+            Ok(WireEvent::Themed(_)) => return Err("Windows メニューの応答が無効".into()),
             Ok(WireEvent::Failed(error)) => return Err(error),
             Err(flume::RecvTimeoutError::Timeout) => {}
             Err(flume::RecvTimeoutError::Disconnected) => {
@@ -533,18 +575,48 @@ fn wait_for_menu(
     }
 }
 
+fn request_confirmation(
+    token: u64,
+    state: &State,
+    results: &Sender<MenuResult>,
+) -> Result<bool, String> {
+    let mut active = state.lock().unwrap();
+    let Some(menu) = active
+        .as_mut()
+        .filter(|menu| menu.token == token && menu.phase == Phase::Opening)
+    else {
+        return Ok(false);
+    };
+    menu.phase = Phase::Selected;
+    drop(active);
+    results
+        .send_timeout(
+            MenuResult {
+                token,
+                result: Ok(NativeOutcome::Selected),
+            },
+            POLL,
+        )
+        .map_err(|_| "メニューの確認を要求できない".to_owned())?;
+    Ok(true)
+}
+
 pub fn try_worker() -> bool {
     if env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
         return false;
     }
-    let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let result = (|| {
         unsafe { OleInitialize(None) }.map_err(|error| error.to_string())?;
         let _ole = Apartment;
         write_message(&mut output, &WireEvent::Parked).map_err(|error| error.to_string())?;
-        match read_message(&mut input).map_err(|error| error.to_string())? {
-            Some(request) => worker_menu(request, &mut input, &mut output),
+        let request = read_message::<WireRequest>(&mut io::stdin().lock())
+            .map_err(|error| error.to_string())?;
+        match request {
+            Some(request) if matches!(request.presentation, MenuPresentation::Themed) => {
+                themed::worker(request, &mut output)
+            }
+            Some(request) => worker_menu(request, &mut io::stdin().lock(), &mut output),
             None => Ok(WireEvent::Dismissed),
         }
     })();
@@ -662,7 +734,12 @@ fn worker_menu(
     let mut bitmap_items = icons::BitmapItems::new(parent_window);
     let popup = Popup(unsafe { CreatePopupMenu() }.map_err(|error| error.to_string())?);
     let (menu, items) = create_menu(host.0, &request.target)?;
-    if request.include_altove_items {
+    if matches!(
+        request.presentation,
+        MenuPresentation::Classic {
+            include_altove_items: true
+        }
+    ) {
         use md_icons::outlined::*;
         icons::BitmapItems::share_check_and_icon_column(popup.0)?;
         bitmap_items.append(popup.0, 5, "Altove の操作…", ICON_SETTINGS)?;
@@ -869,14 +946,16 @@ mod tests {
 
     #[test]
     fn invalidated_native_selection_cannot_confirm_a_command() {
-        let (requests, _request_rx) = flume::bounded(1);
+        let (requests, queued) = flume::bounded(1);
         let active = State::default();
         *active.lock().unwrap() = Some(ActiveMenu {
             token: 4,
             phase: Phase::Selected,
+            themed: None,
         });
         let menu = NativeMenu {
             requests,
+            queued: Some(queued),
             active: active.clone(),
         };
         assert!(!menu.confirm(3));
@@ -896,6 +975,7 @@ mod tests {
         *active.lock().unwrap() = Some(ActiveMenu {
             token: 9,
             phase: Phase::Opening,
+            themed: None,
         });
         let (events, event_rx) = flume::bounded(3);
         let (results, result_rx) = flume::bounded(1);
@@ -908,6 +988,62 @@ mod tests {
         assert!(matches!(menu_phase(&active, 9), Some(Phase::Opening)));
         assert!(result_rx.is_empty());
         assert!(input.is_empty());
+    }
+
+    #[test]
+    fn themed_actions_require_the_current_unconfirmed_menu_token() {
+        let (requests, queued) = flume::bounded(1);
+        let (actions, action_rx) = flume::bounded(1);
+        let active = State::default();
+        *active.lock().unwrap() = Some(ActiveMenu {
+            token: 10,
+            phase: Phase::Opening,
+            themed: Some(actions),
+        });
+        let menu = NativeMenu {
+            requests,
+            queued: Some(queued),
+            active: active.clone(),
+        };
+        let action = ThemedAction::Invoke {
+            branch: 2,
+            position: 5,
+        };
+        assert!(!menu.themed_action(9, action));
+        assert!(menu.themed_action(10, action));
+        assert_eq!(action_rx.try_recv(), Ok(action));
+        active.lock().unwrap().as_mut().unwrap().phase = Phase::Selected;
+        assert!(!menu.themed_action(10, action));
+        menu.cancel();
+        assert!(!menu.confirm(10));
+    }
+
+    #[test]
+    fn canceled_themed_request_can_be_replaced_before_the_broker_reads_it() {
+        let (requests, queued) = flume::bounded(1);
+        let menu = NativeMenu {
+            requests,
+            queued: Some(queued.clone()),
+            active: State::default(),
+        };
+        let request = |token, presentation| MenuRequest {
+            token,
+            owner: 0,
+            x: 0,
+            y: 0,
+            target: MenuTarget::Background(PathBuf::new()),
+            presentation,
+        };
+        menu.show(request(1, MenuPresentation::Themed)).unwrap();
+        menu.cancel();
+        menu.show(request(
+            2,
+            MenuPresentation::Classic {
+                include_altove_items: false,
+            },
+        ))
+        .unwrap();
+        assert_eq!(queued.try_recv().unwrap().request.token, 2);
     }
 
     #[test]

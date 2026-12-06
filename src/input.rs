@@ -45,6 +45,7 @@ pub struct Input {
     anchor: usize,
     cursor: usize,
     marked: Option<Range<usize>>,
+    composition_events: bool,
     selecting: bool,
     layout: Option<(ShapedLine, Bounds<Pixels>, Pixels)>,
 }
@@ -80,6 +81,7 @@ impl Input {
             anchor: 0,
             cursor: 0,
             marked: None,
+            composition_events: false,
             selecting: false,
             layout: None,
         }
@@ -87,6 +89,15 @@ impl Input {
 
     pub fn value(&self) -> &str {
         &self.value
+    }
+
+    pub fn with_composition_events(mut self) -> Self {
+        self.composition_events = true;
+        self
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.marked.is_some()
     }
 
     pub fn set(&mut self, text: String, cx: &mut Context<Self>) {
@@ -267,6 +278,9 @@ impl EntityInputHandler for Input {
         self.anchor = start + selection.start;
         self.cursor = start + selection.end;
         self.layout = None;
+        if self.composition_events {
+            cx.emit(InputEvent::Changed);
+        }
         cx.notify();
     }
 

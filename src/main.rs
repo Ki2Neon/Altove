@@ -5,6 +5,7 @@ mod prefs;
 mod presentation;
 mod search;
 mod shell;
+mod startup;
 mod theme;
 mod ui;
 
@@ -18,6 +19,14 @@ fn main() {
         let path = std::path::PathBuf::from(argument);
         std::path::absolute(&path).unwrap_or(path)
     });
+    let requests = match startup::connect(initial_path.as_deref()) {
+        Ok(Some(receiver)) => receiver,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("Altove の起動要求を処理できません: {error}");
+            std::process::exit(1);
+        }
+    };
     let home = std::env::home_dir()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
@@ -33,9 +42,12 @@ fn main() {
             })
             .detach();
 
-            if let Err(error) = ui::start(initial_path, home, app) {
-                eprintln!("Altove を起動できません: {error}");
-                app.quit();
+            match ui::start(initial_path, home, app) {
+                Ok(()) => ui::receive_startups(app, requests),
+                Err(error) => {
+                    eprintln!("Altove を起動できません: {error}");
+                    app.quit();
+                }
             }
         });
 }

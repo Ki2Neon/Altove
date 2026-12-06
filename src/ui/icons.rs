@@ -30,6 +30,7 @@ macro_rules! icons {
 
 icons! {
     Add => "add", ICON_ADD;
+    AddLink => "add_link", ICON_ADD_LINK;
     ArrowDown => "arrow_downward", ICON_ARROW_DOWNWARD;
     ArrowLeft => "arrow_back", ICON_ARROW_BACK;
     ArrowRight => "arrow_forward", ICON_ARROW_FORWARD;
@@ -59,6 +60,7 @@ icons! {
     Hourglass => "hourglass_top", ICON_HOURGLASS_TOP;
     Info => "info", ICON_INFO;
     Link => "link", ICON_LINK;
+    LinkOff => "link_off", ICON_LINK_OFF;
     Network => "schema", ICON_SCHEMA;
     OpenNew => "open_in_new", ICON_OPEN_IN_NEW;
     Palette => "palette", ICON_PALETTE;

@@ -7,24 +7,21 @@ use std::time::SystemTime;
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, ExternalPaths, FontWeight, MouseButton,
-    MouseDownEvent, ObjectFit, Render, RenderImage, Stateful, UniformList, UniformListScrollHandle,
-    Window, div, img, prelude::*, px, uniform_list,
+    MouseDownEvent, NavigationDirection, ObjectFit, Render, RenderImage, Stateful, UniformList,
+    UniformListScrollHandle, Window, deferred, div, img, prelude::*, px, relative, uniform_list,
 };
 
 use crate::input::InputEvent;
 use crate::native_menu::MenuAction;
-use crate::prefs::{Column, GroupBy, Layout, ViewPrefs};
+use crate::prefs::{Column, DisplayMode, GroupBy, Layout, ViewPrefs};
 use crate::presentation::{AssetTarget, Event, IconImage, ItemDetails, Preview, Request};
 use crate::theme::{self, Role, color};
 
 use super::controls::column_label;
 use super::icons::{Icon, icon};
-use super::{
-    Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TAB_LIMIT, TabDrag, model::ItemId,
-};
+use super::layout::{LabelTooltip, Splitter, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, font_family};
+use super::{Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TabDrag, model::ItemId};
 
-const SIDEBAR_WIDTH: f32 = 196.;
-const PANE_WIDTH: f32 = 280.;
 const ASSET_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -42,10 +39,14 @@ pub(super) struct AssetCache {
     order: VecDeque<AssetKey>,
     bytes: usize,
     projection: Projection,
-    retired_previews: Vec<Arc<RenderImage>>,
+    retired_images: Vec<Arc<RenderImage>>,
 }
 
 impl AssetCache {
+    pub(super) fn retire_images(&mut self, images: impl IntoIterator<Item = Arc<RenderImage>>) {
+        self.retired_images.extend(images);
+    }
+
     fn load(&mut self, token: u64, result: Result<IconImage, String>, window: &mut Window) -> bool {
         let Some(key) = self.pending.remove(&token) else {
             return false;
@@ -84,6 +85,10 @@ pub(super) struct Panes {
     details: Option<Result<ItemDetails, String>>,
     preview: Option<Result<PreviewDisplay, String>>,
     page: u32,
+    details_scroll: gpui::ScrollHandle,
+    preview_scroll: gpui::ScrollHandle,
+    details_wheel: super::scrolling::WheelState,
+    preview_wheel: super::scrolling::WheelState,
 }
 
 enum PreviewDisplay {
@@ -125,7 +130,12 @@ impl FileDrag {
     }
 }
 
-struct ColumnDrag(Column);
+struct ColumnDrag {
+    column: Column,
+    view: u64,
+    generation: u64,
+    explorer: gpui::EntityId,
+}
 
 #[derive(Default)]
 struct Projection {
@@ -449,11 +459,11 @@ impl Explorer {
         if let Some(Ok(PreviewDisplay::Image(image) | PreviewDisplay::Pdf { image, .. })) =
             self.panes.preview.take()
         {
-            self.assets.retired_previews.push(image);
+            self.assets.retire_images([image]);
         }
     }
 
-    fn asset(
+    pub(super) fn asset(
         &mut self,
         target: AssetTarget,
         size: u32,
@@ -493,20 +503,13 @@ impl Explorer {
         enabled: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let symbol = match command {
-            Command::Back => Some(Icon::ArrowLeft),
-            Command::Forward => Some(Icon::ArrowRight),
-            Command::Parent => Some(Icon::ArrowUp),
-            Command::Refresh => Some(Icon::Refresh),
-            Command::NewTab => Some(Icon::Add),
-            Command::NewFolder => Some(Icon::FolderAdd),
-            _ => None,
-        };
-        let control = if let Some(symbol) = symbol {
-            icon_button(label, symbol, enabled).child(label)
-        } else {
-            button(label, label, enabled)
-        };
+        let control = TOOLBAR_COMMANDS
+            .iter()
+            .find(|(candidate, _, _, _)| *candidate == command)
+            .map_or_else(
+                || button(label, label, enabled),
+                |&(_, key, _, symbol)| self.toolbar_button(key, label, symbol, enabled),
+            );
         control.on_click(cx.listener(move |this, _, window, cx| {
             if enabled {
                 this.dispatch(command, window, cx);
@@ -529,10 +532,15 @@ impl Explorer {
                 div()
                     .id("tabs")
                     .flex()
+                    .flex_1()
                     .min_w_0()
                     .gap_1()
                     .overflow_x_scroll()
                     .track_scroll(&self.tab_strip)
+                    .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
+                        let target = this.tab_insertion(window.mouse_position());
+                        this.receive_tab(*drag, target, window, cx);
+                    }))
                     .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                         let id = tab.id;
                         let active = index == self.active;
@@ -570,7 +578,8 @@ impl Explorer {
                                 },
                             )
                             .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| {
-                                this.receive_tab(*drag, Some(id), window, cx)
+                                let target = this.tab_insertion(window.mouse_position());
+                                this.receive_tab(*drag, target, window, cx)
                             }))
                             .child(
                                 button(("tab-open", id), label, true)
@@ -599,116 +608,13 @@ impl Explorer {
                     })),
             )
             .child(
-                self.control("タブ", Command::NewTab, self.tabs.len() < TAB_LIMIT, cx)
+                self.control("タブ", Command::NewTab, true, cx)
                     .flex_shrink_0()
                     .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
                         this.receive_tab(*drag, None, window, cx)
                     })),
             )
-    }
-
-    fn sidebar(&mut self, cx: &Context<Self>) -> impl IntoElement {
-        let mut places = vec![
-            ("ホーム".to_owned(), Location::Home, Icon::Home),
-            ("PC".to_owned(), Location::ThisPc, Icon::Computer),
-            ("ネットワーク".to_owned(), Location::Network, Icon::Network),
-            ("ごみ箱".to_owned(), Location::RecycleBin, Icon::Delete),
-        ];
-        places.extend(self.known_folders.iter().map(|folder| {
-            (
-                folder.name.to_string_lossy().into_owned(),
-                Location::Folder(folder.path.clone()),
-                Icon::Folder,
-            )
-        }));
-        let pins: Vec<_> = self
-            .settings
-            .0
-            .0
-            .borrow()
-            .pins
-            .iter()
-            .map(|path| path.path())
-            .collect();
-        let this_place = self.current().destination().cloned();
-        let mut panel = div()
-            .id("sidebar")
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.sidebar_scroll)
-            .bg(color(Role::Panel))
-            .border_r_1()
-            .border_color(color(Role::Border))
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_1();
-        for (index, (label, location, symbol)) in places.into_iter().enumerate() {
-            let selected = this_place.as_ref() == Some(&location);
-            let target = location
-                .path()
-                .map(|path| AssetTarget::Path(path.to_owned()))
-                .or_else(|| location.place().map(AssetTarget::Place));
-            let icon = target.and_then(|target| self.asset(target, 20, false, None));
-            panel = panel.child(
-                nav_row(("place", index), label, symbol, icon, selected).on_click(
-                    cx.listener(move |this, _, _, cx| this.visit_location(location.clone(), cx)),
-                ),
-            );
-        }
-        panel = panel.child(
-            div()
-                .mt_3()
-                .px_2()
-                .text_xs()
-                .text_color(color(Role::Muted))
-                .child("ピン留め"),
-        );
-        for (index, path) in pins.into_iter().enumerate() {
-            let location = Location::Folder(path.clone());
-            let selected = this_place.as_ref() == Some(&location);
-            let icon = self.asset(AssetTarget::Path(path.clone()), 20, false, None);
-            panel = panel.child(
-                nav_row(
-                    ("pin", index),
-                    file_label(&path),
-                    Icon::Folder,
-                    icon,
-                    selected,
-                )
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.visit_location(location.clone(), cx)),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        this.pin_menu(path.clone(), event.position, cx)
-                    }),
-                ),
-            );
-        }
-        let panel = panel
-            .child(
-                icon_button("pin-current", Icon::Pin, self.current().path().is_some())
-                    .child("現在の場所をピン留め")
-                    .on_click(cx.listener(|this, _, _, cx| this.pin_current(cx))),
-            )
-            .child(self.folder_tree(cx));
-        div()
-            .id("sidebar-region")
-            .relative()
-            .w(px(SIDEBAR_WIDTH))
-            .flex_shrink_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(panel)
-            .child(super::scrolling::scrollbars(
-                Some(self.sidebar_scroll.clone()),
-                None,
-            ))
+            .child(self.control("まとめる", Command::MergeWindows, true, cx))
     }
 
     fn address_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -773,7 +679,7 @@ impl Explorer {
                         .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
                 )
                 .child(
-                    button("edit-address", "パス", true)
+                    self.toolbar_button("edit-address", "パス", Icon::Edit, true)
                         .flex_shrink_0()
                         .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
                 )
@@ -782,7 +688,8 @@ impl Explorer {
         div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(2.))
+            .text_size(px(self.layout.toolbar.size))
             .px_2()
             .py_2()
             .bg(color(Role::Panel))
@@ -804,13 +711,26 @@ impl Explorer {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(34.))
-                    .overflow_hidden()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(color(Role::Border))
-                    .bg(color(Role::Surface))
-                    .child(path_field),
+                    .relative()
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                        if !event.keystroke.modifiers.modified() {
+                            this.address_key(&event.keystroke.key, window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .h(px(34.))
+                            .overflow_hidden()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(color(Role::Border))
+                            .bg(color(Role::Surface))
+                            .child(path_field),
+                    )
+                    .when(
+                        self.address_edit && !self.completion.candidates.is_empty(),
+                        |region| region.child(self.address_suggestions(cx)),
+                    ),
             )
             .child(self.control("参照", Command::ChooseFolder, true, cx))
             .child(
@@ -821,10 +741,7 @@ impl Explorer {
             )
             .when(tab.path().is_some(), |row| {
                 row.child(
-                    button("recursive-search", "配下", true)
-                        .flex()
-                        .items_center()
-                        .gap_1()
+                    self.toolbar_button("recursive-search", "配下", Icon::Search, true)
                         .when(tab.recursive, |row| {
                             row.child(icon(Icon::Check, px(14.), color(Role::Accent)))
                         })
@@ -833,6 +750,61 @@ impl Explorer {
                         })),
                 )
             })
+    }
+
+    fn address_suggestions(&self, cx: &Context<Self>) -> impl IntoElement {
+        deferred(
+            div()
+                .id("address-suggestions")
+                .absolute()
+                .top(px(35.))
+                .left_0()
+                .w_full()
+                .occlude()
+                .p_1()
+                .rounded_md()
+                .shadow_lg()
+                .border_1()
+                .border_color(color(Role::Border))
+                .bg(color(Role::Surface))
+                .children(
+                    self.completion
+                        .candidates
+                        .iter()
+                        .enumerate()
+                        .map(|(index, path)| {
+                            let selected = self.completion.selected == Some(index);
+                            div()
+                                .id(("address-suggestion", index))
+                                .h(px(27.))
+                                .px_2()
+                                .rounded_sm()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .hover(|row| row.bg(color(Role::Hover)))
+                                .when(selected, |row| {
+                                    row.bg(color(Role::Selected))
+                                        .text_color(color(Role::SelectionText))
+                                })
+                                .child(icon(Icon::Folder, px(16.), color(Role::Ink)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(super::address::label(path)),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.choose_address_completion(index, window, cx);
+                                    }),
+                                )
+                        }),
+                ),
+        )
     }
 
     fn command_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -851,7 +823,8 @@ impl Explorer {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap_1()
+            .gap(px(2.))
+            .text_size(px(self.layout.toolbar.size))
             .px_2()
             .py_1()
             .overflow_x_scroll()
@@ -898,15 +871,11 @@ impl Explorer {
             .when(!tab.query.trim().is_empty(), |row| {
                 row.child(self.control("ファイルの場所を開く", Command::OpenParent, one, cx))
             })
-            .child(menu_button("表示", MenuAction::View, cx))
-            .child(menu_button("並べ替え", MenuAction::Sort, cx))
-            .child(menu_button("グループ", MenuAction::Group, cx))
+            .child(self.menu_button("view", MenuAction::View, cx))
+            .child(self.menu_button("sort", MenuAction::Sort, cx))
+            .child(self.menu_button("group", MenuAction::Group, cx))
             .child(div().flex_1())
-            .child(
-                icon_button("settings", Icon::Settings, true)
-                    .child("設定")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
-            )
+            .child(self.control("設定", Command::Settings, true, cx))
     }
 
     fn editor_row(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -938,6 +907,10 @@ impl Explorer {
     }
 
     fn column_header(&self, view: &ViewPrefs, cx: &Context<Self>) -> Div {
+        let tab = self.current();
+        let view_id = tab.id;
+        let generation = tab.generation;
+        let explorer = cx.entity_id();
         div()
             .flex()
             .flex_shrink_0()
@@ -955,7 +928,48 @@ impl Explorer {
                     .map(|column| {
                         let kind = column.column;
                         let label = column_label(kind);
+                        let insertion = |after: bool| {
+                            div()
+                                .id(("column-drop", usize::from(after)))
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .w(relative(0.5))
+                                .when(after, |zone| zone.right_0())
+                                .when(!after, |zone| zone.left_0())
+                                .drag_over::<ColumnDrag>(move |style, source, _, _| {
+                                    if source.column == kind
+                                        || source.view != view_id
+                                        || source.generation != generation
+                                        || source.explorer != explorer
+                                    {
+                                        return style;
+                                    }
+                                    let style = style.border_color(color(Role::Accent));
+                                    if after {
+                                        style.border_r_2()
+                                    } else {
+                                        style.border_l_2()
+                                    }
+                                })
+                                .on_drop(cx.listener(move |this, drag: &ColumnDrag, _, cx| {
+                                    if drag.explorer == cx.entity_id()
+                                        && drag.view == this.current().id
+                                        && drag.generation == this.current().generation
+                                        && drag.column != kind
+                                    {
+                                        this.apply_view(
+                                            |view| {
+                                                view.move_column(drag.column, kind, after);
+                                            },
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                        };
                         button_frame(("column", kind as usize), true)
+                            .relative()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -974,28 +988,17 @@ impl Explorer {
                                 button.child(icon(direction, px(14.), color(Role::Muted)))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| this.column_sort(kind, cx)))
-                            .on_drag(ColumnDrag(kind), move |_, _, _, app| {
-                                app.new(|_| DragLabel(label.into()))
-                            })
-                            .on_drop(cx.listener(move |this, drag: &ColumnDrag, _, cx| {
-                                let from = drag.0;
-                                this.apply_view(
-                                    |view| {
-                                        let i = view
-                                            .columns
-                                            .iter()
-                                            .position(|column| column.column == from);
-                                        let j = view
-                                            .columns
-                                            .iter()
-                                            .position(|column| column.column == kind);
-                                        if let (Some(i), Some(j)) = (i, j) {
-                                            view.columns.swap(i, j);
-                                        }
-                                    },
-                                    cx,
-                                );
-                            }))
+                            .on_drag(
+                                ColumnDrag {
+                                    column: kind,
+                                    view: view_id,
+                                    generation,
+                                    explorer,
+                                },
+                                move |_, _, _, app| app.new(|_| DragLabel(label.into())),
+                            )
+                            .child(insertion(false))
+                            .child(insertion(true))
                     }),
             )
     }
@@ -1148,6 +1151,18 @@ impl Explorer {
                     );
             }
         }
+        if self.layout.list.icons_only {
+            return card
+                .w(px(metrics.width))
+                .items_center()
+                .justify_center()
+                .when(checkboxes, |cell| {
+                    cell.child(selection_checkbox(index, selected, cx))
+                })
+                .child(icon)
+                .tooltip(move |_, app| app.new(|_| LabelTooltip(label.clone().into())).into())
+                .into_any_element();
+        }
         match view.layout {
             Layout::Details => {
                 let mut icon = Some(icon);
@@ -1284,10 +1299,13 @@ impl Explorer {
         } else {
             "項目がない"
         };
-        let details = prefs.layout == Layout::Details;
+        let details = prefs.layout == Layout::Details && !self.layout.list.icons_only;
         let vertical = (!empty).then(|| tab.scroll.0.borrow().base_handle.clone());
         let horizontal = details.then(|| tab.horizontal_scroll.clone());
         let wheel = tab.scroll_wheel.clone();
+        wheel.set_smooth(self.settings.0.0.borrow().appearance.smooth_wheel);
+        let direct_wheel = wheel.clone();
+        let bar_wheel = wheel.clone();
         let wheel_vertical = vertical.clone();
         let wheel_horizontal = horizontal.clone();
         let view = cx.entity_id();
@@ -1382,7 +1400,11 @@ impl Explorer {
             .flex_col()
             .bg(color(Role::Surface))
             .key_context("AltoveRows")
+            .text_size(px(self.layout.list.size))
             .track_focus(&self.list_focus)
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                direct_wheel.cancel_animation();
+            })
             .on_scroll_wheel(move |event, window, app| {
                 wheel.handle(
                     event,
@@ -1420,38 +1442,45 @@ impl Explorer {
                     })
                     .child(content),
             )
-            .child(super::scrolling::scrollbars(vertical, horizontal))
+            .child(super::scrolling::scrollbars_with_wheel(
+                vertical,
+                horizontal,
+                Some(bar_wheel),
+            ))
     }
 
-    fn info_panes(
-        &self,
-        details: bool,
-        preview: bool,
-        pane_width: f32,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    fn info_panes(&self, details: bool, preview: bool, cx: &Context<Self>) -> impl IntoElement {
         let title = self
             .current()
             .selected_entry()
             .map(|item| item.name().to_string_lossy().into_owned());
         let mut pane = div()
-            .w(px(pane_width))
+            .w(px(self.layout.info_width()))
+            .text_size(px(self.layout.info.size))
             .flex_shrink_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .p_3()
-            .gap_3()
+            .p_2()
+            .gap_2()
             .border_l_1()
             .border_color(color(Role::Border))
             .bg(color(Role::Panel));
+        let title: gpui::SharedString = title.unwrap_or_else(|| "項目を選択".into()).into();
         pane = pane.child(
             div()
+                .id("info-title")
                 .flex_shrink_0()
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
-                .child(title.unwrap_or_else(|| "項目を選択".into())),
+                .when(self.layout.info.icons_only, |row| {
+                    row.child(icon(Icon::Info, px(16.), color(Role::Muted)))
+                })
+                .when(!self.layout.info.icons_only, |row| row.child(title.clone()))
+                .tooltip(move |_, app| app.new(|_| LabelTooltip(title.clone())).into()),
         );
+        let smooth = self.settings.0.0.borrow().appearance.smooth_wheel;
+        let view = cx.entity_id();
         if details {
             let detail = match &self.panes.details {
                 Some(Ok(item)) => div()
@@ -1502,12 +1531,42 @@ impl Explorer {
                         })
                 }),
             };
-            pane = pane.child(detail);
+            let details_scroll = self.panes.details_scroll.clone();
+            let wheel = self.panes.details_wheel.clone();
+            wheel.set_smooth(smooth);
+            pane = pane.child(
+                div()
+                    .id("detail-content")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&details_scroll)
+                    .when(preview, |rows| {
+                        rows.h(px(self.layout.details_height())).flex_shrink_0()
+                    })
+                    .when(!preview, |rows| rows.flex_1())
+                    .on_scroll_wheel(move |event, window, app| {
+                        wheel.handle(event, Some(details_scroll.clone()), None, view, window, app);
+                    })
+                    .when(self.layout.info.icons_only, |rows| {
+                        rows.child(icon(Icon::Description, px(16.), color(Role::Muted)))
+                    })
+                    .when(!self.layout.info.icons_only, |rows| rows.child(detail)),
+            );
         }
+        pane = pane.when(details && preview, |pane| {
+            pane.child(self.pane_divider(Splitter::Details, cx))
+        });
         if preview {
+            let preview_scroll = self.panes.preview_scroll.clone();
+            let wheel = self.panes.preview_wheel.clone();
+            wheel.set_smooth(smooth);
             let scroll = div()
                 .id("preview-content")
                 .overflow_y_scroll()
+                .track_scroll(&preview_scroll)
+                .on_scroll_wheel(move |event, window, app| {
+                    wheel.handle(event, Some(preview_scroll.clone()), None, view, window, app);
+                })
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
@@ -1516,7 +1575,7 @@ impl Explorer {
             pane = pane.child(match &self.panes.preview {
                 Some(Ok(PreviewDisplay::Text(text))) => scroll
                     .p_2()
-                    .text_xs()
+                    .text_size(px((self.layout.info.size - 1.).max(8.)))
                     .font_family("Consolas")
                     .whitespace_normal()
                     .child(text.clone()),
@@ -1592,20 +1651,28 @@ impl Render for Explorer {
         theme::update(window, self.settings.0.0.borrow().theme);
         self.sync_caption(window);
         self.reset_selection_panes(cx);
-        for image in self.assets.retired_previews.drain(..) {
+        for image in self.assets.retired_images.drain(..) {
             let _ = window.drop_image(image);
         }
-        let (sidebar, details, preview) = {
+        let (sidebar, details, preview, family, text_size) = {
             let prefs = self.settings.0.0.borrow();
-            (prefs.sidebar, prefs.details, prefs.preview)
+            let appearance = &prefs.appearance;
+            self.layout.resolve(
+                appearance,
+                prefs.sidebar,
+                prefs.details || prefs.preview,
+                window,
+            );
+            (
+                prefs.sidebar,
+                prefs.details,
+                prefs.preview,
+                font_family(appearance).to_owned(),
+                f32::from(appearance.text_size),
+            )
         };
-        let width = f32::from(window.viewport_size().width);
-        let pane_width = PANE_WIDTH.min(width * 0.28);
-        let main_width = width
-            - if sidebar { SIDEBAR_WIDTH } else { 0. }
-            - if details || preview { pane_width } else { 0. };
         let prefs = self.view(self.current());
-        let metrics = Metrics::new(&prefs, main_width);
+        let metrics = Metrics::new(&prefs, self.layout.list_width(), self.layout.list.size);
         let tab = &self.tabs[self.active];
         self.assets.projection.update(
             tab.displayed(),
@@ -1636,21 +1703,48 @@ impl Render for Explorer {
             .flex_col()
             .bg(color(Role::Panel))
             .text_color(color(Role::Ink))
-            .text_sm()
+            .font_family(family)
+            .text_size(px(text_size))
             .on_action(cx.listener(|this, shortcut: &Shortcut, window, cx| {
                 this.dispatch(shortcut.0, window, cx)
             }))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && (this.finish_splitter(true, cx) || this.cancel_tab_drag(window, cx))
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if event.dragging() && this.layout.move_splitter(event.position) {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.drop_tab_across_windows(window, cx);
+                cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                    if !this.finish_splitter(false, cx) {
+                        this.drop_tab_across_windows(event.position, window, cx);
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.drop_tab_across_windows(window, cx);
+                cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                    if !this.finish_splitter(false, cx) {
+                        this.drop_tab_across_windows(event.position, window, cx);
+                    }
                 }),
+            )
+            .on_mouse_up(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.dispatch(Command::Back, window, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| this.dispatch(Command::Forward, window, cx)),
             )
             .child(self.tab_row(window, cx))
             .child(self.address_bar(cx))
@@ -1663,10 +1757,14 @@ impl Render for Explorer {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .when(sidebar, |main| main.child(self.sidebar(cx)))
+                    .when(sidebar, |main| {
+                        main.child(self.sidebar(cx, window))
+                            .child(self.pane_divider(Splitter::Sidebar, cx))
+                    })
                     .child(self.files(prefs, metrics, cx))
                     .when(details || preview, |main| {
-                        main.child(self.info_panes(details, preview, pane_width, cx))
+                        main.child(self.pane_divider(Splitter::Info, cx))
+                            .child(self.info_panes(details, preview, cx))
                     }),
             )
             .child(
@@ -1704,7 +1802,7 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn new(view: &ViewPrefs, width: f32) -> Self {
+    fn new(view: &ViewPrefs, width: f32, font_size: f32) -> Self {
         let (item_width, height, image, grid) = match view.layout {
             Layout::Details => (width, if view.compact { 24. } else { 31. }, 18, false),
             Layout::List => (205., if view.compact { 24. } else { 32. }, 18, true),
@@ -1717,7 +1815,7 @@ impl Metrics {
         };
         Self {
             width: item_width.min(width).max(48.),
-            height,
+            height: height + (font_size - 14.).max(0.) * 1.4,
             image,
             columns: if grid {
                 (width / item_width).max(1.) as usize
@@ -1783,66 +1881,52 @@ fn icon_button(id: impl Into<gpui::ElementId>, symbol: Icon, enabled: bool) -> S
         ))
 }
 
-fn menu_button(label: &'static str, menu: MenuAction, cx: &Context<Explorer>) -> Stateful<Div> {
-    button(label, label, true)
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(icon(Icon::ExpandMore, px(14.), color(Role::Ink)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                window.focus(&this.list_focus);
-                this.options_menu(menu, event.position, cx);
-            }),
-        )
-}
+impl Explorer {
+    fn toolbar_button(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        symbol: Icon,
+        enabled: bool,
+    ) -> Stateful<Div> {
+        let mode = self.toolbar_mode(key);
+        button_frame(key, enabled)
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .when(mode == DisplayMode::Hidden, |row| row.hidden())
+            .when(mode.icons(), |row| {
+                row.child(icon(
+                    symbol,
+                    px(16.),
+                    color(if enabled { Role::Ink } else { Role::Muted }),
+                ))
+            })
+            .when(mode.label(), |row| row.child(label))
+            .when(mode == DisplayMode::IconOnly, |row| {
+                row.tooltip(move |_, app| app.new(|_| LabelTooltip(label.into())).into())
+            })
+    }
 
-fn nav_row(
-    id: impl Into<gpui::ElementId>,
-    label: String,
-    fallback: Icon,
-    image: Option<Arc<RenderImage>>,
-    selected: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_2()
-        .h(px(32.))
-        .flex_shrink_0()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(color(if selected {
-            Role::Selected
-        } else {
-            Role::Panel
-        }))
-        .text_color(color(if selected {
-            Role::SelectionText
-        } else {
-            Role::Ink
-        }))
-        .hover(move |row| {
-            row.bg(color(if selected {
-                Role::Selected
-            } else {
-                Role::Hover
-            }))
-        })
-        .child(visual_icon(
-            fallback,
-            image,
-            20,
-            if selected {
-                Role::SelectionText
-            } else {
-                Role::Accent
-            },
-        ))
-        .child(div().min_w_0().truncate().child(label))
+    fn menu_button(
+        &self,
+        key: &'static str,
+        menu: MenuAction,
+        cx: &Context<Explorer>,
+    ) -> Stateful<Div> {
+        let &(_, label, symbol) = TOOLBAR_EXTRA.iter().find(|item| item.0 == key).unwrap();
+        self.toolbar_button(key, label, symbol, true)
+            .child(icon(Icon::ExpandMore, px(14.), color(Role::Ink)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.list_focus);
+                    this.options_menu(menu, event.position, cx);
+                }),
+            )
+    }
 }
 
 fn selection_checkbox(index: usize, selected: bool, cx: &Context<Explorer>) -> Stateful<Div> {

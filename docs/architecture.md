@@ -21,7 +21,7 @@ flowchart LR
     App -->|一覧・範囲・検索語| Search["名前検索ワーカー"]
     App --> Shell["Shell 操作 STA"]
     App --> Thumb["Shell 列挙・アイコン・プレビュー"]
-    App --> Menu["クラシックメニュー用ヘルパープロセス"]
+    App --> Menu["Windows メニュー用ヘルパープロセス"]
     App --> Prefs["設定の保存ワーカー"]
     Browse -->|一覧バッチ| App
     Search -->|上位結果| App
@@ -30,9 +30,9 @@ flowchart LR
     Watch["変更監視"] -->|変更・再読込要求| App
 ```
 
-- `ui` はウィンドウ、タブ、履歴、要求世代を所有する。タブの複製・移動では履歴、検索語、選択、スクロール位置を引き継ぐ。`browser` はファイルシステム一覧と監視、`search` は名前検索、`shell` はファイル操作を担当する。
+- `ui` はウィンドウ、タブ、履歴、要求世代を所有する。タブの複製・移動では履歴、検索語、選択、スクロール位置を引き継ぐ。同じログオンとデスクトップの追加起動はローカル名前付きパイプで初回プロセスに渡し、共通の設定とタブ移動を使う新しいウィンドウを開く。`browser` はファイルシステム一覧と監視、`search` は名前検索、`shell` はファイル操作を担当する。
 - `presentation` は Windows Shell の仮想フォルダー、既知のフォルダー、システムアイコン、詳細、プレビューを扱う。仮想項目には Windows Shell の項目 ID を持たせ、ファイルシステム上の項目とは別の ID で選択を管理する。
-- 右クリックの既定は、タブの状態から直ちに描画するテーマ連動の Altove メニュー。設定の「操作」で Windows クラシックに切り替えられる。「Windows のその他の操作」と Shift＋右クリックも Windows のクラシックメニューを開く。
+- 右クリックの既定は、タブの状態から直ちに描画するテーマ連動の Altove メニュー。設定の「操作」で Windows クラシックまたは Altove＋Windows に切り替えられる。Altove＋Windows は Altove の項目を即時表示し、再構築できるクラシック項目を後から追記する。動的サブメニューは展開時に取得する。Windows の元のメニューと Shift＋右クリックから OS のクラシックメニューを開ける。
 - `native_menu` は事前起動したヘルパーを全ウィンドウで1つ共有し、使用後に補充する。Shell 拡張はヘルパーごとに選択範囲の項目から読み込み、タブ、一覧、検索語、選択が有効な場合に Altove からの確認を受けてコマンドを実行する。クリップボードなど継続してプロセスを必要とする操作は専用 Shell スレッドへ戻す。
 - ワーカーは `Send` なデータを返し、GPUI エンティティや COM インターフェースは所有スレッド内で扱う。UI は GPUI の前景タスクで結果を受信し、一度の反映量を件数と時間で制限する。[GPUI AsyncApp](https://docs.rs/gpui/0.2.2/gpui/struct.AsyncApp.html) · [COM スレッドモデル](https://learn.microsoft.com/en-us/windows/win32/com/processes--threads--and-apartments)
 
@@ -55,6 +55,7 @@ flowchart LR
 
 - **一覧。** `std::fs::read_dir` をワーカーから呼び、読み出した行をバッチで返す。初回バッチは暫定表示とし、列挙完了後にワーカーで決定的な順序へ整列する。項目 ID で選択を復元し、スクロール位置はタブごとに保持する。列挙途中の失敗は部分結果として扱う。[Rust read_dir](https://doc.rust-lang.org/std/fs/fn.read_dir.html)
 - **パス。** OS に渡す値は `PathBuf`・`OsString` で保持。表示と検索の文字列は別途生成する。UNC・長いパス・大小文字・ハードリンクを扱う。Shell が扱えないパスは項目別にエラーを返す。[Windows 文字列](https://doc.rust-lang.org/std/os/windows/ffi/index.html) · [Windows パス規則](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
+- **パス補完。** アドレス欄の入力済み親フォルダー直下からフォルダー候補を取得する。ローカルとネットワークの列挙を分け、入力・ビューの要求世代とフォーカスを確認して候補を表示する。
 - **監視。** `notify` で表示フォルダとその親を監視する。監視登録後に再読込し、最初の列挙と登録の間に発生した変更を反映する。通知はタブ単位で集約し、欠落や監視エラーがあれば一覧を読み直す。対象の作成・削除・改名を親の監視で検知したら、監視を再登録する。通知を利用できない場所は手動で再読込する。[notify の制約](https://docs.rs/notify/latest/notify/) · [ReadDirectoryChangesW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw)
 - **ファイル操作。** `windows` の `IFileOperation` を、メッセージループを持つ専用 COM Single-Threaded Apartment（STA）で使う。コピー・移動・改名・ごみ箱への削除は Shell の競合・進捗処理に委ねる。ごみ箱を使えないときは失敗または明示確認を返す。実行結果と `GetAnyOperationsAborted`、項目別の結果を集計し、成功・部分成功・中断・失敗を区別する。完了後は影響を受けたフォルダを読み直す。[IFileOperation](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperation) · [中断の確認](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-getanyoperationsaborted)
 
@@ -66,10 +67,10 @@ flowchart LR
 
 ## 6. 表示と設定
 
-- ホーム・ピン留め・既知のフォルダー・PC・ネットワーク・ごみ箱をサイドバーから開く。フォルダーツリーは枝の展開に合わせて子を列挙し、現在フォルダーの祖先を表示する。
+- ホーム・PC・ネットワーク・ごみ箱に加え、サイドバーに編集可能なクイックアクセスと、接続中の記憶デバイスの一覧を表示する。旧ピン留めはクイックアクセスに移行する。ホームは同じショートカットを参照する。記憶デバイスはドライブのルートまたは Shell 項目として開く。
 - 詳細、一覧、4サイズのアイコン、並べて表示、コンテンツで表示行を仮想化する。列幅・順序・表示の有無、並べ替え、グループ化、行の密度は表示設定に保持する。列見出しと行は横位置を共有し、ホイール入力は一度に一方向へ反映する。縦・横のスクロールバーは各方向に表示範囲を超える内容があるとき表示する。
 - Windows Shell のアイコン・サムネイルは表示範囲から取得して有界キャッシュに置く。アプリの操作アイコンと、Shell アイコンを取得できない場合の代替表示には Material Symbols Outlined を使う。選択したファイルの画像、テキスト、PDF は詳細領域でプレビューできる。[Material Symbols ライセンス](material-symbols-LICENSE.txt)
-- `prefs` は `%LOCALAPPDATA%\Altove\settings.json` のバージョン付き設定を全ウィンドウで共有し、バックグラウンドでファイルを置換する。ピン留め、最近使った項目、フォルダー別の表示設定はロスレス UTF-16 のパスを保持する。設定画面はカテゴリと設定項目の検索を提供する。テーマはシステム設定または内蔵の配色から選び、Windows のコントラスト設定を優先する。
+- `prefs` は `%LOCALAPPDATA%\Altove\settings.json` のバージョン付き設定を全ウィンドウで共有し、バックグラウンドでファイルを置換する。クイックアクセス、最近使った項目、フォルダー別の表示設定はロスレス UTF-16 のパスを保持する。表示設定にはフォント、狭い範囲での縮小と代替表示、操作項目ごとの表示方法、ペイン寸法、ホイール補間を保存する。テーマはシステム設定または内蔵の配色から選び、Windows のコントラスト設定を優先する。
 - Altove 内でのドラッグは既定でコピーし、Shift 付きで移動する。Explorer へは Alt を押してドラッグを開始する。Explorer からのドロップはコピーを使い、切り取り貼り付けでも相互に移動できる。[Windows Shell のデータ転送](https://learn.microsoft.com/en-us/windows/win32/shell/datascenarios)
 
 ## 7. 依存

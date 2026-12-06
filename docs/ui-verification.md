@@ -22,6 +22,11 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `ContextMenu` は Dracula 配色で右クリックし、Altove メニューの背景・項目・アイコンが描画され、Esc で閉じることを確認する。
 - `ThemeGroups` は設定でライトとダークが別の領域に並び、テーマ選択で設定画面の配色が切り替わることを確認する。
 - `NativeMenu` は Windows が生成するクラシックメニューのウィンドウとその描画を検証する。選択した項目の実行はこのケースの対象外。
+- `ThemedWindowsMenu` は「Altove＋Windows」で Shell 項目を取得し、Dracula 配色のメニューを描画して閉じることを検証する。
+- `WorkspaceLayout` はナビと一覧、一覧と右ペイン、詳細とプレビューの境界をドラッグし、描画位置と保存された寸法を検証する。
+- `ColumnInsertion` は詳細列を先頭にドラッグし、挿入線の描画と並べ替えの保存を検証する。
+- `QuickAccess` は入れ子のショートカットの表示、グループの開閉、フォルダー移動を検証する。
+- `WindowAndAddress` は曖昧一致の補完、マウス側面ボタン、同一プロセスへの追加起動、タブの並べ替え・切り離し・再結合、18タブの統合を検証する。
 
 ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。このビルドでは、テストランナーが指定した非入力デスクトップ上でのみ最前面チェックを省き、Windows のメニューを実際に描画する。通常の Release の最前面制御は、このケースでは未検証。`-Binary` と `NativeMenu` を併用するなら、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
 

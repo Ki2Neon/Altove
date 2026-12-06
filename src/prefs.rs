@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Write},
@@ -19,6 +20,9 @@ use windows::{
 
 use crate::theme::Theme;
 
+mod navigation;
+pub(crate) use navigation::{KnownLocation, QuickAccess, Shortcut, ShortcutDrop, ShortcutKind};
+
 const VERSION: u32 = 1;
 const RECENT_LIMIT: usize = 32;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -36,6 +40,7 @@ pub enum Startup {
 #[serde(rename_all = "snake_case")]
 pub enum ContextMenuStyle {
     WindowsClassic,
+    AltoveWindows,
     #[default]
     #[serde(other)]
     Altove,
@@ -135,6 +140,25 @@ impl Default for ViewPrefs {
 }
 
 impl ViewPrefs {
+    pub fn move_column(&mut self, source: Column, target: Column, after: bool) -> bool {
+        if source == target {
+            return false;
+        }
+        let Some(from) = self.columns.iter().position(|prefs| prefs.column == source) else {
+            return false;
+        };
+        let Some(to) = self.columns.iter().position(|prefs| prefs.column == target) else {
+            return false;
+        };
+        let to = to + usize::from(after) - usize::from(from < to);
+        if from == to {
+            return false;
+        }
+        let column = self.columns.remove(from);
+        self.columns.insert(to, column);
+        true
+    }
+
     fn normalize(&mut self) {
         let mut existing = Vec::with_capacity(5);
         self.columns.retain(|prefs| {
@@ -181,11 +205,98 @@ struct FolderView {
     view: ViewPrefs,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayMode {
+    IconOnly,
+    TextOnly,
+    Hidden,
+    #[default]
+    #[serde(other)]
+    Both,
+}
+
+impl DisplayMode {
+    pub fn icons(self) -> bool {
+        matches!(self, Self::Both | Self::IconOnly)
+    }
+
+    pub fn label(self) -> bool {
+        matches!(self, Self::Both | Self::TextOnly)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NarrowMode {
+    Free,
+    Icons,
+    #[default]
+    #[serde(other)]
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PaneWidths {
+    pub sidebar: u16,
+    pub info: u16,
+    pub details: u16,
+}
+
+impl Default for PaneWidths {
+    fn default() -> Self {
+        Self {
+            sidebar: 196,
+            info: 280,
+            details: 184,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub font_family: Option<String>,
+    pub text_size: u8,
+    pub min_text_size: u8,
+    pub narrow: NarrowMode,
+    pub smooth_wheel: bool,
+    pub pane_widths: PaneWidths,
+    pub items: BTreeMap<String, DisplayMode>,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            text_size: 14,
+            min_text_size: 10,
+            narrow: NarrowMode::Stop,
+            smooth_wheel: false,
+            pane_widths: PaneWidths::default(),
+            items: BTreeMap::new(),
+        }
+    }
+}
+
+impl Appearance {
+    pub fn normalize_font(&mut self) {
+        self.text_size = self.text_size.clamp(10, 28);
+        self.min_text_size = self.min_text_size.clamp(8, self.text_size);
+    }
+
+    pub fn item_mode(&self, key: &str) -> DisplayMode {
+        self.items.get(key).copied().unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
     #[serde(deserialize_with = "read_theme")]
     pub theme: Theme,
+    pub appearance: Appearance,
     pub context_menu: ContextMenuStyle,
     pub startup: Startup,
     pub last_folder: Option<StoredPath>,
@@ -199,7 +310,10 @@ pub struct Preferences {
     pub details: bool,
     pub preview: bool,
     pub show_recents: bool,
-    pub pins: Vec<StoredPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quick_access: Option<QuickAccess>,
+    #[serde(rename = "pins", skip_serializing)]
+    legacy_pins: Vec<StoredPath>,
     pub recents: Vec<StoredPath>,
     folder_views: Vec<FolderView>,
 }
@@ -213,6 +327,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: Theme::System,
+            appearance: Appearance::default(),
             context_menu: ContextMenuStyle::Altove,
             startup: Startup::Home,
             last_folder: None,
@@ -226,7 +341,8 @@ impl Default for Preferences {
             details: false,
             preview: false,
             show_recents: true,
-            pins: Vec::new(),
+            quick_access: Some(QuickAccess::default()),
+            legacy_pins: Vec::new(),
             recents: Vec::new(),
             folder_views: Vec::new(),
         }
@@ -265,16 +381,26 @@ impl Preferences {
         self.folder_views.clear();
     }
 
-    pub fn pin(&mut self, path: &Path) {
-        let path = StoredPath::from_path(path);
-        if !self.pins.contains(&path) {
-            self.pins.push(path);
-        }
+    pub(crate) fn quick_access(&self) -> &QuickAccess {
+        self.quick_access
+            .as_ref()
+            .expect("loaded preferences are normalized")
     }
 
-    pub fn unpin(&mut self, path: &Path) {
-        let path = StoredPath::from_path(path);
-        self.pins.retain(|current| current != &path);
+    pub(crate) fn edit_quick_access(&mut self, edit: impl FnOnce(&mut QuickAccess)) {
+        edit(self.quick_access.get_or_insert_with(QuickAccess::default));
+    }
+
+    fn normalize_quick_access(&mut self) {
+        let old_pins = std::mem::take(&mut self.legacy_pins);
+        let access = self.quick_access.get_or_insert_with(|| {
+            let mut access = QuickAccess::default();
+            for pin in old_pins {
+                access.add_folder(&pin.path());
+            }
+            access
+        });
+        access.normalize();
     }
 
     pub fn remember(&mut self, path: &Path) {
@@ -379,7 +505,9 @@ fn read(path: &Path) -> Preferences {
         eprintln!("Altove settings have an invalid or unsupported format");
         return Preferences::default();
     };
+    preferences.appearance.normalize_font();
     preferences.default_view.normalize();
+    preferences.normalize_quick_access();
     for folder in &mut preferences.folder_views {
         folder.view.normalize();
     }
@@ -461,6 +589,57 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
+    fn column_insertion_preserves_other_columns_and_ignores_no_ops() {
+        let mut view = ViewPrefs::default();
+        assert!(view.move_column(Column::Size, Column::Name, false));
+        assert!(view.move_column(Column::Name, Column::Kind, true));
+        assert!(!view.move_column(Column::Name, Column::Kind, true));
+        assert!(!view.move_column(Column::Name, Column::Name, false));
+        let columns: Vec<_> = view
+            .columns
+            .iter()
+            .map(|entry| (entry.column, entry.visible))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                (Column::Size, true),
+                (Column::Modified, true),
+                (Column::Kind, true),
+                (Column::Name, true),
+                (Column::Created, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn appearance_defaults_and_unknown_modes_preserve_existing_preferences() {
+        let legacy: SettingsFile =
+            serde_json::from_str(r#"{"version":1,"show_hidden":true}"#).unwrap();
+        assert!(legacy.preferences.show_hidden);
+        assert_eq!(legacy.preferences.appearance.min_text_size, 10);
+        assert!(!legacy.preferences.appearance.smooth_wheel);
+
+        let settings: SettingsFile = serde_json::from_str(
+            r#"{"version":1,"show_hidden":true,"appearance":{"narrow":"future","items":{"toolbar:back":"icon_only","menu:open":"future"}}}"#,
+        ).unwrap();
+        assert!(settings.preferences.show_hidden);
+        assert_eq!(settings.preferences.appearance.narrow, NarrowMode::Stop);
+        assert_eq!(
+            settings.preferences.appearance.item_mode("toolbar:back"),
+            DisplayMode::IconOnly
+        );
+        assert_eq!(
+            settings.preferences.appearance.item_mode("menu:open"),
+            DisplayMode::Both
+        );
+        assert_eq!(
+            settings.preferences.appearance.item_mode("menu:paste"),
+            DisplayMode::Both
+        );
+    }
+
+    #[test]
     fn context_menu_style_defaults_and_preserves_explicit_selection() {
         for (json, expected) in [
             (
@@ -474,6 +653,10 @@ mod tests {
             (
                 r#"{"version":1,"context_menu":"windows_classic","show_hidden":true}"#,
                 ContextMenuStyle::WindowsClassic,
+            ),
+            (
+                r#"{"version":1,"context_menu":"altove_windows","show_hidden":true}"#,
+                ContextMenuStyle::AltoveWindows,
             ),
         ] {
             let settings: SettingsFile = serde_json::from_str(json).unwrap();
@@ -520,7 +703,7 @@ mod tests {
         let path = root.join("settings.json");
         let folder: PathBuf = OsString::from_wide(&[0x0043, 0x003a, 0x005c, 0xd800]).into();
         let mut preferences = Preferences::default();
-        preferences.pin(&folder);
+        preferences.edit_quick_access(|access| access.add_folder(&folder));
         preferences.remember(&folder);
         preferences.set_view(
             &folder,
@@ -538,12 +721,48 @@ mod tests {
         let reopened = read(&path);
         assert_eq!(reopened.startup, Startup::ThisPc);
         assert_eq!(reopened.theme, Theme::Dracula);
-        assert_eq!(reopened.pins[0].path(), folder);
+        assert!(matches!(
+            &reopened.quick_access().entries.last().unwrap().kind,
+            ShortcutKind::Folder { path } if path.path() == folder
+        ));
         assert_eq!(reopened.recents[0].path(), folder);
         assert_eq!(reopened.view(&folder).layout, Layout::Tiles);
         fs::write(&path, b"not settings").unwrap();
         assert_eq!(read(&path).startup, Startup::Home);
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_pins_in_order_and_preserves_an_explicit_empty_tree() {
+        let paths = [
+            PathBuf::from(OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800])),
+            PathBuf::from(r"D:\two"),
+        ];
+        let legacy = serde_json::json!({
+            "version": 1,
+            "pins": paths.iter().map(|path| StoredPath::from_path(path)).collect::<Vec<_>>(),
+        });
+        let mut file: SettingsFile = serde_json::from_value(legacy.clone()).unwrap();
+        file.preferences.normalize_quick_access();
+        let folders = file
+            .preferences
+            .quick_access()
+            .entries
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ShortcutKind::Folder { path } => Some(path.path()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(folders, paths);
+        let saved = serde_json::to_value(file).unwrap();
+        assert!(saved.get("pins").is_none());
+
+        let mut explicit = legacy;
+        explicit["quick_access"] = serde_json::json!({ "entries": [], "next_id": 42 });
+        let mut file: SettingsFile = serde_json::from_value(explicit).unwrap();
+        file.preferences.normalize_quick_access();
+        assert!(file.preferences.quick_access().entries.is_empty());
     }
 }

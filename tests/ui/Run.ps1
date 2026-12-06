@@ -2,7 +2,8 @@
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Run')]
-    [ValidateSet('ContextMenu', 'ThemeGroups', 'NativeMenu', IgnoreCase = $false)]
+    [ValidateSet('ContextMenu', 'ThemeGroups', 'NativeMenu', 'ThemedWindowsMenu',
+        'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -28,6 +29,11 @@ if ($List) {
     'ContextMenu   Dracula で右クリックメニュー・アイコン・閉じた後の描画を検証'
     'ThemeGroups   テーマのライト・ダーク分類と配色変更後の描画を検証'
     'NativeMenu    Windows クラシックメニューを非表示デスクトップで描画して検証'
+    'ThemedWindowsMenu   Altove＋Windows の取得とテーマ描画を検証'
+    'WorkspaceLayout     ペイン境界のドラッグと幅の保存を検証'
+    'ColumnInsertion     詳細列の挿入線と並べ替えの保存を検証'
+    'QuickAccess         グループ展開と入れ子のショートカットを検証'
+    'WindowAndAddress    パス補完、マウス履歴、追加起動とタブ統合を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }

@@ -1,9 +1,11 @@
+mod address;
 mod controls;
 pub(crate) mod icons;
+mod layout;
 mod model;
+mod navigation;
 mod scrolling;
 mod tab_drop;
-mod tree;
 mod views;
 
 use std::{
@@ -12,14 +14,17 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Action, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, KeyBinding,
-    PathPromptOptions, ScrollHandle, ScrollStrategy, TitlebarOptions, UniformListScrollHandle,
-    Window, WindowBounds, WindowHandle, WindowOptions, px, size,
+    Action, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Global,
+    KeyBinding, PathPromptOptions, ScrollHandle, ScrollStrategy, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowOptions, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -34,10 +39,8 @@ use crate::{
 };
 use controls::{MenuFallback, Popup, SettingsPanel};
 use model::{Item, ItemId, Items, Location};
-use tree::FolderTree;
+use navigation::NavigationPanel;
 use views::{AssetCache, Panes};
-
-const TAB_LIMIT: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Command {
@@ -48,8 +51,10 @@ enum Command {
     ChooseFolder,
     FocusAddress,
     FocusSearch,
+    Settings,
     NewTab,
     NewWindow,
+    MergeWindows,
     CloseTab,
     NextTab,
     PreviousTab,
@@ -96,8 +101,10 @@ pub fn bind_keys(app: &mut App) {
         KeyBinding::new("alt-d", Shortcut(FocusAddress), all),
         KeyBinding::new("ctrl-f", Shortcut(FocusSearch), all),
         KeyBinding::new("ctrl-e", Shortcut(FocusSearch), all),
+        KeyBinding::new("ctrl-,", Shortcut(Settings), all),
         KeyBinding::new("ctrl-t", Shortcut(NewTab), all),
         KeyBinding::new("ctrl-n", Shortcut(NewWindow), all),
+        KeyBinding::new("ctrl-shift-m", Shortcut(MergeWindows), all),
         KeyBinding::new("ctrl-w", Shortcut(CloseTab), all),
         KeyBinding::new("ctrl-tab", Shortcut(NextTab), all),
         KeyBinding::new("ctrl-shift-tab", Shortcut(PreviousTab), all),
@@ -135,25 +142,63 @@ impl Settings {
 
 pub fn start(initial: Option<PathBuf>, home: PathBuf, app: &mut App) -> gpui::Result<()> {
     let (prefs, store) = PrefsStore::open();
-    let fallback_to_home = initial.is_none() && prefs.startup == Startup::Last;
-    let location = initial
-        .map(Location::Folder)
-        .unwrap_or_else(|| match prefs.startup {
-            Startup::Home => Location::Home,
-            Startup::ThisPc => Location::ThisPc,
-            Startup::Last => prefs
-                .last_folder
-                .as_ref()
-                .map(|path| Location::Folder(path.path()))
-                .unwrap_or(Location::Home),
-        });
-    let handle = open_window(
-        location,
-        home,
-        Settings(Rc::new((RefCell::new(prefs), store))),
-        None,
-        app,
-    )?;
+    let settings = Settings(Rc::new((RefCell::new(prefs), store)));
+    open_startup_window(initial, home, settings, app)
+}
+
+pub fn receive_startups(app: &mut App, requests: flume::Receiver<crate::startup::Request>) {
+    let Some(handle) = app
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<Explorer>())
+    else {
+        return;
+    };
+    let Ok((home, settings)) = handle.update(app, |explorer, _, _| {
+        (explorer.home.clone(), explorer.settings.clone())
+    }) else {
+        return;
+    };
+    app.spawn(async move |app| {
+        while let Ok(crate::startup::Request { initial, completed }) = requests.recv_async().await {
+            if completed.is_disconnected() {
+                continue;
+            }
+            let result =
+                app.update(|app| open_startup_window(initial, home.clone(), settings.clone(), app));
+            let _ = completed.try_send(matches!(&result, Ok(Ok(()))));
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("Altove のウィンドウを開けません: {error}"),
+                Err(_) => break,
+            }
+        }
+    })
+    .detach();
+}
+
+fn open_startup_window(
+    initial: Option<PathBuf>,
+    home: PathBuf,
+    settings: Settings,
+    app: &mut App,
+) -> gpui::Result<()> {
+    let (location, fallback_to_home) = {
+        let prefs = settings.0.0.borrow();
+        let fallback_to_home = initial.is_none() && prefs.startup == Startup::Last;
+        let location = initial
+            .map(Location::Folder)
+            .unwrap_or_else(|| match prefs.startup {
+                Startup::Home => Location::Home,
+                Startup::ThisPc => Location::ThisPc,
+                Startup::Last => prefs
+                    .last_folder
+                    .as_ref()
+                    .map_or(Location::Home, |path| Location::Folder(path.path())),
+            });
+        (location, fallback_to_home)
+    };
+    let handle = open_window(location, home, settings, None, app)?;
     if fallback_to_home {
         let _ = handle.update(app, |this, _, _| this.fallback_to_home = true);
     }
@@ -165,9 +210,15 @@ fn open_window(
     location: Location,
     home: PathBuf,
     settings: Settings,
-    adopted: Option<Tab>,
+    adopted: Option<TabTransfer>,
     app: &mut App,
 ) -> gpui::Result<WindowHandle<Explorer>> {
+    let ordinal = if let Some(sequence) = app.try_global::<WindowSequence>() {
+        sequence.0 + 1
+    } else {
+        1
+    };
+    app.set_global(WindowSequence(ordinal));
     let bounds = Bounds::centered(None, size(px(1160.), px(740.)), app);
     let title = location.label().to_string_lossy().into_owned();
     app.open_window(
@@ -181,10 +232,14 @@ fn open_window(
             ..Default::default()
         },
         move |window, app| {
-            app.new(|cx| Explorer::new(location, home, settings, adopted, window, cx))
+            app.new(|cx| Explorer::new(location, home, settings, adopted, ordinal, window, cx))
         },
     )
 }
+
+struct WindowSequence(u64);
+
+impl Global for WindowSequence {}
 
 #[derive(Clone, Copy)]
 enum Navigation {
@@ -200,6 +255,12 @@ struct Pending {
     preview: Option<Arc<[Entry]>>,
     started: Instant,
     changed: bool,
+}
+
+struct TabTransfer {
+    tab: Tab,
+    destination: Location,
+    direction: Navigation,
 }
 
 #[derive(Clone)]
@@ -270,6 +331,24 @@ impl Tab {
         tab.scroll_wheel = scrolling::WheelState::default();
         tab.pending = None;
         tab
+    }
+
+    fn transfer(&self) -> TabTransfer {
+        let (destination, direction) = self.pending.as_ref().map_or_else(
+            || {
+                self.location
+                    .clone()
+                    .map_or((Location::Home, Navigation::Visit), |location| {
+                        (location, Navigation::Refresh)
+                    })
+            },
+            |pending| (pending.location.clone(), pending.navigation),
+        );
+        TabTransfer {
+            tab: self.snapshot(),
+            destination,
+            direction,
+        }
     }
 
     fn accepts(&self, key: RequestKey) -> bool {
@@ -402,10 +481,13 @@ pub struct Explorer {
     tab_strip: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     active: usize,
+    ordinal: u64,
     next_view: u64,
     home: PathBuf,
     settings: Settings,
+    layout: layout::LayoutState,
     address: Entity<Input>,
+    completion: address::Completion,
     query: Entity<Input>,
     name: Entity<Input>,
     editor: Option<NameEdit>,
@@ -420,7 +502,7 @@ pub struct Explorer {
     shell_lists: HashMap<u64, RequestKey>,
     assets: AssetCache,
     panes: Panes,
-    tree: FolderTree,
+    navigation: NavigationPanel,
     popup: Option<Popup>,
     active_menu: Option<(u64, RequestKey, MenuFallback)>,
     collapsed: HashSet<String>,
@@ -442,7 +524,8 @@ impl Explorer {
         initial: Location,
         home: PathBuf,
         settings: Settings,
-        adopted: Option<Tab>,
+        adopted: Option<TabTransfer>,
+        ordinal: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -451,14 +534,26 @@ impl Explorer {
         let (shell, shell_events) = shell::start();
         let (presentation, presentation_events) = presentation::start();
         let (native, native_events) = native_menu::start();
-        let (tree, tree_events) = FolderTree::new();
-        let address = cx.new(|cx| Input::new("フォルダーのパス", cx));
+        let address = cx.new(|cx| Input::new("フォルダーのパス", cx).with_composition_events());
         let query = cx.new(|cx| Input::new("フォルダー内を検索", cx));
         let name = cx.new(|cx| Input::new("名前", cx));
         let settings_panel = SettingsPanel::new(window, cx);
+        let navigation = NavigationPanel::new(window, cx);
 
         cx.subscribe_in(&address, window, Self::address_event)
             .detach();
+        cx.on_focus_out(&address.read(cx).focus.clone(), window, |this, _, _, cx| {
+            this.completion.invalidate();
+            cx.notify();
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.completion.invalidate();
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe_in(&query, window, Self::query_event).detach();
         cx.subscribe_in(&name, window, Self::name_event).detach();
         Self::receive(browse_events, Self::browse_event, window, cx);
@@ -466,7 +561,12 @@ impl Explorer {
         Self::receive(shell_events, Self::shell_event, window, cx);
         Self::receive(presentation_events, Self::presentation_event, window, cx);
         Self::receive(native_events, Self::menu_event, window, cx);
-        Self::receive(tree_events, Self::tree_event, window, cx);
+        Self::receive(
+            presentation::devices::subscribe(),
+            |_, (), _, cx| cx.notify(),
+            window,
+            cx,
+        );
         let _ = presentation.try_send(presentation::Request::KnownFolders);
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |_, app| {
@@ -476,18 +576,25 @@ impl Explorer {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
 
-        let mut tab = adopted.unwrap_or_else(|| Tab::new(1));
+        let (mut tab, initial, direction) = adopted.map_or_else(
+            || (Tab::new(1), initial, Navigation::Visit),
+            |transfer| (transfer.tab, transfer.destination, transfer.direction),
+        );
         tab.id = 1;
         tab.pending = None;
+        let layout = layout::LayoutState::new(settings.0.0.borrow().appearance.pane_widths);
         let mut explorer = Self {
             tabs: vec![tab],
             tab_strip: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::default(),
             active: 0,
+            ordinal,
             next_view: 2,
             home,
             settings,
+            layout,
             address,
+            completion: address::Completion::default(),
             query,
             name,
             editor: None,
@@ -502,7 +609,7 @@ impl Explorer {
             shell_lists: HashMap::new(),
             assets: AssetCache::default(),
             panes: Panes::default(),
-            tree,
+            navigation,
             popup: None,
             active_menu: None,
             collapsed: HashSet::new(),
@@ -519,11 +626,6 @@ impl Explorer {
             fallback_to_home: false,
         };
         window.focus(&explorer.list_focus);
-        let direction = if explorer.current().location.is_some() {
-            Navigation::Refresh
-        } else {
-            Navigation::Visit
-        };
         explorer.navigate_to(0, initial, direction, cx);
         explorer.sync_address(cx);
         explorer.sync_query(cx);
@@ -644,6 +746,8 @@ impl Explorer {
         if index == self.active {
             self.dismiss_menu();
             self.popup = None;
+            self.completion.invalidate();
+            self.completion.filled = None;
         }
         let tab = &mut self.tabs[index];
         tab.generation += 1;
@@ -681,19 +785,25 @@ impl Explorer {
     fn home_items(&self) -> Arc<[ShellRow]> {
         let prefs = self.settings.0.0.borrow();
         let mut seen = HashSet::new();
-        let pins = prefs.pins.iter().map(|path| (path, true));
+        let shortcuts = self
+            .quick_access_locations()
+            .into_iter()
+            .map(|(path, name)| (path, name, true));
         let recent = prefs
             .recents
             .iter()
             .filter(|_| prefs.show_recents)
-            .map(|path| (path, false));
-        pins.chain(recent)
-            .filter_map(|(path, directory)| {
+            .map(|path| {
                 let path = path.path();
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_os_string();
+                (path, name, false)
+            });
+        shortcuts
+            .chain(recent)
+            .filter_map(|(path, name, directory)| {
                 if !seen.insert(path.clone()) {
                     return None;
                 }
-                let name = path.file_name().unwrap_or(path.as_os_str()).to_os_string();
                 Some(ShellRow {
                     pidl: Vec::new(),
                     path: Some(path),
@@ -876,7 +986,6 @@ impl Explorer {
         }
         if index == self.active {
             self.fallback_to_home = false;
-            self.sync_tree();
             self.reset_selection_panes(cx);
             if !matches!(pending.navigation, Navigation::Refresh) {
                 self.sync_address(cx);
@@ -1007,6 +1116,16 @@ impl Explorer {
             presentation::Event::KnownFolders { result } => {
                 if let Ok(folders) = result {
                     self.known_folders = folders;
+                    let homes = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, tab)| tab.destination() == Some(&Location::Home))
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>();
+                    for index in homes {
+                        self.navigate_to(index, Location::Home, Navigation::Refresh, cx);
+                    }
                 }
                 cx.notify();
             }
@@ -1140,6 +1259,10 @@ impl Explorer {
     ) {
         match event {
             InputEvent::Commit => {
+                if let Some(index) = self.completion.selected {
+                    self.choose_address_completion(index, window, cx);
+                    return;
+                }
                 let text = input.read(cx).value();
                 if text.is_empty() {
                     return;
@@ -1155,25 +1278,144 @@ impl Explorer {
                     cx.notify();
                     return;
                 }
+                let base = current.unwrap_or(&self.home);
                 let path = current
                     .filter(|path| path.to_string_lossy() == text)
-                    .map_or_else(|| PathBuf::from(text), Path::to_path_buf);
-                let path = if path.is_absolute() {
-                    path
-                } else {
-                    self.current().path().unwrap_or(&self.home).join(path)
+                    .map(Path::to_path_buf)
+                    .or_else(|| self.completion.resolve(base, text));
+                let Some(path) = path else {
+                    self.status = Some("ドライブ名の後に \\ を指定してください".into());
+                    cx.notify();
+                    return;
                 };
                 window.focus(&self.list_focus);
                 self.visit(path, cx);
             }
             InputEvent::Revert => {
+                if !self.completion.candidates.is_empty() {
+                    self.completion.invalidate();
+                    cx.notify();
+                    return;
+                }
                 self.address_edit = false;
+                self.completion.filled = None;
                 self.sync_address(cx);
                 cx.notify();
                 window.focus(&self.list_focus);
             }
-            InputEvent::Changed => {}
+            InputEvent::Changed => self.schedule_address_completion(window, cx),
         }
+    }
+
+    fn schedule_address_completion(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.completion.invalidate();
+        cx.notify();
+        let input = self.address.read(cx);
+        if !self.address_edit
+            || input.is_composing()
+            || !input.focus.is_focused(window)
+            || self.modal_settings
+        {
+            return;
+        }
+        let text = input.value().to_owned();
+        let base = self.current().path().unwrap_or(&self.home);
+        let Some((parent, query)) = self.completion.parent_and_query(base, &text) else {
+            return;
+        };
+        let options = self.listing_options(&parent);
+        let (response, results) = flume::bounded(1);
+        let generation = self.completion.generation;
+        let view_id = self.current().id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.completion.cancel = Some(Arc::clone(&cancel));
+        let request = address::Request {
+            parent,
+            query: query.to_owned(),
+            options,
+            cancel,
+            response,
+        };
+        cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            if request.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if cx.update(|_, app| address::enqueue(request, app)).is_err() {
+                return;
+            }
+            if let Ok(candidates) = results.recv_async().await {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    let input = this.address.read(cx);
+                    if this.completion.generation == generation
+                        && this.current().id == view_id
+                        && this.address_edit
+                        && !this.modal_settings
+                        && input.focus.is_focused(window)
+                        && !input.is_composing()
+                        && input.value() == text
+                    {
+                        this.completion.cancel = None;
+                        this.completion.candidates = candidates;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn choose_address_completion(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.completion.candidates.get(index).cloned() {
+            window.focus(&self.list_focus);
+            self.visit(path, cx);
+        }
+    }
+
+    fn address_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.address.read(cx);
+        if !self.address_edit
+            || !input.focus.is_focused(window)
+            || input.is_composing()
+            || self.completion.candidates.is_empty()
+        {
+            return;
+        }
+        let len = self.completion.candidates.len();
+        match key {
+            "down" => {
+                self.completion.selected = Some(
+                    self.completion
+                        .selected
+                        .map_or(0, |index| (index + 1) % len),
+                )
+            }
+            "up" => {
+                self.completion.selected = Some(
+                    self.completion
+                        .selected
+                        .map_or(len - 1, |index| (index + len - 1) % len),
+                )
+            }
+            "tab" => {
+                let path =
+                    self.completion.candidates[self.completion.selected.unwrap_or(0)].clone();
+                let text = format!("{}\\", path.to_string_lossy());
+                self.completion.filled = Some((text.clone(), path));
+                self.address.update(cx, |input, cx| input.set(text, cx));
+                self.schedule_address_completion(window, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn query_event(
@@ -1278,6 +1520,7 @@ impl Explorer {
             return;
         }
         if index != self.active {
+            self.current().scroll_wheel.cancel_animation();
             self.dismiss_menu();
             self.popup = None;
             self.search.cancel(self.current().id);
@@ -1285,7 +1528,8 @@ impl Explorer {
             self.active = index;
             self.editor = None;
             self.address_edit = false;
-            self.sync_tree();
+            self.completion.invalidate();
+            self.completion.filled = None;
             self.reset_selection_panes(cx);
             self.sync_address(cx);
             self.sync_query(cx);
@@ -1298,6 +1542,8 @@ impl Explorer {
 
     fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.address_edit = true;
+        self.completion.invalidate();
+        self.completion.filled = None;
         self.sync_address(cx);
         window.focus(&self.address.read(cx).focus);
         self.address.update(cx, Input::select_all);
@@ -1460,7 +1706,7 @@ impl Explorer {
     fn spawn_window(
         &mut self,
         location: Location,
-        tab: Option<Tab>,
+        tab: Option<TabTransfer>,
         cx: &mut Context<Self>,
     ) -> bool {
         match open_window(location, self.home.clone(), self.settings.clone(), tab, cx) {
@@ -1474,28 +1720,24 @@ impl Explorer {
     }
 
     fn add_tab(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.len() < TAB_LIMIT {
-            self.tabs.push(Tab::new(self.next_view));
-            self.next_view += 1;
-            self.switch_to(self.tabs.len() - 1, window, cx);
-            self.visit_location(location, cx);
-        }
+        self.tabs.push(Tab::new(self.next_view));
+        self.next_view += 1;
+        self.switch_to(self.tabs.len() - 1, window, cx);
+        self.visit_location(location, cx);
     }
 
     fn duplicate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.len() < TAB_LIMIT
-            && let Some(tab) = self.tabs.get(index).map(Tab::snapshot)
-        {
+        if let Some(tab) = self.tabs.get(index).map(Tab::transfer) {
             self.adopt_tab(tab, None, window, cx);
         }
     }
 
     fn move_tab_to_window(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.operation.is_some() || self.native_command_running() {
+        if !self.can_transfer_tabs() {
             return;
         }
-        if let Some(tab) = self.tabs.get(index).map(Tab::snapshot) {
-            let location = tab.location.clone().unwrap_or(Location::Home);
+        if let Some(tab) = self.tabs.get(index).map(Tab::transfer) {
+            let location = tab.destination.clone();
             if self.spawn_window(location, Some(tab), cx) {
                 self.close_tab(index, window, cx);
             }
@@ -1504,17 +1746,26 @@ impl Explorer {
 
     fn adopt_tab(
         &mut self,
-        mut tab: Tab,
+        tab: TabTransfer,
         target: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let location = tab.location.clone().unwrap_or(Location::Home);
-        let direction = if tab.location.is_some() {
-            Navigation::Refresh
-        } else {
-            Navigation::Visit
-        };
+        let (index, location, direction) = self.insert_tab(tab, target);
+        self.switch_to(index, window, cx);
+        self.navigate_to(index, location, direction, cx);
+    }
+
+    fn insert_tab(
+        &mut self,
+        transfer: TabTransfer,
+        target: Option<u64>,
+    ) -> (usize, Location, Navigation) {
+        let TabTransfer {
+            mut tab,
+            destination,
+            direction,
+        } = transfer;
         tab.id = self.next_view;
         self.next_view += 1;
         tab.pending = None;
@@ -1523,8 +1774,11 @@ impl Explorer {
             .unwrap_or(self.tabs.len());
         self.tabs.insert(index, tab);
         self.active += usize::from(index <= self.active);
-        self.switch_to(index, window, cx);
-        self.navigate_to(index, location, direction, cx);
+        (index, destination, direction)
+    }
+
+    fn can_transfer_tabs(&self) -> bool {
+        !self.modal_settings && self.operation.is_none() && !self.native_command_running()
     }
 
     fn receive_tab(
@@ -1535,35 +1789,97 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         tab_drop::forget_tab_drag(drag, cx);
+        if !self.can_transfer_tabs() {
+            return;
+        }
         if drag.window == Window::window_handle(window) {
             let Some(from) = self.find_tab(drag.tab) else {
                 return;
             };
             let to = target
                 .and_then(|id| self.find_tab(id))
-                .unwrap_or(self.tabs.len() - 1);
+                .unwrap_or(self.tabs.len());
+            let to = to - usize::from(to > from);
             if from != to {
+                let started = Instant::now();
                 let selected = self.current().id;
                 let tab = self.tabs.remove(from);
                 self.tabs.insert(to, tab);
                 self.active = self.find_tab(selected).unwrap_or(0);
                 self.tab_strip.scroll_to_item(self.active);
+                if self.perf {
+                    perf_sample("tab_reorder", started, self.tabs.len());
+                }
                 cx.notify();
             }
-        } else if self.tabs.len() < TAB_LIMIT
-            && let Some(source) = drag.window.downcast::<Self>()
-            && let Ok(Some(tab)) = source.update(cx, |this, source_window, cx| {
+        } else if let Some(source) = drag.window.downcast::<Self>()
+            && let Ok(Some(tab)) = source.update(cx, |this, _, _| {
                 let index = this.find_tab(drag.tab)?;
-                if this.operation.is_some() || this.native_command_running() {
-                    return None;
-                }
-                let tab = this.tabs[index].snapshot();
-                this.close_tab(index, source_window, cx);
-                Some(tab)
+                this.can_transfer_tabs()
+                    .then(|| this.tabs[index].transfer())
             })
         {
             self.adopt_tab(tab, target, window, cx);
+            let _ = source.update(cx, |this, source_window, cx| {
+                if let Some(index) = this.find_tab(drag.tab) {
+                    this.close_tab(index, source_window, cx);
+                }
+            });
         }
+    }
+
+    fn merge_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        let destination = Window::window_handle(window);
+        let sources = cx
+            .windows()
+            .into_iter()
+            .filter(|handle| *handle != destination)
+            .filter_map(|handle| handle.downcast::<Self>())
+            .collect::<Vec<_>>();
+        if sources.is_empty() {
+            return;
+        }
+        let expected_sources = sources.len();
+        let mut transfers = Vec::with_capacity(expected_sources);
+        for source in sources {
+            if !self.can_transfer_tabs() {
+                break;
+            }
+            let Ok(Some((ordinal, tabs))) = source.update(cx, |this, _, _| {
+                this.can_transfer_tabs().then(|| {
+                    (
+                        this.ordinal,
+                        this.tabs.iter().map(Tab::transfer).collect::<Vec<_>>(),
+                    )
+                })
+            }) else {
+                break;
+            };
+            transfers.push((ordinal, source, tabs));
+        }
+        if transfers.len() != expected_sources {
+            self.status = Some("操作が完了してからウィンドウをまとめてください".into());
+            cx.notify();
+            return;
+        }
+        transfers.sort_by_key(|(ordinal, _, _)| *ordinal);
+        for (_, source, tabs) in transfers {
+            for tab in tabs {
+                let (index, location, direction) = self.insert_tab(tab, None);
+                self.navigate_to(index, location, direction, cx);
+            }
+            let _ = source.update(cx, |this, source_window, _| {
+                this.dismiss_menu();
+                source_window.remove_window();
+            });
+        }
+        self.status = None;
+        window.focus(&self.list_focus);
+        if self.perf {
+            perf_sample("merge_tabs", started, self.tabs.len());
+        }
+        cx.notify();
     }
 
     fn apply_view(&mut self, patch: impl FnOnce(&mut ViewPrefs), cx: &mut Context<Self>) {
@@ -1609,16 +1925,6 @@ impl Explorer {
         cx.notify();
     }
 
-    fn pin_current(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.current().path().map(Path::to_path_buf) {
-            self.change_preferences(|prefs| prefs.pin(&path), cx);
-        }
-    }
-
-    fn unpin(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.change_preferences(|prefs| prefs.unpin(&path), cx);
-    }
-
     fn change_preferences(&mut self, patch: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
         let before = self.settings.0.0.borrow().clone();
         self.settings.change(patch);
@@ -1642,7 +1948,7 @@ impl Explorer {
         let after = self.settings.0.0.borrow();
         let visibility =
             before.show_hidden != after.show_hidden || before.show_system != after.show_system;
-        let home = before.pins != after.pins
+        let home = before.quick_access() != after.quick_access()
             || before.recents != after.recents
             || before.show_recents != after.show_recents;
         let current_path = self.current().path();
@@ -1652,7 +1958,6 @@ impl Explorer {
         let new_group = current_path
             .map_or(&after.default_view, |path| after.view(path))
             .group;
-        let sidebar = before.sidebar != after.sidebar;
         let locations: Vec<_> = self
             .tabs
             .iter()
@@ -1671,12 +1976,6 @@ impl Explorer {
         if old_group != new_group {
             self.collapsed.clear();
         }
-        if visibility {
-            self.clear_tree_branches();
-        }
-        if visibility || sidebar {
-            self.sync_tree();
-        }
         self.reset_selection_panes(cx);
         for (index, location) in locations {
             if let Location::Folder(path) = location {
@@ -1688,6 +1987,9 @@ impl Explorer {
     }
 
     fn dispatch(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if command == Command::ClearSelection && self.cancel_tab_drag(window, cx) {
+            return;
+        }
         if self.handle_popup_command(command, window, cx) {
             return;
         }
@@ -1734,6 +2036,7 @@ impl Explorer {
             Refresh => self.refresh_current(cx),
             ChooseFolder => self.choose(window, cx),
             FocusAddress => self.edit_address(window, cx),
+            Settings => self.toggle_settings(window, cx),
             FocusSearch => {
                 window.focus(&self.query.read(cx).focus);
                 self.query.update(cx, Input::select_all);
@@ -1742,6 +2045,7 @@ impl Explorer {
             NewWindow => {
                 self.spawn_window(self.current_location(), None, cx);
             }
+            MergeWindows => self.merge_windows(window, cx),
             CloseTab => self.close_tab(self.active, window, cx),
             NextTab => self.switch_to((self.active + 1) % self.tabs.len(), window, cx),
             PreviousTab => self.switch_to(
@@ -1791,6 +2095,9 @@ impl Explorer {
                 }
             }
             ClearSelection => {
+                if self.finish_splitter(true, cx) {
+                    return;
+                }
                 if self.modal_settings {
                     self.modal_settings = false;
                     cx.notify();
@@ -1920,7 +2227,6 @@ impl Explorer {
             self.active = self.active.min(self.tabs.len() - 1);
             self.editor = None;
             self.address_edit = false;
-            self.sync_tree();
             self.reset_selection_panes(cx);
             self.sync_address(cx);
             self.sync_query(cx);
@@ -1981,5 +2287,29 @@ mod tests {
         assert!(!tab.accepts(Tab::new(1).key()));
         assert!(!tab.accepts_search(current, 2));
         assert!(tab.accepts_search(current, 3));
+    }
+
+    #[test]
+    fn moving_a_loading_tab_preserves_history_and_restarts_its_destination() {
+        let mut tab = Tab::new(42);
+        tab.location = Some(Location::ThisPc);
+        tab.history = vec![Location::Home, Location::ThisPc];
+        tab.position = 1;
+        tab.query = "持ち越す".into();
+        tab.pending = Some(Pending {
+            location: Location::Home,
+            navigation: Navigation::History(0),
+            preview: Some(Arc::from([])),
+            started: Instant::now(),
+            changed: false,
+        });
+        let moved = tab.transfer();
+        assert_eq!(moved.destination, Location::Home);
+        assert!(matches!(moved.direction, Navigation::History(0)));
+        assert_eq!(moved.tab.location, Some(Location::ThisPc));
+        assert_eq!(moved.tab.history, tab.history);
+        assert_eq!(moved.tab.position, 1);
+        assert_eq!(moved.tab.query, tab.query);
+        assert!(moved.tab.pending.is_none());
     }
 }

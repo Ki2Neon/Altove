@@ -23,6 +23,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{Interface, PCWSTR, PWSTR, w};
 
+use crate::prefs::KnownLocation;
+
 use super::{AssetTarget, ItemDetails, KnownFolder, Place, ShellRow};
 
 struct Pidl(*mut ITEMIDLIST);
@@ -72,7 +74,7 @@ fn valid_pidl(mut bytes: &[u8]) -> bool {
     false
 }
 
-fn shell_string(value: PWSTR) -> OsString {
+pub(super) fn shell_string(value: PWSTR) -> OsString {
     if value.is_null() {
         return OsString::new();
     }
@@ -110,17 +112,17 @@ pub(super) fn shell_item(target: &AssetTarget) -> windows::core::Result<IShellIt
 }
 
 pub(super) fn known_folders() -> Result<Vec<KnownFolder>, String> {
-    let folders = [
-        (FOLDERID_Desktop, "デスクトップ"),
-        (FOLDERID_Documents, "ドキュメント"),
-        (FOLDERID_Downloads, "ダウンロード"),
-        (FOLDERID_Pictures, "ピクチャ"),
-        (FOLDERID_Music, "ミュージック"),
-        (FOLDERID_Videos, "ビデオ"),
-    ];
-    let mut result = Vec::with_capacity(folders.len());
+    let mut result = Vec::with_capacity(KnownLocation::ALL.len());
     let mut last_error = None;
-    for (id, fallback) in folders {
+    for kind in KnownLocation::ALL {
+        let id = match kind {
+            KnownLocation::Desktop => FOLDERID_Desktop,
+            KnownLocation::Documents => FOLDERID_Documents,
+            KnownLocation::Downloads => FOLDERID_Downloads,
+            KnownLocation::Pictures => FOLDERID_Pictures,
+            KnownLocation::Music => FOLDERID_Music,
+            KnownLocation::Videos => FOLDERID_Videos,
+        };
         let wide = match unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DONT_VERIFY, None) } {
             Ok(wide) => wide,
             Err(err) => {
@@ -140,8 +142,8 @@ pub(super) fn known_folders() -> Result<Vec<KnownFolder>, String> {
                 .map(shell_string)
         }
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| fallback.into());
-        result.push(KnownFolder { name, path });
+        .unwrap_or_else(|| kind.label().into());
+        result.push(KnownFolder { kind, name, path });
     }
     if result.is_empty()
         && let Some(last_error) = last_error
