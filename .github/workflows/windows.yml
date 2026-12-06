@@ -46,6 +46,7 @@ jobs:
 
       - name: Check installer upgrade and uninstall
         shell: pwsh
+        timeout-minutes: 6
         env:
           ALTOVE_PACKAGE_LABEL: ${{ steps.package.outputs.label }}
         run: |

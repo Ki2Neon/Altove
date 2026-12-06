@@ -44,18 +44,24 @@ function Read-Package([string]$PackagePath) {
     }
 }
 
-function Invoke-Msi([string[]]$Arguments, [string]$LogName) {
+function Invoke-Msi([string]$Operation, [string]$Package, [string]$LogName, [string]$InstallDirectory) {
     $log = Join-Path $logs $LogName
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32/msiexec.exe'))
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
-    foreach ($argument in ($Arguments + @('/qn', '/norestart', '/l*v', $log))) {
-        $start.ArgumentList.Add($argument)
+    $start.Arguments = "$Operation `"$Package`" /qn /norestart /l*v `"$log`""
+    if ($InstallDirectory) {
+        # msiexec requires NAME="value with spaces", rather than quoting the whole assignment.
+        $start.Arguments += " INSTALLFOLDER=`"$InstallDirectory`""
     }
 
+    Write-Host "Running MSI operation: $LogName"
     $process = [Diagnostics.Process]::Start($start)
     try {
-        $process.WaitForExit()
+        if (!$process.WaitForExit(90000)) {
+            if (!$process.HasExited) { $process.Kill() }
+            throw "msiexec timed out: $log"
+        }
         if ($process.ExitCode -ne 0) {
             throw "msiexec failed ($($process.ExitCode)): $log"
         }
@@ -139,22 +145,22 @@ foreach ($existing in @($dataFolder, $defaultFolder, $shortcut, 'HKCU:\Software\
 
 $shipping = if ($upgrade) { $upgrade } else { $initial }
 try {
-    Invoke-Msi @('/i', $shipping.Path) 'install-default.log'
+    Invoke-Msi '/i' $shipping.Path 'install-default.log'
     Assert-Installed $shipping $defaultFolder
     Assert-ExecutableHash $defaultFolder
 } finally {
     if ($installer.ProductState($shipping.ProductCode) -eq 5) {
-        Invoke-Msi @('/x', $shipping.ProductCode) 'uninstall-default.log'
+        Invoke-Msi '/x' $shipping.ProductCode 'uninstall-default.log'
     }
 }
 Assert-Uninstalled $defaultFolder
 
 try {
-    Invoke-Msi @('/i', $initial.Path, "INSTALLFOLDER=$installFolder") 'install.log'
+    Invoke-Msi '/i' $initial.Path 'install.log' $installFolder
     Assert-Installed $initial $installFolder
     if ($upgrade) {
         # Exercise retention of the non-default directory during a major upgrade.
-        Invoke-Msi @('/i', $upgrade.Path) 'upgrade.log'
+        Invoke-Msi '/i' $upgrade.Path 'upgrade.log'
         Assert-Installed $upgrade $installFolder
         if ($installer.ProductState($initial.ProductCode) -ne -1) {
             throw 'The previous Altove product remained registered after upgrading.'
@@ -166,7 +172,7 @@ try {
     foreach ($package in @($upgrade, $initial)) {
         if ($package -and $installer.ProductState($package.ProductCode) -eq 5) {
             try {
-                Invoke-Msi @('/x', $package.ProductCode) "uninstall-$($package.Version).log"
+                Invoke-Msi '/x' $package.ProductCode "uninstall-$($package.Version).log"
             } catch {
                 $cleanupFailed = $true
                 Write-Warning $_.Exception.Message
