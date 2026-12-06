@@ -5,7 +5,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
 };
 
-use super::{Explorer, TabDrag, owner_hwnd};
+use super::{Explorer, TabDrag, owner_hwnd, views::CAPTION_BUTTONS_WIDTH};
 
 struct TabDragState(Option<TabDrag>);
 
@@ -113,7 +113,7 @@ impl Explorer {
         if pointer.y < strip.top()
             || pointer.y >= strip.bottom()
             || pointer.x < px(0.)
-            || pointer.x >= window.viewport_size().width
+            || pointer.x >= window.viewport_size().width - CAPTION_BUTTONS_WIDTH
         {
             return;
         }

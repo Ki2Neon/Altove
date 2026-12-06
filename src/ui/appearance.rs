@@ -8,7 +8,7 @@ use super::{Choice, Command, Control, Explorer, Location, Options, Toggle};
 impl Control {
     pub(super) fn display_key(&self) -> Option<String> {
         let key = match self {
-            Self::Command(Command::Activate) => "open",
+            Self::Command(Command::Activate) | Self::OpenLocation(_) => "open",
             Self::Command(Command::Properties) => "properties",
             Self::Command(Command::DeletePermanently) => "delete-permanently",
             Self::Command(command) => TOOLBAR_COMMANDS
@@ -53,6 +53,7 @@ impl Control {
             Self::CopyPath => "copy-path",
             Self::PasteInto(_) => "paste-into",
             Self::QuickAccessAdd(_) => "quick-access-add",
+            Self::QuickAccessRemove(_) => "quick-access-remove",
             Self::Restore => "restore",
             Self::EmptyBin => "empty-bin",
             Self::CloseTab(_) => "close-tab",
@@ -121,6 +122,7 @@ impl Explorer {
                 Control::QuickAccessAdd(PathBuf::new()),
                 "クイックアクセスに追加",
             ),
+            (Control::QuickAccessRemove(0), "クイックアクセスから削除"),
             (Control::PasteInto(PathBuf::new()), "フォルダーに貼り付け"),
             (Control::CopyPath, "パスをコピー"),
             (Control::Command(Command::Copy), "コピー"),

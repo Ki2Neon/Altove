@@ -1,5 +1,5 @@
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, ScrollHandle, Window, deferred, div, point,
+    AnyElement, Context, Entity, FocusHandle, Pixels, ScrollHandle, Window, deferred, div, point,
     prelude::*, px,
 };
 
@@ -235,7 +235,7 @@ const FILE_OPTIONS: [(Toggle, &str, &str); 6] = [
     ),
 ];
 
-const INPUT_OPTIONS: [(Toggle, &str, &str); 2] = [
+const INPUT_OPTIONS: [(Toggle, &str, &str); 3] = [
     (
         Toggle::SingleClick,
         "シングルクリックで開く",
@@ -245,6 +245,11 @@ const INPUT_OPTIONS: [(Toggle, &str, &str); 2] = [
         Toggle::Checkboxes,
         "項目選択のチェックボックスを表示",
         "選択 checkbox selection",
+    ),
+    (
+        Toggle::RightDragWindow,
+        "右ボタンドラッグでウィンドウを移動",
+        "右クリック 右ドラッグ right mouse button drag move window",
     ),
 ];
 
@@ -323,7 +328,11 @@ impl Explorer {
         }
     }
 
-    pub(in crate::ui) fn settings_panel(&self, cx: &Context<Self>) -> AnyElement {
+    pub(in crate::ui) fn settings_panel(
+        &self,
+        tab_row_height: Pixels,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let panel = &self.settings_panel;
         let prefs = self.settings.0.0.borrow();
         let base = f32::from(prefs.appearance.text_size);
@@ -437,6 +446,7 @@ impl Explorer {
                 }))
                 .absolute()
                 .inset_0()
+                .top(tab_row_height)
                 .p_4()
                 .flex()
                 .items_center()

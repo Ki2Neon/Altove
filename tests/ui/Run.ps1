@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory, ParameterSetName = 'Run')]
     [ValidateSet('ContextMenu', 'ThemeGroups', 'NativeMenu', 'ThemedWindowsMenu',
-        'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', IgnoreCase = $false)]
+        'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', 'TitleBar',
+        'QuickAccessMenu', 'WindowDrag', 'FolderSizes', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -34,6 +35,10 @@ if ($List) {
     'ColumnInsertion     詳細列の挿入線と並べ替えの保存を検証'
     'QuickAccess         グループ展開と入れ子のショートカットを検証'
     'WindowAndAddress    パス補完、マウス履歴、追加起動とタブ統合を検証'
+    'TitleBar            タブとウィンドウ操作が同じ行にあり、両方操作できることを検証'
+    'QuickAccessMenu     左ペインの右クリックメニューとクイックアクセスからの削除を検証'
+    'WindowDrag          右ドラッグの既定値・ウィンドウの移動・通常の右クリックを検証'
+    'FolderSizes         フォルダーのサイズ表示と配下変更時の自動更新を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }

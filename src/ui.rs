@@ -7,6 +7,7 @@ mod navigation;
 mod scrolling;
 mod tab_drop;
 mod views;
+mod window_chrome;
 
 use std::{
     cell::RefCell,
@@ -227,11 +228,13 @@ fn open_window(
             window_min_size: Some(size(px(720.), px(420.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
             ..Default::default()
         },
         move |window, app| {
+            window_chrome::install(window, settings.clone());
             app.new(|cx| Explorer::new(location, home, settings, adopted, ordinal, window, cx))
         },
     )
@@ -861,16 +864,21 @@ impl Explorer {
         let key = match &event {
             browser::Event::Preview { key, .. }
             | browser::Event::Finished { key, .. }
+            | browser::Event::FolderSizes { key, .. }
             | browser::Event::Failed { key, .. } => *key,
             browser::Event::Changed { .. } => unreachable!(),
         };
         let Some(index) = self.find_tab(key.view) else {
             return;
         };
-        if !self.tabs[index].accepts(key) || self.tabs[index].pending.is_none() {
+        if !self.tabs[index].accepts(key) {
             return;
         }
         match event {
+            browser::Event::FolderSizes { path, entries, .. } => {
+                self.update_folder_sizes(index, &path, entries, cx);
+            }
+            _ if self.tabs[index].pending.is_none() => {}
             browser::Event::Preview { path, entries, .. } => {
                 if let Some(pending) = &mut self.tabs[index].pending
                     && pending.location.path() == Some(&path)
@@ -906,6 +914,36 @@ impl Explorer {
                 );
             }
             browser::Event::Changed { .. } => unreachable!(),
+        }
+    }
+
+    fn update_folder_sizes(
+        &mut self,
+        index: usize,
+        path: &Path,
+        entries: Arc<[Entry]>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &mut self.tabs[index];
+        if tab.pending.is_some() || tab.path() != Some(path) {
+            return;
+        }
+        let searching = !tab.query.trim().is_empty();
+        if !searching {
+            let new_index = |row: Option<usize>| {
+                let old = tab.entries.get(row?)?;
+                entries.iter().position(|entry| entry.path == old.path)
+            };
+            tab.cursor = new_index(tab.cursor);
+            tab.anchor = new_index(tab.anchor);
+        }
+        tab.entries = entries;
+        if index == self.active {
+            if searching && !tab.recursive {
+                self.schedule_search(cx);
+            } else {
+                cx.notify();
+            }
         }
     }
 

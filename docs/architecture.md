@@ -56,7 +56,8 @@ flowchart LR
 - **一覧。** `std::fs::read_dir` をワーカーから呼び、読み出した行をバッチで返す。初回バッチは暫定表示とし、列挙完了後にワーカーで決定的な順序へ整列する。項目 ID で選択を復元し、スクロール位置はタブごとに保持する。列挙途中の失敗は部分結果として扱う。[Rust read_dir](https://doc.rust-lang.org/std/fs/fn.read_dir.html)
 - **パス。** OS に渡す値は `PathBuf`・`OsString` で保持。表示と検索の文字列は別途生成する。UNC・長いパス・大小文字・ハードリンクを扱う。Shell が扱えないパスは項目別にエラーを返す。[Windows 文字列](https://doc.rust-lang.org/std/os/windows/ffi/index.html) · [Windows パス規則](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
 - **パス補完。** アドレス欄の入力済み親フォルダー直下からフォルダー候補を取得する。ローカルとネットワークの列挙を分け、入力・ビューの要求世代とフォーカスを確認して候補を表示する。
-- **監視。** `notify` で表示フォルダとその親を監視する。監視登録後に再読込し、最初の列挙と登録の間に発生した変更を反映する。通知はタブ単位で集約し、欠落や監視エラーがあれば一覧を読み直す。対象の作成・削除・改名を親の監視で検知したら、監視を再登録する。通知を利用できない場所は手動で再読込する。[notify の制約](https://docs.rs/notify/latest/notify/) · [ReadDirectoryChangesW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw)
+- **フォルダーサイズ。** 一覧の確定後に別のワーカーで配下のファイルサイズを集計し、同じ一覧世代へ反映する。再解析ポイントのディレクトリには再帰しない。配下の変更通知で該当フォルダーを再集計する。
+- **監視。** `notify` で表示フォルダーの配下とその親を監視する。再帰監視を登録できない場合は直下の監視に切り替える。監視登録後に再読込し、最初の列挙と登録の間に発生した変更を反映する。通知はタブ単位で集約し、欠落や監視エラーがあれば一覧を読み直す。対象の作成・削除・改名を親の監視で検知したら、監視を再登録する。通知を利用できない場所は手動で再読込する。[notify の制約](https://docs.rs/notify/latest/notify/) · [ReadDirectoryChangesW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw)
 - **ファイル操作。** `windows` の `IFileOperation` を、メッセージループを持つ専用 COM Single-Threaded Apartment（STA）で使う。コピー・移動・改名・ごみ箱への削除は Shell の競合・進捗処理に委ねる。ごみ箱を使えないときは失敗または明示確認を返す。実行結果と `GetAnyOperationsAborted`、項目別の結果を集計し、成功・部分成功・中断・失敗を区別する。完了後は影響を受けたフォルダを読み直す。[IFileOperation](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperation) · [中断の確認](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-getanyoperationsaborted)
 
 ## 5. 名前検索
@@ -68,6 +69,7 @@ flowchart LR
 ## 6. 表示と設定
 
 - ホーム・PC・ネットワーク・ごみ箱に加え、サイドバーに編集可能なクイックアクセスと、接続中の記憶デバイスの一覧を表示する。旧ピン留めはクイックアクセスに移行する。ホームは同じショートカットを参照する。記憶デバイスはドライブのルートまたは Shell 項目として開く。
+- タブ行の空白を左ドラッグするとウィンドウを移動する。右ボタンによるウィンドウ移動は設定で有効化でき、短い右クリックはメニューを開く。
 - 詳細、一覧、4サイズのアイコン、並べて表示、コンテンツで表示行を仮想化する。列幅・順序・表示の有無、並べ替え、グループ化、行の密度は表示設定に保持する。列見出しと行は横位置を共有し、ホイール入力は一度に一方向へ反映する。縦・横のスクロールバーは各方向に表示範囲を超える内容があるとき表示する。
 - Windows Shell のアイコン・サムネイルは表示範囲から取得して有界キャッシュに置く。アプリの操作アイコンと、Shell アイコンを取得できない場合の代替表示には Material Symbols Outlined を使う。選択したファイルの画像、テキスト、PDF は詳細領域でプレビューできる。[Material Symbols ライセンス](material-symbols-LICENSE.txt)
 - `prefs` は `%LOCALAPPDATA%\Altove\settings.json` のバージョン付き設定を全ウィンドウで共有し、バックグラウンドでファイルを置換する。クイックアクセス、最近使った項目、フォルダー別の表示設定はロスレス UTF-16 のパスを保持する。表示設定にはフォント、狭い範囲での縮小と代替表示、操作項目ごとの表示方法、ペイン寸法、ホイール補間を保存する。テーマはシステム設定または内蔵の配色から選び、Windows のコントラスト設定を優先する。

@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, FontWeight, Pixels, Point, RenderImage, ScrollHandle,
@@ -154,6 +157,11 @@ enum PopupKind {
     Context(MenuFallback),
     Options(Options, Point<Pixels>),
     Tab(u64, Point<Pixels>),
+    Sidebar {
+        location: Location,
+        shortcut_id: Option<u64>,
+        at: Point<Pixels>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -168,6 +176,7 @@ enum Options {
 enum Toggle {
     SingleClick,
     Checkboxes,
+    RightDragWindow,
     Extensions,
     Hidden,
     System,
@@ -182,6 +191,7 @@ impl Toggle {
         match self {
             Self::SingleClick => &mut prefs.single_click,
             Self::Checkboxes => &mut prefs.checkboxes,
+            Self::RightDragWindow => &mut prefs.right_drag_window,
             Self::Extensions => &mut prefs.show_extensions,
             Self::Hidden => &mut prefs.show_hidden,
             Self::System => &mut prefs.show_system,
@@ -196,6 +206,7 @@ impl Toggle {
         match self {
             Self::SingleClick => prefs.single_click,
             Self::Checkboxes => prefs.checkboxes,
+            Self::RightDragWindow => prefs.right_drag_window,
             Self::Extensions => prefs.show_extensions,
             Self::Hidden => prefs.show_hidden,
             Self::System => prefs.show_system,
@@ -239,9 +250,11 @@ enum Control {
     OpenParent,
     Reveal(PathBuf),
     OpenTab(Location),
+    OpenLocation(Location),
     CopyPath,
     PasteInto(PathBuf),
     QuickAccessAdd(PathBuf),
+    QuickAccessRemove(u64),
     Restore,
     EmptyBin,
     CloseTab(u64),
@@ -268,7 +281,7 @@ impl Control {
             Self::Command(Cmd::Refresh) => Icon::Refresh,
             Self::Command(Cmd::NewFolder) => Icon::FolderAdd,
             Self::Command(Cmd::Properties) => Icon::Info,
-            Self::Command(Cmd::Activate) => Icon::FolderOpen,
+            Self::Command(Cmd::Activate) | Self::OpenLocation(_) => Icon::FolderOpen,
             Self::Command(Cmd::Copy) => Icon::Copy,
             Self::Command(Cmd::Cut) => Icon::Cut,
             Self::Command(Cmd::Paste) | Self::PasteInto(_) => Icon::Paste,
@@ -301,11 +314,13 @@ impl Control {
             Self::Toggle(Toggle::Extensions) => Icon::Description,
             Self::Toggle(Toggle::Hidden) => Icon::VisibilityOff,
             Self::Toggle(Toggle::Checkboxes) => Icon::Checkbox,
+            Self::Toggle(Toggle::RightDragWindow) => Icon::Window,
             Self::OpenParent => Icon::ArrowUp,
             Self::Reveal(_) => Icon::OpenNew,
             Self::OpenTab(_) => Icon::Tab,
             Self::CopyPath => Icon::Link,
             Self::QuickAccessAdd(_) => Icon::FolderAdd,
+            Self::QuickAccessRemove(_) => Icon::Remove,
             Self::Restore => Icon::Restore,
             Self::CloseTab(_) => Icon::Close,
             Self::DuplicateTab(_) => Icon::TabDuplicate,
@@ -763,10 +778,39 @@ impl Explorer {
         cx.notify();
     }
 
+    pub(super) fn sidebar_menu(
+        &mut self,
+        location: Location,
+        shortcut_id: Option<u64>,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_menu();
+        window.focus(&self.list_focus);
+        self.popup = Some(Popup::new(PopupKind::Sidebar {
+            location,
+            shortcut_id,
+            at,
+        }));
+        cx.notify();
+    }
+
+    fn quick_access_choice(&self, path: &Path, shortcut_id: Option<u64>) -> Choice {
+        if let Some(id) = shortcut_id.or_else(|| self.quick_access_id(path)) {
+            Choice::new("クイックアクセスから削除", Control::QuickAccessRemove(id))
+        } else {
+            Choice::new(
+                "クイックアクセスに追加",
+                Control::QuickAccessAdd(path.to_path_buf()),
+            )
+        }
+    }
+
     fn context_choices(&self, fallback: &MenuFallback) -> Vec<Choice> {
         use Control::{
-            Command as Dispatch, CopyPath, EmptyBin, OpenParent, OpenTab, PasteInto,
-            QuickAccessAdd, Restore, Reveal, Settings, Show,
+            Command as Dispatch, CopyPath, EmptyBin, OpenParent, OpenTab, PasteInto, Restore,
+            Reveal, Settings, Show,
         };
 
         if !fallback.accepts(self) {
@@ -823,13 +867,8 @@ impl Explorer {
                             .if_enabled(!busy),
                     );
                 }
-                if item.is_some_and(Item::directory) && tab.location != Some(Location::Home) {
-                    choices.push(Choice::new(
-                        "クイックアクセスに追加",
-                        QuickAccessAdd(path.to_path_buf()),
-                    ));
-                }
                 if item.is_some_and(Item::directory) {
+                    choices.push(self.quick_access_choice(path, None));
                     choices.push(
                         Choice::new("フォルダーに貼り付け", PasteInto(path.to_path_buf()))
                             .if_enabled(!busy),
@@ -943,6 +982,20 @@ impl Explorer {
                     Choice::new("タブを閉じる", Control::CloseTab(*view)),
                 ],
             ),
+            PopupKind::Sidebar {
+                location,
+                shortcut_id,
+                at,
+            } => {
+                let mut choices = vec![
+                    Choice::new("開く", Control::OpenLocation(location.clone())),
+                    Choice::new("新しいタブで開く", Control::OpenTab(location.clone())),
+                ];
+                if let Some(path) = location.path() {
+                    choices.push(self.quick_access_choice(path, *shortcut_id));
+                }
+                (*at, choices)
+            }
         };
         choices.retain(|choice| self.choice_mode(choice) != crate::prefs::DisplayMode::Hidden);
         (at, choices)
@@ -1628,6 +1681,7 @@ impl Explorer {
             Control::OpenParent => self.open_selection_parent(window, cx),
             Control::Reveal(path) => self.submit(shell::Action::Reveal(path), window, cx),
             Control::OpenTab(location) => self.add_tab(location, window, cx),
+            Control::OpenLocation(location) => self.visit_location(location, cx),
             Control::CopyPath => {
                 let mut paths = self.current().selected_paths();
                 paths.sort();
@@ -1642,6 +1696,7 @@ impl Explorer {
             }
             Control::PasteInto(path) => self.paste_into(path, window, cx),
             Control::QuickAccessAdd(path) => self.add_quick_access(&path, cx),
+            Control::QuickAccessRemove(id) => self.remove_navigation_item(id, cx),
             Control::Restore => self.restore(window, cx),
             Control::EmptyBin => self.submit(shell::Action::EmptyRecycleBin, window, cx),
             Control::CloseTab(view) => {

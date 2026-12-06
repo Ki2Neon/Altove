@@ -44,6 +44,7 @@ icons! {
     Close => "close", ICON_CLOSE;
     Computer => "computer", ICON_COMPUTER;
     Copy => "content_copy", ICON_CONTENT_COPY;
+    CropSquare => "crop_square", ICON_CROP_SQUARE;
     Cut => "content_cut", ICON_CONTENT_CUT;
     Delete => "delete", ICON_DELETE;
     DeleteForever => "delete_forever", ICON_DELETE_FOREVER;
@@ -52,6 +53,7 @@ icons! {
     DockLeft => "dock_to_left", ICON_DOCK_TO_LEFT;
     Edit => "edit", ICON_EDIT;
     ExpandMore => "expand_more", ICON_EXPAND_MORE;
+    FilterNone => "filter_none", ICON_FILTER_NONE;
     Folder => "folder", ICON_FOLDER;
     FolderAdd => "create_new_folder", ICON_CREATE_NEW_FOLDER;
     FolderOpen => "folder_open", ICON_FOLDER_OPEN;

@@ -2,13 +2,13 @@ use std::{
     collections::HashSet,
     ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use gpui::{
-    AnyElement, Context, Div, ElementId, Entity, PathPromptOptions, Render, RenderImage, Stateful,
-    Window, div, img, prelude::*, px,
+    AnyElement, Context, Div, ElementId, Entity, MouseButton, MouseDownEvent, PathPromptOptions,
+    Render, RenderImage, Stateful, Window, div, img, prelude::*, px,
 };
 
 use crate::{
@@ -173,12 +173,27 @@ impl Explorer {
         paths
     }
 
-    pub(super) fn add_quick_access(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
-        if !self
-            .quick_access_locations()
-            .iter()
-            .any(|(saved, _)| saved == path)
-        {
+    pub(super) fn quick_access_id(&self, path: &Path) -> Option<u64> {
+        fn find(this: &Explorer, entries: &[Shortcut], path: &Path) -> Option<u64> {
+            entries.iter().find_map(|item| {
+                if this.shortcut_path(item).as_deref() == Some(path) {
+                    Some(item.id)
+                } else if let ShortcutKind::Group { children, .. } = &item.kind {
+                    find(this, children, path)
+                } else {
+                    None
+                }
+            })
+        }
+        find(
+            self,
+            &self.settings.0.0.borrow().quick_access().entries,
+            path,
+        )
+    }
+
+    pub(super) fn add_quick_access(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.quick_access_id(path).is_none() {
             self.change_preferences(
                 |prefs| prefs.edit_quick_access(|access| access.add_folder(path)),
                 cx,
@@ -234,7 +249,7 @@ impl Explorer {
             .update(cx, |input, cx| input.set(String::new(), cx));
     }
 
-    fn remove_navigation_item(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn remove_navigation_item(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.navigation.editing_group == Some(id) {
             self.navigation.editing_group = None;
             self.navigation
@@ -425,7 +440,7 @@ impl Explorer {
                 panel = panel.child(self.destination_row(
                     key,
                     label.into(),
-                    location,
+                    (location, None),
                     symbol,
                     mode,
                     cx,
@@ -457,7 +472,7 @@ impl Explorer {
                 panel = panel.child(self.destination_row(
                     ("storage-device", id.finish() as usize),
                     device.name.to_string_lossy().into_owned(),
-                    location,
+                    (location, None),
                     Icon::Computer,
                     self.navigation_mode("nav:device"),
                     cx,
@@ -507,7 +522,7 @@ impl Explorer {
                 self.destination_row(
                     ("shortcut", id as usize),
                     label,
-                    Location::Folder(path),
+                    (Location::Folder(path), Some(id)),
                     icon,
                     mode,
                     cx,
@@ -572,11 +587,12 @@ impl Explorer {
         &mut self,
         id: impl Into<ElementId>,
         label: String,
-        location: Location,
+        destination: (Location, Option<u64>),
         fallback: Icon,
         mode: DisplayMode,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let (location, shortcut_id) = destination;
         let active = self.current().destination() == Some(&location);
         let target = location
             .path()
@@ -590,8 +606,22 @@ impl Explorer {
         } else {
             None
         };
+        let menu_location = location.clone();
         nav_row(id, label, fallback, image, mode, active)
             .on_click(cx.listener(move |this, _, _, cx| this.visit_location(location.clone(), cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.sidebar_menu(
+                        menu_location.clone(),
+                        shortcut_id,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
     }
 }
 
