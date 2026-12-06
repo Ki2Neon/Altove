@@ -1,6 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 use gpui::{
@@ -37,6 +38,8 @@ use super::{
 
 #[path = "appearance.rs"]
 mod appearance;
+#[path = "cascade.rs"]
+mod cascade;
 #[path = "context_layout.rs"]
 mod context_layout;
 #[path = "menu_editor.rs"]
@@ -57,6 +60,7 @@ pub(super) struct MenuFallback {
     selected: std::collections::HashSet<ItemId>,
     confirmed: bool,
     themed: bool,
+    extended: bool,
     windows_only: bool,
     surface: MenuSurface,
 }
@@ -72,23 +76,18 @@ impl MenuFallback {
 
 pub(super) struct Popup {
     kind: PopupKind,
-    focused: Option<usize>,
-    id: u64,
-    page: usize,
-    host: menu_window::Host,
+    cascade: cascade::Cascade,
     windows: Option<ShellPopup>,
+    started: Option<Instant>,
 }
 
 impl Popup {
     fn new(kind: PopupKind) -> Self {
-        static NEXT_POPUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             kind,
-            focused: None,
-            id: NEXT_POPUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            page: 0,
-            host: menu_window::Host::new(),
+            cascade: cascade::Cascade::new(),
             windows: None,
+            started: None,
         }
     }
 }
@@ -98,9 +97,22 @@ struct ShellPopup {
     pending: bool,
     failed: bool,
     content: Option<ShellContent>,
+    preview: Option<ShellContent>,
+    navigation: cascade::ShellNavigation,
 }
 
 impl ShellPopup {
+    fn new(token: Option<u64>) -> Self {
+        Self {
+            token: token.unwrap_or_default(),
+            pending: token.is_some(),
+            failed: token.is_none(),
+            content: None,
+            preview: None,
+            navigation: cascade::ShellNavigation::default(),
+        }
+    }
+
     fn take_images(&mut self) -> impl Iterator<Item = Arc<RenderImage>> {
         self.content
             .take()
@@ -109,13 +121,49 @@ impl ShellPopup {
     }
 }
 
+pub(super) struct ShellPreview {
+    target: MenuFallback,
+    captured_at: Instant,
+    content: ShellContent,
+}
+
+impl ShellPreview {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn matches(&self, target: &MenuFallback, now: Instant) -> bool {
+        now.saturating_duration_since(self.captured_at) < Self::MAX_AGE
+            && self.target.key == target.key
+            && self.target.query == target.query
+            && self.target.selected == target.selected
+            && self.target.windows_only == target.windows_only
+            && self.target.extended == target.extended
+            && self.target.surface == target.surface
+    }
+}
+
+#[derive(Clone)]
 struct ShellContent {
     branch: u64,
+    request: u64,
     title: Option<String>,
     rows: Vec<ShellRow>,
     omitted: bool,
 }
 
+impl ShellContent {
+    fn preview(&self) -> Self {
+        let mut content = self.clone();
+        content.branch = 0;
+        content.request = 0;
+        for row in &mut content.rows {
+            row.enabled = false;
+            row.image = None;
+        }
+        content
+    }
+}
+
+#[derive(Clone)]
 struct ShellRow {
     title: String,
     shortcut: Option<SharedString>,
@@ -132,6 +180,7 @@ impl From<ThemedContent> for ShellContent {
     fn from(content: ThemedContent) -> Self {
         Self {
             branch: content.branch,
+            request: content.request,
             title: content.title,
             omitted: content.omitted,
             rows: content
@@ -164,6 +213,7 @@ enum ShellChoice {
     Action {
         token: u64,
         action: ThemedAction,
+        request: u64,
         image: Option<Arc<RenderImage>>,
         shortcut: Option<SharedString>,
         default_item: bool,
@@ -181,7 +231,7 @@ enum PopupKind {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Options {
     View,
     Sort,
@@ -492,8 +542,11 @@ impl Explorer {
     }
 
     fn discard_popup(&mut self) {
-        if let Some(mut windows) = self.popup.take().and_then(|popup| popup.windows) {
-            self.assets.retire_images(windows.take_images());
+        if let Some(mut popup) = self.popup.take() {
+            self.assets.retire_images(popup.cascade.take_images());
+            if let Some(mut windows) = popup.windows {
+                self.assets.retire_images(windows.take_images());
+            }
         }
     }
 
@@ -534,8 +587,8 @@ impl Explorer {
         window.focus(&self.list_focus);
         let tab = self.current();
         let style = self.settings.0.0.borrow().context_menu;
-        let classic = style == ContextMenuStyle::WindowsClassic
-            || position.is_some() && window.modifiers().shift;
+        let extended = position.is_some() && window.modifiers().shift;
+        let classic = style == ContextMenuStyle::WindowsClassic || extended;
         let windows_only = style == ContextMenuStyle::WindowsThemed;
         let surface = if tab.location == Some(Location::RecycleBin) {
             MenuSurface::Recycle
@@ -555,6 +608,7 @@ impl Explorer {
                     style,
                     ContextMenuStyle::AltoveWindows | ContextMenuStyle::WindowsThemed
                 ),
+            extended,
             windows_only,
             surface,
         };
@@ -573,21 +627,26 @@ impl Explorer {
             return;
         }
         let mut popup = Popup::new(PopupKind::Context(fallback.clone()));
+        popup.started = started;
         if fallback.themed {
-            let token = self.show_windows_context(&fallback, MenuPresentation::Themed, window);
-            popup.windows = Some(ShellPopup {
-                token: token.unwrap_or_default(),
-                pending: token.is_some(),
-                failed: token.is_none(),
-                content: None,
-            });
+            let token = self.show_windows_context(
+                &fallback,
+                MenuPresentation::Themed {
+                    canonical_verbs: !fallback.windows_only,
+                },
+                window,
+            );
+            let mut windows = ShellPopup::new(token);
+            if windows.pending {
+                windows.preview = self
+                    .shell_preview
+                    .as_ref()
+                    .filter(|preview| preview.matches(&fallback, Instant::now()))
+                    .map(|preview| preview.content.clone());
+            }
+            popup.windows = Some(windows);
         } else if fallback.windows_only {
-            popup.windows = Some(ShellPopup {
-                token: 0,
-                pending: false,
-                failed: true,
-                content: None,
-            });
+            popup.windows = Some(ShellPopup::new(None));
         }
         self.popup = Some(popup);
         if let Some(started) = started {
@@ -631,6 +690,7 @@ impl Explorer {
             }
             let mut classic = fallback.clone();
             classic.themed = false;
+            classic.extended = true;
             if self
                 .show_windows_context(
                     &classic,
@@ -652,6 +712,7 @@ impl Explorer {
                 windows.pending = false;
                 self.assets.retire_images(windows.take_images());
             }
+            self.assets.retire_images(popup.cascade.take_images());
         }
         self.popup = Some(popup);
         cx.notify();
@@ -701,6 +762,7 @@ impl Explorer {
             y,
             target,
             presentation,
+            extended: fallback.extended,
         }) {
             Ok(()) => {
                 self.active_menu = Some((token, fallback.key, fallback.clone()));
@@ -733,10 +795,37 @@ impl Explorer {
         match event.result {
             Ok(NativeOutcome::Themed(content)) => {
                 if in_scope {
+                    let remember = (content.request == 0 && content.ancestors.is_empty())
+                        .then(|| fallback.clone());
                     self.update_windows_choices(event.token, content, cx);
+                    if let Some(target) = remember
+                        && let Some(windows) =
+                            self.popup.as_mut().and_then(|popup| popup.windows.as_mut())
+                        && windows.token == event.token
+                    {
+                        windows.preview = None;
+                        self.shell_preview = windows.content.as_ref().map(|content| ShellPreview {
+                            target,
+                            captured_at: Instant::now(),
+                            content: content.preview(),
+                        });
+                    }
                 } else {
                     self.dismiss_menu();
                     cx.notify();
+                }
+                return;
+            }
+            Ok(NativeOutcome::ThemedIcons(icons)) => {
+                if in_scope {
+                    self.update_windows_icons(event.token, icons, cx);
+                }
+                return;
+            }
+            Ok(NativeOutcome::ThemedRejected { request, message }) => {
+                if in_scope {
+                    self.status = Some(message);
+                    self.reject_windows_branch(event.token, request, cx);
                 }
                 return;
             }
@@ -819,7 +908,11 @@ impl Explorer {
                 }
             }
             Err(_) => {}
-            Ok(NativeOutcome::Themed(_)) => unreachable!(),
+            Ok(
+                NativeOutcome::Themed(_)
+                | NativeOutcome::ThemedIcons(_)
+                | NativeOutcome::ThemedRejected { .. },
+            ) => unreachable!(),
         }
         cx.notify();
     }
@@ -831,9 +924,11 @@ impl Explorer {
         {
             windows.failed = true;
             windows.pending = false;
+            windows.preview = None;
             self.assets.retire_images(windows.take_images());
-            popup.focused = None;
-            popup.page = 0;
+            self.assets.retire_images(popup.cascade.take_images());
+            popup.cascade.root.focused = None;
+            popup.cascade.root.page = 0;
         }
     }
 
@@ -1052,9 +1147,8 @@ impl Explorer {
                 (fallback.at, choices)
             }
             PopupKind::Options(options, at) => (*at, self.option_choices(*options, *at)),
-            PopupKind::Tab(view, at) => (
-                *at,
-                vec![
+            PopupKind::Tab(view, at) => {
+                let mut choices = vec![
                     Choice::new("タブを閉じる", Control::CloseTab(*view)),
                     Choice::new("他のタブを閉じる", Control::CloseOtherTabs(*view))
                         .if_enabled(self.tabs.len() > 1),
@@ -1062,8 +1156,16 @@ impl Explorer {
                     Choice::new("タブを複製", Control::DuplicateTab(*view)),
                     Choice::new("別ウィンドウに移動", Control::MoveTab(*view))
                         .if_enabled(self.can_transfer_tabs()),
-                ],
-            ),
+                ];
+                if let Some(path) = self
+                    .find_tab(*view)
+                    .and_then(|index| self.tabs[index].folder_for_operation())
+                {
+                    choices.push(Self::popup_divider());
+                    choices.push(self.quick_access_choice(path, None));
+                }
+                (*at, choices)
+            }
             PopupKind::Sidebar {
                 location,
                 shortcut_id,
@@ -1094,18 +1196,22 @@ impl Explorer {
             .filter_map(|choice| choice.control.equivalent_shell_action())
             .collect();
         choices.push(Choice::new("", Control::ShellChoice(ShellChoice::Divider)).if_enabled(false));
-        let heading = windows
-            .content
+        let preview = windows
+            .preview
             .as_ref()
-            .and_then(|content| content.title.as_deref())
-            .unwrap_or("Windows の操作");
+            .filter(|_| windows.pending && !windows.failed);
+        let heading = if preview.is_some() {
+            "Windows の項目を確認中…"
+        } else {
+            "Windows の操作"
+        };
         choices.push(
             Choice::new(heading.to_owned(), Control::ShellChoice(ShellChoice::Label))
                 .if_enabled(false),
         );
         let message = if windows.failed {
             Some("Windows の項目を読み込めない")
-        } else if windows.pending {
+        } else if windows.pending && preview.is_none() {
             Some("Windows の項目を読み込み中…")
         } else {
             None
@@ -1115,26 +1221,25 @@ impl Explorer {
                 Choice::new(message, Control::ShellChoice(ShellChoice::Label)).if_enabled(false),
             );
         }
-        let Some(content) = &windows.content else {
+        let Some(content) = windows.content.as_ref().or(preview) else {
             return;
         };
-        let token = windows.token;
+        let token = if windows.content.is_some() {
+            windows.token
+        } else {
+            0
+        };
+        Self::append_shell_rows(choices, content, token, &equivalents, explicit_shell_keys);
+    }
+
+    fn append_shell_rows(
+        choices: &mut Vec<Choice>,
+        content: &ShellContent,
+        token: u64,
+        equivalents: &[MenuAction],
+        explicit_shell_keys: &[&str],
+    ) {
         let branch = content.branch;
-        if content.title.is_some() {
-            choices.push(
-                Choice::new(
-                    "前のメニューへ",
-                    Control::ShellChoice(ShellChoice::Action {
-                        token,
-                        action: ThemedAction::Back { branch },
-                        image: None,
-                        shortcut: None,
-                        default_item: false,
-                    }),
-                )
-                .if_enabled(!windows.pending),
-            );
-        }
         let first_row = choices.len();
         for row in &content.rows {
             if row
@@ -1148,7 +1253,11 @@ impl Explorer {
                 continue;
             }
             let action = match row.kind {
-                ThemedRowKind::Submenu(position) => ThemedAction::Open { branch, position },
+                ThemedRowKind::Submenu(position) => ThemedAction::Open {
+                    branch,
+                    position,
+                    request: 0,
+                },
                 ThemedRowKind::Command(position) => ThemedAction::Invoke { branch, position },
                 ThemedRowKind::Separator => {
                     if choices.len() != first_row
@@ -1167,13 +1276,14 @@ impl Explorer {
                 Control::ShellChoice(ShellChoice::Action {
                     token,
                     action,
+                    request: content.request,
                     image: row.image.clone(),
                     shortcut: row.shortcut.clone(),
                     default_item: row.default_item,
                 }),
             )
             .marked(row.checked)
-            .if_enabled(row.enabled && !windows.pending);
+            .if_enabled(row.enabled);
             if content.title.is_none() {
                 choice.native_key.clone_from(&row.canonical);
             }
@@ -1182,7 +1292,7 @@ impl Explorer {
         if choices.len() > first_row && choices.last().is_some_and(Self::is_shell_divider) {
             choices.pop();
         }
-        if choices.len() == first_row && !windows.pending {
+        if choices.len() == first_row {
             choices.push(
                 Choice::new(
                     "表示できる Windows の項目はありません",
@@ -1197,82 +1307,64 @@ impl Explorer {
         matches!(choice.control, Control::ShellChoice(ShellChoice::Divider))
     }
 
-    fn update_windows_choices(
+    pub(super) fn handle_popup_key(
         &mut self,
-        token: u64,
-        content: ThemedContent,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(popup) = &mut self.popup else { return };
-        let Some(windows) = &mut popup.windows else {
-            return;
+    ) -> bool {
+        let Some(popup) = &self.popup else {
+            return false;
         };
-        if windows.token != token {
-            return;
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return false;
         }
-        let changed_branch = windows.content.is_some();
-        self.assets.retire_images(windows.take_images());
-        windows.content = Some(content.into());
-        windows.pending = false;
-        if changed_branch || self.perf {
-            let (_, choices) = self.popup_choices(self.popup.as_ref().expect("updated popup"));
-            if !changed_branch {
-                let count = choices
-                    .iter()
-                    .filter(|choice| {
-                        matches!(
-                            choice.control,
-                            Control::ShellChoice(ShellChoice::Action {
-                                action: ThemedAction::Open { .. } | ThemedAction::Invoke { .. },
-                                ..
-                            })
-                        )
-                    })
-                    .count();
-                eprintln!("altove_perf themed_menu_rows {count}");
-            } else {
-                let focused = choices.iter().position(|choice| {
-                    choice.enabled
-                        && matches!(
-                            choice.control,
-                            Control::ShellChoice(ShellChoice::Action { .. })
-                        )
-                });
-                if let Some(popup) = &mut self.popup {
-                    popup.focused = focused;
-                    popup.page = 0;
-                }
+        match event.keystroke.key.as_str() {
+            "right" => {
+                self.activate_popup_selection(true, window, cx);
+                true
             }
+            "left" => {
+                if let Some(parent) = popup
+                    .cascade
+                    .active
+                    .checked_sub(1)
+                    .or_else(|| popup.cascade.children.len().checked_sub(1))
+                {
+                    self.close_submenus(parent, cx);
+                }
+                true
+            }
+            "escape" => self.handle_popup_command(Command::ClearSelection, window, cx),
+            "enter" => self.handle_popup_command(Command::Activate, window, cx),
+            "up" => self.handle_popup_command(Command::Up, window, cx),
+            "down" => self.handle_popup_command(Command::Down, window, cx),
+            "home" => self.handle_popup_command(Command::First, window, cx),
+            "end" => self.handle_popup_command(Command::Last, window, cx),
+            _ => false,
         }
-        cx.notify();
     }
 
-    fn activate_windows_choice(
+    fn activate_popup_selection(
         &mut self,
-        token: u64,
-        action: ThemedAction,
+        submenu_only: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.popup.as_ref().is_some_and(
-            |popup| matches!(&popup.kind, PopupKind::Context(fallback) if fallback.accepts(self)),
-        ) {
-            return;
-        }
-        let Some(popup) = &mut self.popup else { return };
-        let Some(windows) = &mut popup.windows else {
-            return;
-        };
-        if !windows.pending
-            && !windows.failed
-            && windows.token == token
-            && windows
-                .content
-                .as_ref()
-                .is_some_and(|content| content.branch == action.branch())
-            && self.native.themed_action(token, action)
+        let Some(popup) = &self.popup else { return };
+        let depth = popup.cascade.active;
+        let choices = self.cascade_choices(popup, depth);
+        let selected = popup
+            .cascade
+            .pane(depth)
+            .focused
+            .and_then(|index| choices.get(index));
+        if let Some(choice) = selected.or_else(|| choices.iter().find(|choice| choice.enabled))
+            && choice.enabled
+            && (!submenu_only || cascade::Target::for_control(&choice.control).is_some())
         {
-            windows.pending = true;
-            cx.notify();
+            self.activate_cascade_choice(depth, choice.control.clone(), true, window, cx);
         }
     }
 
@@ -1295,43 +1387,23 @@ impl Explorer {
         };
         match command {
             Command::ClearSelection => {
-                let parent = popup
-                    .windows
-                    .as_ref()
-                    .filter(|windows| !windows.pending)
-                    .and_then(|windows| {
-                        let branch = windows.content.as_ref()?;
-                        branch.title.as_ref()?;
-                        Some((
-                            windows.token,
-                            ThemedAction::Back {
-                                branch: branch.branch,
-                            },
-                        ))
-                    });
-                if let Some((token, action)) = parent {
-                    self.activate_windows_choice(token, action, cx);
+                if let Some(parent) = popup.cascade.children.len().checked_sub(1) {
+                    self.close_submenus(parent, cx);
                 } else {
                     self.dismiss_menu();
                 }
             }
-            Command::Activate => {
-                let (_, choices) = self.popup_choices(popup);
-                let focus = popup.focused.and_then(|index| choices.get(index));
-                if let Some(choice) = focus.or_else(|| choices.iter().find(|choice| choice.enabled))
-                    && choice.enabled
-                {
-                    self.use_control(choice.control.clone(), window, cx);
-                }
-            }
+            Command::Activate => self.activate_popup_selection(false, window, cx),
             Command::Up | Command::Down | Command::First | Command::Last => {
-                let (_, choices) = self.popup_choices(popup);
+                let depth = popup.cascade.active;
+                let pane = popup.cascade.pane(depth);
+                let choices = self.cascade_choices(popup, depth);
                 let enabled: Vec<_> = choices
                     .iter()
                     .enumerate()
                     .filter_map(|(index, choice)| choice.enabled.then_some(index))
                     .collect();
-                let position = popup
+                let position = pane
                     .focused
                     .and_then(|index| enabled.iter().position(|row| *row == index));
                 let next = match command {
@@ -1345,9 +1417,8 @@ impl Explorer {
                         .and_then(|index| enabled.get(index + 1))
                         .or_else(|| enabled.first()),
                 };
-                if let Some(popup) = &mut self.popup {
-                    popup.focused = next.copied();
-                }
+                self.close_submenus(depth, cx);
+                self.popup.as_mut().unwrap().cascade.pane_mut(depth).focused = next.copied();
             }
             _ => return false,
         }
@@ -1371,23 +1442,77 @@ impl Explorer {
             )
         };
         let owner = owner_hwnd(window);
+        let pane = &popup.cascade.root;
         if owner != 0
             && let Some(position) = screen_position(owner, at, window)
-            && popup.host.show(
-                popup.id,
+            && pane.host.show(
+                pane.id,
                 window,
-                position,
+                menu_window::Anchor::Root(position),
                 choices
                     .iter()
                     .enumerate()
                     .map(|(index, choice)| {
-                        self.popup_window_entry(choice, popup.focused == Some(index))
+                        self.popup_window_entry(choice, pane.focused == Some(index))
                     })
                     .collect(),
-                (family.clone().into(), font, popup.page, popup.focused),
+                menu_window::ShowOptions {
+                    family: family.clone().into(),
+                    font,
+                    page: pane.page,
+                    focused: pane.focused,
+                    timing: popup.started.map(|started| {
+                        let windows = popup.windows.as_ref().and_then(|windows| {
+                            if windows.content.is_some() {
+                                Some(menu_window::WindowsPaint::Live)
+                            } else if windows.pending && windows.preview.is_some() {
+                                Some(menu_window::WindowsPaint::Preview)
+                            } else {
+                                None
+                            }
+                        });
+                        (started, windows)
+                    }),
+                },
                 cx,
             )
         {
+            let mut parent_pane = pane;
+            let mut parent_rows = choices;
+            for child in &popup.cascade.children {
+                let Some(anchor) = parent_rows
+                    .iter()
+                    .position(|choice| {
+                        cascade::Target::for_control(&choice.control) == Some(child.target)
+                    })
+                    .and_then(|row| parent_pane.host.row_bounds(row))
+                else {
+                    break;
+                };
+                parent_rows = self.child_choices(popup, child);
+                let pane = &child.pane;
+                if !pane.host.show(
+                    pane.id,
+                    window,
+                    menu_window::Anchor::Cascade(anchor),
+                    parent_rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, choice)| self.popup_window_entry(choice, pane.focused == Some(i)))
+                        .collect(),
+                    menu_window::ShowOptions {
+                        family: family.clone().into(),
+                        font,
+                        page: pane.page,
+                        focused: pane.focused,
+                        timing: None,
+                    },
+                    cx,
+                ) {
+                    break;
+                }
+                parent_pane = pane;
+            }
             return div()
                 .id("popup-dismiss-area")
                 .absolute()
@@ -1398,6 +1523,13 @@ impl Explorer {
                 }))
                 .into_any_element();
         }
+        let depth = popup.cascade.active;
+        let focused = popup.cascade.pane(depth).focused;
+        let choices = if depth == 0 {
+            choices
+        } else {
+            self.cascade_choices(popup, depth)
+        };
         deferred(
             div().absolute().top_0().left_0().size_full().child(
                 anchored().position(at).child(
@@ -1422,7 +1554,7 @@ impl Explorer {
                             cx.notify();
                         }))
                         .children(choices.into_iter().enumerate().map(|(index, mut choice)| {
-                            choice.focused = popup.focused == Some(index);
+                            choice.focused = focused == Some(index);
                             self.control_button(("menu-option", index), choice, cx)
                         })),
                 ),
@@ -1480,18 +1612,6 @@ impl Explorer {
         Entry {
             title: choice.title.clone(),
             kind,
-        }
-    }
-
-    fn popup_window_action(
-        &mut self,
-        id: u64,
-        control: Control,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.popup.as_ref().is_some_and(|popup| popup.id == id) {
-            self.use_control(control, window, cx);
         }
     }
 
@@ -1634,10 +1754,11 @@ impl Explorer {
             focused,
             ..
         } = choice;
+        let click = control.clone();
         let Control::ShellChoice(shell) = control else {
             unreachable!()
         };
-        let (token, action, image, shortcut, default_item) = match shell {
+        let (action, image, shortcut, default_item) = match shell {
             ShellChoice::Divider => {
                 return div()
                     .id(id)
@@ -1656,12 +1777,12 @@ impl Explorer {
                     .into_any_element();
             }
             ShellChoice::Action {
-                token,
                 action,
                 image,
                 shortcut,
                 default_item,
-            } => (token, action, image, shortcut, default_item),
+                ..
+            } => (action, image, shortcut, default_item),
         };
         let glyph = match action {
             ThemedAction::Open { .. } => Some(Icon::ChevronRight),
@@ -1690,9 +1811,9 @@ impl Explorer {
                     .hover(move |row| {
                         row.bg(color(if focused { Role::Selected } else { Role::Hover }))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.activate_windows_choice(token, action, cx);
+                        this.use_control(click.clone(), window, cx);
                     }))
             })
             .child(
@@ -1780,14 +1901,36 @@ impl Explorer {
                 cx,
             ),
             Control::WindowsMenu => self.open_windows_context(window, cx),
-            Control::ShellChoice(ShellChoice::Action { token, action, .. }) => {
-                self.activate_windows_choice(token, action, cx)
+            Control::ShellChoice(ShellChoice::Action {
+                token,
+                action,
+                request,
+                ..
+            }) => {
+                if !self.shell_action_is_current(token, action.branch(), request) {
+                    return;
+                }
+                if let ThemedAction::Open {
+                    branch, position, ..
+                } = action
+                {
+                    let depth = self.popup.as_ref().map_or(0, |popup| popup.cascade.active);
+                    self.open_submenu(
+                        depth,
+                        cascade::Target::Shell { branch, position },
+                        false,
+                        cx,
+                    );
+                } else {
+                    self.activate_windows_choice(token, action, request);
+                }
             }
             Control::ShellChoice(_) => {}
             Control::MenuPage(page) => {
                 if let Some(popup) = &mut self.popup {
-                    popup.page = page;
-                    popup.focused = None;
+                    let pane = popup.cascade.pane_mut(popup.cascade.active);
+                    pane.page = page;
+                    pane.focused = None;
                 }
             }
             Control::ContextMenuStyle(style) => {
@@ -1977,8 +2120,11 @@ mod tests {
             token: 3,
             pending: false,
             failed: false,
+            preview: None,
+            navigation: cascade::ShellNavigation::default(),
             content: Some(ShellContent {
                 branch: 2,
+                request: 0,
                 title: None,
                 omitted: false,
                 rows: vec![
@@ -2004,5 +2150,70 @@ mod tests {
                 ..
             })
         ) && choice.enabled));
+    }
+
+    #[test]
+    fn shell_preview_only_displays_disabled_rows_for_the_same_fresh_target() {
+        let target = MenuFallback {
+            at: point(px(12.), px(26.)),
+            key: RequestKey {
+                view: 4,
+                generation: 8,
+            },
+            query: 3,
+            selected: Default::default(),
+            confirmed: false,
+            themed: true,
+            extended: false,
+            windows_only: true,
+            surface: MenuSurface::Background,
+        };
+        let live = ShellContent {
+            branch: 7,
+            request: 2,
+            title: None,
+            omitted: false,
+            rows: vec![ShellRow {
+                title: "Properties".into(),
+                shortcut: None,
+                kind: ThemedRowKind::Command(0),
+                enabled: true,
+                checked: false,
+                default_item: false,
+                equivalent: None,
+                canonical: None,
+                image: None,
+            }],
+        };
+        let now = Instant::now();
+        let cached = ShellPreview {
+            target: target.clone(),
+            captured_at: now,
+            content: live.preview(),
+        };
+        let mut next = target;
+        next.at = point(px(80.), px(15.));
+        assert!(cached.matches(
+            &next,
+            now + ShellPreview::MAX_AGE - std::time::Duration::from_millis(1)
+        ));
+        assert!(!cached.matches(&next, now + ShellPreview::MAX_AGE));
+        next.key.generation += 1;
+        assert!(!cached.matches(&next, now));
+
+        let mut windows = ShellPopup::new(Some(4));
+        windows.preview = Some(cached.content);
+        let mut choices = Vec::new();
+        Explorer::append_windows_choices(&mut choices, &windows, &[]);
+        assert!(choices.iter().any(|choice| !choice.enabled
+            && matches!(
+                choice.control,
+                Control::ShellChoice(ShellChoice::Action {
+                    token: 0,
+                    action: ThemedAction::Invoke { branch: 0, .. },
+                    ..
+                })
+            )));
+        assert!(live.rows[0].enabled);
     }
 }

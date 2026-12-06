@@ -8,11 +8,20 @@ use windows::Win32::{
     },
 };
 
-use super::{Explorer, TabDrag, owner_hwnd, window_chrome::TabRelease};
+use super::{
+    Explorer, TabDrag, owner_hwnd,
+    window_chrome::{self, TabRelease},
+};
 
 struct TabDragState(Option<TabDrag>);
 
 impl Global for TabDragState {}
+
+enum TabDrop {
+    Unmatched,
+    Handled,
+    Pinned,
+}
 
 pub(super) fn remember_tab_drag(drag: TabDrag, app: &mut App) {
     app.set_global(TabDragState(Some(drag)));
@@ -57,21 +66,26 @@ impl Explorer {
             .then_some(screen_position);
         // GPUI captures the mouse, so the release reaches the source window.
         let target = screen_position.map_or(0, |point| root_at(point).0 as isize);
-        let viewport = window.viewport_size();
-        if target == owner_hwnd(window)
-            || (target == 0
-                && position.x >= px(0.)
-                && position.x < viewport.width
-                && position.y >= px(0.)
-                && position.y < viewport.height)
-        {
-            return;
+        if target == owner_hwnd(window) {
+            if let Some(drop) =
+                screen_position.and_then(|point| window_chrome::quick_access_target(window, point))
+            {
+                self.pin_tab(drag, drop, window, cx);
+                return;
+            }
+            if self.tab_strip.bounds().contains(&position) {
+                self.receive_tab(drag, self.tab_insertion(position), window, cx);
+                return;
+            }
         }
         cx.stop_active_drag(window);
         // GPUI must return the source entity and window before the target can move a tab out of it.
         cx.defer(move |app| {
             if let Some(point) = screen_position
-                && drop_on_explorer(drag, target, point, app)
+                && !matches!(
+                    drop_on_explorer(drag, target, point, app),
+                    TabDrop::Unmatched
+                )
             {
                 return;
             }
@@ -99,9 +113,24 @@ impl Explorer {
         let drag = TabDrag {
             window: window.window_handle(),
             tab: release.tab,
+            pinnable: self.current().folder_for_operation().is_some(),
         };
+        if let Some(drop) = release.original_drop {
+            if self.pin_tab(drag, drop, window, cx) {
+                window_chrome::restore_tab_origin(window, &release.original);
+            }
+            return;
+        }
         cx.defer(move |app| {
-            drop_on_explorer(drag, release.target, release.position, app);
+            if matches!(
+                drop_on_explorer(drag, release.target, release.position, app),
+                TabDrop::Pinned
+            ) && let Some(source) = drag.window.downcast::<Self>()
+            {
+                let _ = source.update(app, |_, window, _| {
+                    window_chrome::restore_tab_origin(window, &release.original);
+                });
+            }
         });
     }
 
@@ -160,25 +189,34 @@ impl Explorer {
     }
 }
 
-fn drop_on_explorer(drag: TabDrag, owner: isize, position: POINT, app: &mut App) -> bool {
+fn drop_on_explorer(drag: TabDrag, owner: isize, position: POINT, app: &mut App) -> TabDrop {
     if owner == 0 {
-        return false;
+        return TabDrop::Unmatched;
     }
     app.windows()
         .into_iter()
         .filter(|candidate| *candidate != drag.window)
         .filter_map(|candidate| candidate.downcast::<Explorer>())
-        .any(|candidate| {
+        .find_map(|candidate| {
             candidate
                 .update(app, |this, window, cx| {
                     if owner_hwnd(window) != owner {
-                        return false;
+                        return None;
+                    }
+                    if let Some(drop) = window_chrome::quick_access_target(window, position) {
+                        return Some(if this.pin_tab(drag, drop, window, cx) {
+                            TabDrop::Pinned
+                        } else {
+                            TabDrop::Handled
+                        });
                     }
                     this.complete_tab_drop(drag, position, window, cx);
-                    true
+                    Some(TabDrop::Handled)
                 })
-                .unwrap_or(false)
+                .ok()
+                .flatten()
         })
+        .unwrap_or(TabDrop::Unmatched)
 }
 
 fn root_at(position: POINT) -> HWND {

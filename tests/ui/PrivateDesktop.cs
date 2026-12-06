@@ -186,6 +186,40 @@ public sealed class PrivateDesktop : IDisposable
         return Windows().FirstOrDefault(window => GetWindow(window, 4) == owner); // GW_OWNER
     }
 
+    public IReadOnlyList<IntPtr> ThemedMenus(IntPtr owner)
+    {
+        RequireOwnedWindow(owner);
+        bool BelongsTo(IntPtr window)
+        {
+            for (IntPtr parent = GetWindow(window, 4); parent != IntPtr.Zero; parent = GetWindow(parent, 4))
+                if (parent == owner)
+                    return true;
+            return false;
+        }
+        return Windows().Where(window => HasClass(window, "Zed::Window") && BelongsTo(window)).ToArray();
+    }
+
+    public void StopMenuHelpers()
+    {
+        ThrowIfDisposed();
+        foreach (var candidate in Process.GetProcessesByName("altove"))
+        {
+            using var helper = candidate;
+            if (helper.Id == ProcessId || !InJob((uint)helper.Id) || helper.HasExited)
+                continue;
+            try
+            {
+                helper.Kill();
+                if (!helper.WaitForExit(1000))
+                    throw new TimeoutException("The private idle menu helper did not stop.");
+            }
+            catch (InvalidOperationException) when (helper.HasExited)
+            {
+                // The previous session closed before its helper could be stopped.
+            }
+        }
+    }
+
     public IReadOnlyList<IntPtr> ExplorerWindows() =>
         Windows().Where(window => HasClass(window, "Zed::Window") && GetWindow(window, 4) == IntPtr.Zero).ToArray();
 

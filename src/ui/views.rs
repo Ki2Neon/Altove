@@ -144,11 +144,22 @@ impl Render for DragLabel {
     }
 }
 
-struct FileDrag(OnceCell<Vec<PathBuf>>);
+pub(super) struct FileDrag(OnceCell<DraggedPaths>);
+
+struct DraggedPaths {
+    paths: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+}
 
 impl FileDrag {
     fn paths(&self) -> Vec<PathBuf> {
-        self.0.get().cloned().unwrap_or_default()
+        self.0
+            .get()
+            .map_or_else(Vec::new, |items| items.paths.clone())
+    }
+
+    pub(super) fn folders(&self) -> &[PathBuf] {
+        self.0.get().map_or(&[], |items| items.folders.as_slice())
     }
 }
 
@@ -544,12 +555,21 @@ impl Explorer {
         let native_chrome = window_chrome::is_installed(window);
         let multiple_tabs = self.tabs.len() > 1;
         let sole_tab = (!multiple_tabs && !self.modal_settings).then(|| self.current().id);
+        let sole_tab_pinnable =
+            sole_tab.is_some() && self.current().folder_for_operation().is_some();
         let tabs = div()
             .when(native_chrome, |row| {
                 let scroll = self.tab_strip.clone();
                 let tab_count = self.tabs.len();
                 row.on_children_prepainted(move |bounds, window, _| {
-                    window_chrome::tab_controls(&bounds, &scroll, tab_count, sole_tab, window);
+                    window_chrome::tab_controls(
+                        &bounds,
+                        &scroll,
+                        tab_count,
+                        sole_tab,
+                        sole_tab_pinnable,
+                        window,
+                    );
                 })
             })
             .flex()
@@ -574,6 +594,7 @@ impl Explorer {
                     .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                         let id = tab.id;
                         let active = index == self.active;
+                        let pinnable = tab.folder_for_operation().is_some();
                         let label = tab.destination().map_or_else(
                             || "タブ".into(),
                             |where_| where_.label().to_string_lossy().into_owned(),
@@ -613,6 +634,7 @@ impl Explorer {
                                     TabDrag {
                                         window: owner,
                                         tab: id,
+                                        pinnable,
                                     },
                                     move |drag, _, _, app| {
                                         super::tab_drop::remember_tab_drag(*drag, app);
@@ -1242,15 +1264,34 @@ impl Explorer {
             let drag_label = label.clone();
             card = card.on_drag(FileDrag(OnceCell::new()), move |drag, _, window, app| {
                 let paths = drag.0.get_or_init(|| {
-                    if selected {
-                        entity.read(app).current().selected_paths()
+                    let (paths, folders) = if selected {
+                        let explorer = entity.read(app);
+                        let tab = explorer.current();
+                        let paths = tab.selected_paths();
+                        let selected = paths
+                            .iter()
+                            .map(PathBuf::as_path)
+                            .collect::<std::collections::HashSet<_>>();
+                        let folders = tab
+                            .displayed()
+                            .iter()
+                            .filter(|item| item.directory())
+                            .filter_map(Item::path)
+                            .filter(|path| selected.contains(path))
+                            .map(Path::to_path_buf)
+                            .collect();
+                        (paths, folders)
                     } else {
-                        vec![path.clone()]
-                    }
+                        (
+                            vec![path.clone()],
+                            directory.then(|| path.clone()).into_iter().collect(),
+                        )
+                    };
+                    DraggedPaths { paths, folders }
                 });
                 if window.modifiers().alt {
                     let entity = entity.clone();
-                    let paths = paths.clone();
+                    let paths = paths.paths.clone();
                     window.defer(app, move |window, app| {
                         entity.update(app, |this, cx| this.native_drag(paths, window, cx));
                     });
@@ -1817,6 +1858,9 @@ impl Render for Explorer {
                 f32::from(appearance.text_size),
             )
         };
+        if !sidebar {
+            window_chrome::set_quick_access_geometry(window, None);
+        }
         let prefs = self.view(self.current());
         let metrics = Metrics::new(&prefs, self.layout.list_width(), self.layout.list.size);
         let tab = &self.tabs[self.active];
@@ -1853,6 +1897,12 @@ impl Render for Explorer {
             .text_size(px(text_size))
             .on_action(cx.listener(|this, shortcut: &Shortcut, window, cx| {
                 this.dispatch(shortcut.0, window, cx)
+            }))
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.handle_popup_key(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"

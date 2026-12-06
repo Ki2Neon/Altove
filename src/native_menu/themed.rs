@@ -35,17 +35,34 @@ const BITMAP_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemedAction {
-    Open { branch: u64, position: u32 },
-    Back { branch: u64 },
-    Invoke { branch: u64, position: u32 },
+    Open {
+        branch: u64,
+        position: u32,
+        request: u64,
+    },
+    Back {
+        branch: u64,
+        request: u64,
+    },
+    Invoke {
+        branch: u64,
+        position: u32,
+    },
 }
 
 impl ThemedAction {
     pub fn branch(self) -> u64 {
         match self {
-            Self::Open { branch, .. } | Self::Back { branch } | Self::Invoke { branch, .. } => {
+            Self::Open { branch, .. } | Self::Back { branch, .. } | Self::Invoke { branch, .. } => {
                 branch
             }
+        }
+    }
+
+    fn request(self) -> Option<u64> {
+        match self {
+            Self::Open { request, .. } | Self::Back { request, .. } => Some(request),
+            Self::Invoke { .. } => None,
         }
     }
 }
@@ -53,6 +70,8 @@ impl ThemedAction {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ThemedContent {
     pub branch: u64,
+    pub ancestors: Vec<u64>,
+    pub request: u64,
     pub title: Option<String>,
     pub rows: Vec<ThemedRow>,
     pub omitted: bool,
@@ -85,6 +104,19 @@ pub struct MenuBitmap {
     pub bgra: Vec<u8>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThemedIcons {
+    pub branch: u64,
+    pub request: u64,
+    pub icons: Vec<ThemedIcon>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThemedIcon {
+    pub row: usize,
+    pub bitmap: MenuBitmap,
+}
+
 #[derive(Serialize, Deserialize)]
 enum Input {
     Action(ThemedAction),
@@ -97,8 +129,15 @@ pub(super) fn wait(
     results: &Sender<MenuResult>,
     helper: &mut MenuHelper,
     actions: Receiver<ThemedAction>,
+    changes: &Receiver<()>,
     timing: Option<MenuTiming>,
 ) -> Result<NativeOutcome, String> {
+    enum Event {
+        Wire(Result<WireEvent, flume::RecvError>),
+        Action(Result<ThemedAction, flume::RecvError>),
+        PhaseChanged,
+    }
+
     let input = helper.input.as_mut().expect("worker input");
     let mut deadline = Some(Instant::now() + STARTUP_TIMEOUT);
     let mut authorized = false;
@@ -114,53 +153,98 @@ pub(super) fn wait(
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("Windows のメニューから応答がない".into());
         }
-        if phase == Phase::Opening
-            && deadline.is_none()
-            && let Ok(action) = actions.try_recv()
-        {
-            write_message(&mut *input, &Input::Action(action))
-                .map_err(|error| error.to_string())?;
-            deadline = Some(Instant::now() + STARTUP_TIMEOUT);
+        let mut select = flume::Selector::new().recv(&helper.events, Event::Wire);
+        if !authorized {
+            select = select.recv(changes, |_| Event::PhaseChanged);
         }
-        match helper.events.recv_timeout(POLL) {
-            Ok(WireEvent::Parked) => {
+        if phase == Phase::Opening && deadline.is_none() {
+            select = select.recv(&actions, Event::Action);
+        }
+        let event = if let Some(deadline) = deadline {
+            select
+                .wait_deadline(deadline)
+                .map_err(|_| "Windows のメニューから応答がない".to_owned())?
+        } else {
+            select.wait()
+        };
+        let event = match event {
+            Event::Action(Ok(action)) => {
+                if menu_phase(state, token) != Some(Phase::Opening) {
+                    continue;
+                }
+                write_message(&mut *input, &Input::Action(action))
+                    .map_err(|error| error.to_string())?;
+                deadline = Some(Instant::now() + STARTUP_TIMEOUT);
+                continue;
+            }
+            Event::Action(Err(_)) => return Ok(NativeOutcome::Dismissed),
+            Event::PhaseChanged => continue,
+            Event::Wire(Ok(event)) => event,
+            Event::Wire(Err(_)) => return Err("Windows のメニューが終了した".into()),
+        };
+        let outcome = match event {
+            WireEvent::Parked => {
                 if let Some(timing) = timing {
                     timing.sample("ole_ready");
                 }
+                continue;
             }
-            Ok(WireEvent::Themed(content)) => {
+            WireEvent::ContextBound => {
                 if let Some(timing) = timing {
-                    timing.sample(if content.title.is_none() {
+                    timing.sample("context_bound");
+                }
+                continue;
+            }
+            WireEvent::Prepared => {
+                if let Some(timing) = timing {
+                    timing.sample("prepared");
+                }
+                continue;
+            }
+            WireEvent::Themed(content) => {
+                if let Some(timing) = timing {
+                    timing.sample(if content.ancestors.is_empty() {
                         "themed_root"
                     } else {
                         "themed_submenu"
                     });
                 }
-                results
-                    .send_timeout(
-                        MenuResult {
-                            token,
-                            result: Ok(NativeOutcome::Themed(content)),
-                        },
-                        POLL,
-                    )
-                    .map_err(|_| "Windows の項目を表示できない".to_owned())?;
                 deadline = None;
+                NativeOutcome::Themed(content)
             }
-            Ok(WireEvent::Selected) => {
+            WireEvent::ThemedIcons(icons) => {
+                if let Some(timing) = timing {
+                    timing.sample("themed_icons");
+                }
+                NativeOutcome::ThemedIcons(icons)
+            }
+            WireEvent::ThemedRejected { request, message } => {
+                deadline = None;
+                NativeOutcome::ThemedRejected { request, message }
+            }
+            WireEvent::Selected => {
                 if !request_confirmation(token, state, results)? {
                     return Ok(NativeOutcome::Dismissed);
                 }
                 deadline = Some(Instant::now() + CONFIRM_TIMEOUT);
+                continue;
             }
-            Ok(WireEvent::Invoked) => return Ok(NativeOutcome::Invoked),
-            Ok(WireEvent::Dismissed) => return Ok(NativeOutcome::Dismissed),
-            Ok(WireEvent::Failed(error)) => return Err(error),
-            Ok(_) => return Err("Windows メニューの応答が無効".into()),
-            Err(flume::RecvTimeoutError::Timeout) => {}
-            Err(flume::RecvTimeoutError::Disconnected) => {
-                return Err("Windows のメニューが終了した".into());
-            }
+            WireEvent::Invoked => return Ok(NativeOutcome::Invoked),
+            WireEvent::Dismissed => return Ok(NativeOutcome::Dismissed),
+            WireEvent::Failed(error) => return Err(error),
+            _ => return Err("Windows メニューの応答が無効".into()),
+        };
+        let decorative = matches!(outcome, NativeOutcome::ThemedIcons(_));
+        let message = MenuResult {
+            token,
+            result: Ok(outcome),
+        };
+        if decorative {
+            let _ = results.try_send(message);
+        } else {
+            results
+                .send_timeout(message, POLL)
+                .map_err(|_| "Windows の項目を表示できない".to_owned())?;
         }
     }
 }
@@ -229,8 +313,11 @@ impl StaInput {
 }
 
 struct Branch {
+    id: u64,
     menu: HMENU,
-    title: String,
+    title: Option<String>,
+    parent_position: Option<u32>,
+    nodes: Vec<(u32, Node)>,
 }
 
 #[derive(Clone, Copy)]
@@ -258,19 +345,39 @@ impl Node {
 }
 
 struct Session<'a> {
-    root: HMENU,
     command_count: u32,
     context: &'a IContextMenu,
     handlers: MenuHandlers,
     target: &'a WireTarget,
+    canonical_verbs: bool,
     branches: Vec<Branch>,
-    nodes: Vec<(u32, Node)>,
-    revision: u64,
+    next_branch: u64,
 }
 
-impl Session<'_> {
-    fn menu(&self) -> HMENU {
-        self.branches.last().map_or(self.root, |branch| branch.menu)
+impl<'a> Session<'a> {
+    fn new(
+        menu: HMENU,
+        command_count: u32,
+        context: &'a IContextMenu,
+        target: &'a WireTarget,
+        handlers: MenuHandlers,
+        canonical_verbs: bool,
+    ) -> Self {
+        Self {
+            command_count,
+            context,
+            handlers,
+            target,
+            canonical_verbs,
+            branches: vec![Branch {
+                id: 1,
+                menu,
+                title: None,
+                parent_position: None,
+                nodes: Vec::new(),
+            }],
+            next_branch: 2,
+        }
     }
 
     fn notify(&self, menu: HMENU, position: u32, message: u32) {
@@ -286,20 +393,21 @@ impl Session<'_> {
         }
     }
 
-    fn content(&mut self) -> ThemedContent {
-        self.revision += 1;
-        self.nodes.clear();
-        let menu = self.menu();
-        let mut budget = BITMAP_BYTES;
+    fn content(&mut self, request: u64) -> (ThemedContent, Vec<(usize, HBITMAP)>) {
+        let branch_index = self.branches.len() - 1;
+        let branch = &self.branches[branch_index];
+        let menu = branch.menu;
+        let collect_verbs = branch_index == 0 && self.canonical_verbs;
+        let mut nodes = Vec::new();
         let mut rows = Vec::new();
+        let mut bitmaps = Vec::new();
         let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
         let mut omitted = count > MAX_ITEMS;
-        let root = self.branches.is_empty();
         let mut unrendered_keys = Vec::new();
         for position in 0..count.min(MAX_ITEMS) {
-            let Some((row, node)) = self.row(menu, position, &mut budget) else {
+            let Some((row, node, bitmap)) = self.row(menu, position, collect_verbs) else {
                 omitted = true;
-                if root && let Some(key) = self.unrendered_command_key(menu, position) {
+                if collect_verbs && let Some(key) = self.unrendered_command_key(menu, position) {
                     unrendered_keys.push(key);
                 }
                 continue;
@@ -314,23 +422,35 @@ impl Session<'_> {
             if row.enabled
                 && let Some(node) = node
             {
-                self.nodes.push((position, node));
+                nodes.push((position, node));
+            }
+            if row.kind != ThemedRowKind::Separator && bitmap.0 as isize > 32 {
+                bitmaps.push((rows.len(), bitmap));
             }
             rows.push(row);
         }
-        retain_root_keys(&mut rows, unrendered_keys, root && count <= MAX_ITEMS);
+        if collect_verbs {
+            retain_root_keys(&mut rows, unrendered_keys, count <= MAX_ITEMS);
+        }
         if rows
             .last()
             .is_some_and(|row| row.kind == ThemedRowKind::Separator)
         {
             rows.pop();
         }
-        ThemedContent {
-            branch: self.revision,
-            title: self.branches.last().map(|branch| branch.title.clone()),
+        let content = ThemedContent {
+            branch: branch.id,
+            ancestors: self.branches[..branch_index]
+                .iter()
+                .map(|branch| branch.id)
+                .collect(),
+            request,
+            title: branch.title.clone(),
             rows,
             omitted,
-        }
+        };
+        self.branches[branch_index].nodes = nodes;
+        (content, bitmaps)
     }
 
     fn unrendered_command_key(&self, menu: HMENU, position: u32) -> Option<String> {
@@ -347,8 +467,8 @@ impl Session<'_> {
         &self,
         menu: HMENU,
         position: u32,
-        budget: &mut usize,
-    ) -> Option<(ThemedRow, Option<Node>)> {
+        collect_verbs: bool,
+    ) -> Option<(ThemedRow, Option<Node>, HBITMAP)> {
         let mut item =
             menu_item(MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_BITMAP | MIIM_STRING);
         unsafe { GetMenuItemInfoW(menu, position, true, &mut item) }.ok()?;
@@ -375,15 +495,11 @@ impl Session<'_> {
             ThemedRowKind::Command(_) => ordinal(item.wID, self.command_count).map(Node::Command),
         };
         let verb = match &node {
-            Some(Node::Command(ordinal)) => command_verb(self.context, *ordinal),
+            Some(Node::Command(ordinal)) if collect_verbs => command_verb(self.context, *ordinal),
             _ => None,
         };
         let equivalent = command_action(self.target, verb.as_deref());
         let canonical = verb.and_then(normalize_key);
-        let bitmap = copy_bitmap(item.hbmpItem, *budget);
-        if let Some(bitmap) = &bitmap {
-            *budget -= bitmap.bgra.len();
-        }
         Some((
             ThemedRow {
                 title,
@@ -394,49 +510,78 @@ impl Session<'_> {
                 kind,
                 equivalent,
                 canonical,
-                bitmap,
+                bitmap: None,
             },
             node,
+            item.hbmpItem,
         ))
     }
 
-    fn node(&self, position: u32) -> Result<&Node, String> {
-        self.nodes
+    fn branch_index(&self, id: u64) -> Result<usize, String> {
+        self.branches
+            .iter()
+            .position(|branch| branch.id == id)
+            .ok_or_else(|| "Windows メニューの表示先が変わった".to_owned())
+    }
+
+    fn node(&self, branch: usize, position: u32) -> Result<Node, String> {
+        let branch = &self.branches[branch];
+        branch
+            .nodes
             .iter()
             .find_map(|(item_position, node)| {
-                (*item_position == position && node.still_present(self.menu(), position))
-                    .then_some(node)
+                (*item_position == position && node.still_present(branch.menu, position))
+                    .then_some(*node)
             })
             .ok_or_else(|| "Windows の項目が変更された".to_owned())
     }
 
-    fn open(&mut self, position: u32) -> Result<(), String> {
-        let Node::Submenu(menu) = *self.node(position)? else {
+    fn open(&mut self, parent: usize, position: u32) -> Result<(), String> {
+        let Node::Submenu(menu) = self.node(parent, position)? else {
             return Err("Windows のサブメニューを開けない".into());
         };
-        if self.branches.len() >= MAX_DEPTH
-            || self.root == menu
-            || self.branches.iter().any(|branch| branch.menu == menu)
+        if parent >= MAX_DEPTH
+            || self.branches[..=parent]
+                .iter()
+                .any(|branch| branch.menu == menu)
         {
             return Err("Windows のサブメニュー階層を表示できない".into());
         }
-        let (item, _) = self
-            .row(self.menu(), position, &mut 0)
+        let parent_menu = self.branches[parent].menu;
+        let (item, _, _) = self
+            .row(parent_menu, position, false)
             .ok_or("Windows のサブメニュー名を取得できない")?;
+        if self
+            .branches
+            .get(parent + 1)
+            .is_some_and(|branch| branch.menu == menu && branch.parent_position == Some(position))
+        {
+            self.truncate(parent + 2);
+            return Ok(());
+        }
+        self.truncate(parent + 1);
+        if unsafe { GetSubMenu(parent_menu, position as i32) } != menu {
+            return Err("Windows のサブメニューが変更された".into());
+        }
         self.notify(menu, position, WM_INITMENUPOPUP);
-        let current = unsafe { GetSubMenu(self.menu(), position as i32) };
+        let current = unsafe { GetSubMenu(parent_menu, position as i32) };
         if current != menu {
             return Err("Windows のサブメニューが変更された".into());
         }
         self.branches.push(Branch {
+            id: self.next_branch,
             menu,
-            title: item.title,
+            title: Some(item.title),
+            parent_position: Some(position),
+            nodes: Vec::new(),
         });
+        self.next_branch += 1;
         Ok(())
     }
 
-    fn back(&mut self) {
-        if let Some(branch) = self.branches.pop() {
+    fn truncate(&mut self, keep: usize) {
+        while self.branches.len() > keep {
+            let branch = self.branches.pop().expect("a branch remains to close");
             self.notify(branch.menu, 0, WM_UNINITMENUPOPUP);
         }
     }
@@ -444,14 +589,15 @@ impl Session<'_> {
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
-        while !self.branches.is_empty() {
-            self.back();
-        }
-        self.notify(self.root, 0, WM_UNINITMENUPOPUP);
+        self.truncate(0);
     }
 }
 
-pub(super) fn worker(request: WireRequest, output: &mut impl Write) -> Result<WireEvent, String> {
+pub(super) fn worker(
+    request: WireRequest,
+    canonical_verbs: bool,
+    output: &mut impl Write,
+) -> Result<WireEvent, String> {
     let parent = HWND(request.owner as *mut _);
     if !unsafe { IsWindow(Some(parent)) }.as_bool() {
         return Err("Altove のウィンドウを利用できない".into());
@@ -459,42 +605,65 @@ pub(super) fn worker(request: WireRequest, output: &mut impl Write) -> Result<Wi
     let input = StaInput::listen()?;
     let host = MenuWindow::new()?;
     let (context, _items) = create_menu(host.0, &request.target)?;
-    let popup = Popup(unsafe { CreatePopupMenu() }.map_err(|error| error.to_string())?);
-    let mut flags = CMF_EXTENDEDVERBS;
-    if matches!(&request.target, WireTarget::Paths(paths) if paths.len() == 1) {
-        flags |= CMF_CANRENAME;
+    let perf = env::var_os("ALTOVE_PERF").is_some();
+    if perf {
+        write_message(&mut *output, &WireEvent::ContextBound).map_err(|error| error.to_string())?;
     }
+    let popup = Popup(unsafe { CreatePopupMenu() }.map_err(|error| error.to_string())?);
+    let flags = menu_flags(&request);
     let query =
         unsafe { context.QueryContextMenu(popup.0, 0, FIRST_NATIVE_ID, LAST_NATIVE_ID, flags) };
     query.ok().map_err(|error| error.to_string())?;
-    let mut session = Session {
-        root: popup.0,
-        command_count: query.0 as u32 & 0xffff,
-        target: &request.target,
-        handlers: MenuHandlers {
+    if perf {
+        write_message(&mut *output, &WireEvent::Prepared).map_err(|error| error.to_string())?;
+    }
+    let mut session = Session::new(
+        popup.0,
+        query.0 as u32 & 0xffff,
+        &context,
+        &request.target,
+        MenuHandlers {
             version3: context.cast().ok(),
             version2: context.cast().ok(),
         },
-        context: &context,
-        branches: Vec::new(),
-        nodes: Vec::new(),
-        revision: 0,
-    };
-    session.notify(session.root, 0, WM_INITMENUPOPUP);
+        canonical_verbs,
+    );
+    session.notify(popup.0, 0, WM_INITMENUPOPUP);
+    let mut last_request = 0;
+    send_content(&mut session, output, last_request)?;
     loop {
-        write_message(&mut *output, &WireEvent::Themed(session.content()))
-            .map_err(|error| error.to_string())?;
         let Some(Input::Action(action)) = input.next()? else {
             return Ok(WireEvent::Dismissed);
         };
-        if action.branch() != session.revision {
-            return Err("Windows メニューの表示先が変わった".into());
+        if let Some(request_id) = action.request() {
+            if request_id <= last_request {
+                write_message(
+                    &mut *output,
+                    &WireEvent::ThemedRejected {
+                        request: request_id,
+                        message: "Windows メニューの表示先が変わった".into(),
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+                continue;
+            }
+            last_request = request_id;
         }
-        match action {
-            ThemedAction::Open { position, .. } => session.open(position)?,
-            ThemedAction::Back { .. } => session.back(),
+        let branch = session.branch_index(action.branch());
+        let (request_id, change) = match action {
+            ThemedAction::Open {
+                position, request, ..
+            } => (
+                request,
+                branch.and_then(|branch| session.open(branch, position)),
+            ),
+            ThemedAction::Back { request, .. } => (
+                request,
+                branch.map(|branch| session.truncate(branch.max(1))),
+            ),
             ThemedAction::Invoke { position, .. } => {
-                let Node::Command(ordinal) = *session.node(position)? else {
+                let branch = branch?;
+                let Node::Command(ordinal) = session.node(branch, position)? else {
                     return Err("Windows の操作を実行できない".into());
                 };
                 write_message(&mut *output, &WireEvent::Selected)
@@ -504,7 +673,7 @@ pub(super) fn worker(request: WireRequest, output: &mut impl Write) -> Result<Wi
                 {
                     return Ok(WireEvent::Dismissed);
                 }
-                if !matches!(session.node(position)?, Node::Command(current) if *current == ordinal)
+                if !matches!(session.node(branch, position)?, Node::Command(current) if current == ordinal)
                 {
                     return Err("Windows の項目が変更された".into());
                 }
@@ -519,8 +688,54 @@ pub(super) fn worker(request: WireRequest, output: &mut impl Write) -> Result<Wi
                 )?;
                 return Ok(WireEvent::Invoked);
             }
+        };
+        match change {
+            Ok(()) => {
+                send_content(&mut session, output, request_id)?;
+            }
+            Err(message) => {
+                write_message(
+                    &mut *output,
+                    &WireEvent::ThemedRejected {
+                        request: request_id,
+                        message,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            }
         }
     }
+}
+
+fn send_content(
+    session: &mut Session<'_>,
+    output: &mut impl Write,
+    request: u64,
+) -> Result<(), String> {
+    let (content, bitmaps) = session.content(request);
+    let branch = content.branch;
+    write_message(&mut *output, &WireEvent::Themed(content)).map_err(|error| error.to_string())?;
+
+    let mut budget = BITMAP_BYTES;
+    let mut icons = Vec::new();
+    for (row, bitmap) in bitmaps {
+        if let Some(bitmap) = copy_bitmap(bitmap, budget) {
+            budget -= bitmap.bgra.len();
+            icons.push(ThemedIcon { row, bitmap });
+        }
+    }
+    if !icons.is_empty() {
+        write_message(
+            &mut *output,
+            &WireEvent::ThemedIcons(ThemedIcons {
+                branch,
+                request,
+                icons,
+            }),
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn invoke(context: &IContextMenu, hwnd: HWND, ordinal: u32, position: POINT) -> Result<(), String> {
@@ -839,7 +1054,9 @@ mod tests {
     fn dynamic_submenu_populates_on_open_and_keeps_original_ordinal() {
         let root = Popup(unsafe { CreatePopupMenu() }.unwrap());
         let child = unsafe { CreatePopupMenu() }.unwrap();
+        let other = unsafe { CreatePopupMenu() }.unwrap();
         unsafe { AppendMenuW(root.0, MF_POPUP, child.0 as usize, w!("&Expand")) }.unwrap();
+        unsafe { AppendMenuW(root.0, MF_POPUP, other.0 as usize, w!("Other")) }.unwrap();
         let invoked = Arc::new(AtomicU32::new(u32::MAX));
         let handler: IContextMenu3 = DynamicMenu {
             child,
@@ -847,33 +1064,97 @@ mod tests {
         }
         .into();
         let context = handler.cast::<IContextMenu>().unwrap();
-        let mut session = Session {
-            root: root.0,
-            context: &context,
-            target: &WireTarget::Background(Vec::new()),
-            command_count: 4,
-            handlers: MenuHandlers {
+        let target = WireTarget::Background(Vec::new());
+        let mut session = Session::new(
+            root.0,
+            4,
+            &context,
+            &target,
+            MenuHandlers {
                 version3: Some(handler),
                 version2: None,
             },
-            branches: Vec::new(),
-            nodes: Vec::new(),
-            revision: 0,
-        };
-        let root_content = session.content();
+            true,
+        );
+        let (root_content, _) = session.content(0);
         assert_eq!(root_content.rows[0].kind, ThemedRowKind::Submenu(0));
         assert_eq!(unsafe { GetMenuItemCount(Some(child)) }, 0);
-        session.open(0).unwrap();
-        let nested = session.content();
+        session.open(0, 0).unwrap();
+        let (nested, _) = session.content(1);
         assert_ne!(nested.branch, root_content.branch);
+        assert_eq!(nested.request, 1);
+        assert_eq!(nested.ancestors, [root_content.branch]);
         assert_eq!(nested.title.as_deref(), Some("Expand"));
         assert_eq!(nested.rows[0].title, "Dynamic Action");
-        let Node::Command(command) = *session.node(0).unwrap() else {
+        let Node::Command(command) = session.node(1, 0).unwrap() else {
             panic!("expected a Windows command")
         };
         invoke(&context, HWND::default(), command, POINT::default()).unwrap();
         assert_eq!(invoked.load(Ordering::Relaxed), 3);
-        session.back();
-        assert!(session.content().title.is_none());
+        session.open(0, 1).unwrap();
+        let (sibling, _) = session.content(2);
+        assert_eq!(sibling.title.as_deref(), Some("Other"));
+        assert_eq!(sibling.ancestors, [root_content.branch]);
+        assert_ne!(sibling.branch, nested.branch);
+        assert!(session.branch_index(nested.branch).is_err());
+        session.truncate(1);
+        let (parent, _) = session.content(3);
+        assert_eq!(parent.branch, root_content.branch);
+        assert!(parent.title.is_none());
+        assert!(session.branch_index(sibling.branch).is_err());
+    }
+
+    #[test]
+    fn visible_rows_precede_their_bitmap_updates_on_the_wire() {
+        use windows::Win32::{
+            Graphics::Gdi::{CreateBitmap, DeleteObject},
+            UI::WindowsAndMessaging::SetMenuItemInfoW,
+        };
+
+        let root = Popup(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe { AppendMenuW(root.0, MF_STRING, FIRST_NATIVE_ID as usize, w!("Windows")) }.unwrap();
+        let pixels = [0xfff0b080_u32; 4];
+        let bitmap = unsafe { CreateBitmap(2, 2, 1, 32, Some(pixels.as_ptr().cast())) };
+        let mut item = menu_item(MIIM_BITMAP);
+        item.hbmpItem = bitmap;
+        unsafe { SetMenuItemInfoW(root.0, 0, true, &item) }.unwrap();
+        let handler: IContextMenu3 = DynamicMenu {
+            child: HMENU::default(),
+            invoked: Arc::new(AtomicU32::new(u32::MAX)),
+        }
+        .into();
+        let context = handler.cast::<IContextMenu>().unwrap();
+        let target = WireTarget::Background(Vec::new());
+        let mut session = Session::new(
+            root.0,
+            1,
+            &context,
+            &target,
+            MenuHandlers {
+                version3: None,
+                version2: None,
+            },
+            false,
+        );
+        let mut wire = Vec::new();
+        send_content(&mut session, &mut wire, 9).unwrap();
+        drop(session);
+        drop(root);
+        let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+
+        let mut wire = wire.as_slice();
+        let Some(WireEvent::Themed(rows)) = read_message(&mut wire).unwrap() else {
+            panic!("expected rows first");
+        };
+        assert_eq!(rows.rows.len(), 1);
+        assert!(rows.rows[0].bitmap.is_none());
+        let Some(WireEvent::ThemedIcons(icons)) = read_message(&mut wire).unwrap() else {
+            panic!("expected deferred bitmaps");
+        };
+        assert_eq!(icons.branch, rows.branch);
+        assert_eq!(icons.request, 9);
+        assert_eq!(icons.icons.len(), 1);
+        assert_eq!(icons.icons[0].row, 0);
+        assert_eq!(icons.icons[0].bitmap.bgra.len(), 16);
     }
 }

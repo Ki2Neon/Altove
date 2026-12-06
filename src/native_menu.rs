@@ -51,7 +51,7 @@ use crate::shell::{NativePidl, item_context_menu};
 mod icons;
 #[path = "native_menu/themed.rs"]
 mod themed;
-pub use themed::{ThemedAction, ThemedContent, ThemedRowKind};
+pub use themed::{ThemedAction, ThemedContent, ThemedIcons, ThemedRowKind};
 
 #[cfg(feature = "ui-test-visuals")]
 #[path = "native_menu/test_desktop.rs"]
@@ -71,12 +71,13 @@ pub struct MenuRequest {
     pub y: i32,
     pub target: MenuTarget,
     pub presentation: MenuPresentation,
+    pub extended: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum MenuPresentation {
     Classic { include_altove_items: bool },
-    Themed,
+    Themed { canonical_verbs: bool },
 }
 
 pub enum MenuTarget {
@@ -107,6 +108,8 @@ pub enum NativeOutcome {
     Invoked,
     AppAction(MenuAction),
     Themed(ThemedContent),
+    ThemedIcons(ThemedIcons),
+    ThemedRejected { request: u64, message: String },
 }
 
 pub struct MenuResult {
@@ -133,6 +136,7 @@ pub struct NativeMenu {
     requests: Sender<QueuedMenu>,
     queued: Option<Receiver<QueuedMenu>>,
     active: State,
+    changed: Sender<()>,
 }
 
 struct QueuedMenu {
@@ -145,6 +149,7 @@ pub fn start() -> (NativeMenu, Receiver<MenuResult>) {
     let (requests, request_rx) = flume::bounded::<QueuedMenu>(1);
     let queued = request_rx.clone();
     let (results, result_rx) = flume::bounded(8);
+    let (changed, changes) = flume::bounded(1);
     let active = State::default();
     let worker_state = active.clone();
     let broker = thread::Builder::new()
@@ -154,7 +159,7 @@ pub fn start() -> (NativeMenu, Receiver<MenuResult>) {
             let perf = env::var_os("ALTOVE_PERF").is_some();
             while let Ok(request) = request_rx.recv() {
                 let token = request.request.token;
-                let result = run_menu(request, &worker_state, &results, &helpers, perf);
+                let result = run_menu(request, &worker_state, &results, &helpers, &changes, perf);
                 let mut state = worker_state.lock().unwrap();
                 if state.as_ref().is_some_and(|menu| menu.token == token) {
                     *state = None;
@@ -169,6 +174,7 @@ pub fn start() -> (NativeMenu, Receiver<MenuResult>) {
             requests,
             queued,
             active,
+            changed,
         },
         result_rx,
     )
@@ -185,7 +191,7 @@ impl NativeMenu {
             let _ = queued.try_recv();
         }
         let token = request.token;
-        let (actions, themed) = if matches!(request.presentation, MenuPresentation::Themed) {
+        let (actions, themed) = if matches!(request.presentation, MenuPresentation::Themed { .. }) {
             let (sender, receiver) = flume::bounded(1);
             (Some(sender), Some(receiver))
         } else {
@@ -215,6 +221,7 @@ impl NativeMenu {
             return false;
         };
         menu.phase = Phase::Confirmed;
+        let _ = self.changed.try_send(());
         true
     }
 
@@ -225,6 +232,7 @@ impl NativeMenu {
             .is_some_and(|menu| menu.phase != Phase::Confirmed)
         {
             *active = None;
+            let _ = self.changed.try_send(());
         }
     }
 
@@ -252,6 +260,7 @@ struct WireRequest {
     y: i32,
     target: WireTarget,
     presentation: MenuPresentation,
+    extended: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -264,6 +273,7 @@ enum WireTarget {
 #[derive(Debug, Serialize, Deserialize)]
 enum WireEvent {
     Parked,
+    ContextBound,
     Prepared,
     Ready(isize),
     Choosing,
@@ -272,6 +282,8 @@ enum WireEvent {
     Invoked,
     AppAction(MenuAction),
     Themed(ThemedContent),
+    ThemedIcons(ThemedIcons),
+    ThemedRejected { request: u64, message: String },
     Failed(String),
 }
 
@@ -456,6 +468,7 @@ fn run_menu(
     state: &State,
     results: &Sender<MenuResult>,
     helpers: &HelperPool,
+    changes: &Receiver<()>,
     perf: bool,
 ) -> Result<NativeOutcome, String> {
     let QueuedMenu {
@@ -471,6 +484,7 @@ fn run_menu(
         x: request.x,
         y: request.y,
         presentation: request.presentation,
+        extended: request.extended,
         target: match request.target {
             MenuTarget::Paths(paths) => WireTarget::Paths(
                 paths
@@ -491,7 +505,15 @@ fn run_menu(
     }
     let mut popup_window = None;
     let result = if let Some(actions) = themed {
-        themed::wait(request.token, state, results, &mut helper, actions, timing)
+        themed::wait(
+            request.token,
+            state,
+            results,
+            &mut helper,
+            actions,
+            changes,
+            timing,
+        )
     } else {
         wait_for_menu(
             request.token,
@@ -540,6 +562,11 @@ fn wait_for_menu(
                     timing.sample("ole_ready");
                 }
             }
+            Ok(WireEvent::ContextBound) => {
+                if let Some(timing) = timing {
+                    timing.sample("context_bound");
+                }
+            }
             Ok(WireEvent::Prepared) => {
                 if let Some(timing) = timing {
                     timing.sample("prepared");
@@ -565,7 +592,11 @@ fn wait_for_menu(
             Ok(WireEvent::Dismissed) => return Ok(NativeOutcome::Dismissed),
             Ok(WireEvent::Invoked) => return Ok(NativeOutcome::Invoked),
             Ok(WireEvent::AppAction(action)) => return Ok(NativeOutcome::AppAction(action)),
-            Ok(WireEvent::Themed(_)) => return Err("Windows メニューの応答が無効".into()),
+            Ok(
+                WireEvent::Themed(_) | WireEvent::ThemedIcons(_) | WireEvent::ThemedRejected { .. },
+            ) => {
+                return Err("Windows メニューの応答が無効".into());
+            }
             Ok(WireEvent::Failed(error)) => return Err(error),
             Err(flume::RecvTimeoutError::Timeout) => {}
             Err(flume::RecvTimeoutError::Disconnected) => {
@@ -613,10 +644,14 @@ pub fn try_worker() -> bool {
         let request = read_message::<WireRequest>(&mut io::stdin().lock())
             .map_err(|error| error.to_string())?;
         match request {
-            Some(request) if matches!(request.presentation, MenuPresentation::Themed) => {
-                themed::worker(request, &mut output)
-            }
-            Some(request) => worker_menu(request, &mut io::stdin().lock(), &mut output),
+            Some(request) => match request.presentation {
+                MenuPresentation::Themed { canonical_verbs } => {
+                    themed::worker(request, canonical_verbs, &mut output)
+                }
+                MenuPresentation::Classic { .. } => {
+                    worker_menu(request, &mut io::stdin().lock(), &mut output)
+                }
+            },
             None => Ok(WireEvent::Dismissed),
         }
     })();
@@ -734,6 +769,9 @@ fn worker_menu(
     let mut bitmap_items = icons::BitmapItems::new(parent_window);
     let popup = Popup(unsafe { CreatePopupMenu() }.map_err(|error| error.to_string())?);
     let (menu, items) = create_menu(host.0, &request.target)?;
+    if env::var_os("ALTOVE_PERF").is_some() {
+        write_message(&mut *output, &WireEvent::ContextBound).map_err(|error| error.to_string())?;
+    }
     if matches!(
         request.presentation,
         MenuPresentation::Classic {
@@ -759,10 +797,7 @@ fn worker_menu(
             .map_err(|error| error.to_string())?;
     }
     let before = unsafe { GetMenuItemCount(Some(popup.0)) };
-    let mut flags = CMF_EXTENDEDVERBS;
-    if matches!(&request.target, WireTarget::Paths(paths) if paths.len() == 1) {
-        flags |= CMF_CANRENAME;
-    }
+    let flags = menu_flags(&request);
     let query = unsafe {
         menu.QueryContextMenu(
             popup.0,
@@ -895,6 +930,18 @@ fn command_verb(menu: &IContextMenu, ordinal: u32) -> Option<String> {
     String::from_utf8(verb.to_vec()).ok()
 }
 
+fn menu_flags(request: &WireRequest) -> u32 {
+    let mut flags = if request.extended {
+        CMF_EXTENDEDVERBS
+    } else {
+        0
+    };
+    if matches!(&request.target, WireTarget::Paths(paths) if paths.len() == 1) {
+        flags |= CMF_CANRENAME;
+    }
+    flags
+}
+
 fn command_action(target: &WireTarget, verb: Option<&str>) -> Option<MenuAction> {
     let verb = verb?.to_ascii_lowercase();
     match (target, verb.as_str()) {
@@ -957,6 +1004,7 @@ mod tests {
             requests,
             queued: Some(queued),
             active: active.clone(),
+            changed: flume::bounded(1).0,
         };
         assert!(!menu.confirm(3));
         menu.cancel();
@@ -1004,6 +1052,7 @@ mod tests {
             requests,
             queued: Some(queued),
             active: active.clone(),
+            changed: flume::bounded(1).0,
         };
         let action = ThemedAction::Invoke {
             branch: 2,
@@ -1025,6 +1074,7 @@ mod tests {
             requests,
             queued: Some(queued.clone()),
             active: State::default(),
+            changed: flume::bounded(1).0,
         };
         let request = |token, presentation| MenuRequest {
             token,
@@ -1033,8 +1083,15 @@ mod tests {
             y: 0,
             target: MenuTarget::Background(PathBuf::new()),
             presentation,
+            extended: false,
         };
-        menu.show(request(1, MenuPresentation::Themed)).unwrap();
+        menu.show(request(
+            1,
+            MenuPresentation::Themed {
+                canonical_verbs: false,
+            },
+        ))
+        .unwrap();
         menu.cancel();
         menu.show(request(
             2,
@@ -1044,6 +1101,25 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(queued.try_recv().unwrap().request.token, 2);
+    }
+
+    #[test]
+    fn only_an_extended_request_loads_extended_windows_verbs() {
+        let mut request = WireRequest {
+            owner: 0,
+            x: 0,
+            y: 0,
+            target: WireTarget::Paths(vec![vec![65]]),
+            presentation: MenuPresentation::Themed {
+                canonical_verbs: false,
+            },
+            extended: false,
+        };
+        assert_eq!(menu_flags(&request), CMF_CANRENAME);
+        request.extended = true;
+        assert_eq!(menu_flags(&request), CMF_CANRENAME | CMF_EXTENDEDVERBS);
+        request.target = WireTarget::Background(vec![65]);
+        assert_eq!(menu_flags(&request), CMF_EXTENDEDVERBS);
     }
 
     #[test]

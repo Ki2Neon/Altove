@@ -1,4 +1,9 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, Context, FontWeight, ObjectFit, Render, RenderImage,
@@ -21,13 +26,40 @@ use windows::Win32::{
 
 use crate::theme::{Role, color};
 
-use super::{Control, Explorer, icon, owner_hwnd};
+use super::{Control, Explorer, icon, owner_hwnd, screen_position};
 use crate::ui::icons::Icon;
 
 const COLUMN_WIDTH: f32 = 248.;
 const PADDING: f32 = 4.;
 const COLUMN_GAP: f32 = 4.;
 const SEPARATOR_HEIGHT: f32 = 9.;
+
+#[derive(Clone, Copy)]
+pub(super) enum Anchor {
+    Root(POINT),
+    Cascade(RECT),
+}
+
+pub(super) struct ShowOptions {
+    pub family: SharedString,
+    pub font: f32,
+    pub page: usize,
+    pub focused: Option<usize>,
+    pub timing: Option<(Instant, Option<WindowsPaint>)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WindowsPaint {
+    Preview,
+    Live,
+}
+
+#[derive(Default)]
+struct Painted {
+    first: Cell<bool>,
+    preview: Cell<bool>,
+    windows: Cell<bool>,
+}
 
 pub(super) enum EntryKind {
     Separator,
@@ -136,17 +168,33 @@ struct Model {
     width: f32,
     bounds: RECT,
     colors: Palette,
+    timing: Option<(Instant, Option<WindowsPaint>, Rc<Painted>)>,
+}
+
+struct Geometry {
+    fit: Fit,
+    width: f32,
+    row_height: f32,
+    bounds: RECT,
+    scale: f32,
 }
 
 impl Model {
     fn position(
         owner: &Window,
-        at: POINT,
+        anchor: Anchor,
         entries: &[Entry],
         font: f32,
         page: usize,
         focused: Option<usize>,
-    ) -> Option<(Fit, f32, f32, RECT)> {
+    ) -> Option<Geometry> {
+        let at = match anchor {
+            Anchor::Root(point) => point,
+            Anchor::Cascade(row) => POINT {
+                x: row.left + (row.right - row.left) / 2,
+                y: row.top + (row.bottom - row.top) / 2,
+            },
+        };
         // SAFETY: POINT is a physical screen coordinate and info lives for the call.
         let monitor = unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFO {
@@ -195,29 +243,49 @@ impl Model {
         let height = (items_height + page_height + 2. * PADDING + 2.) * scale;
         let width = (width.ceil() as i32).min(work.right - work.left);
         let height = (height.ceil() as i32).min(work.bottom - work.top);
-        let x = if at.x + width <= work.right {
-            at.x
-        } else {
-            at.x - width
-        }
-        .clamp(work.left, work.right - width);
-        let y = if at.y + height <= work.bottom {
-            at.y
-        } else {
-            at.y - height
-        }
-        .clamp(work.top, work.bottom - height);
-        Some((
+        Some(Geometry {
             fit,
-            column_width,
+            width: column_width,
             row_height,
-            RECT {
-                left: x,
-                top: y,
-                right: x + width,
-                bottom: y + height,
+            bounds: popup_bounds(work, anchor, width, height, scale),
+            scale,
+        })
+    }
+}
+
+fn popup_bounds(work: RECT, anchor: Anchor, width: i32, height: i32, scale: f32) -> RECT {
+    let (x, y) = match anchor {
+        Anchor::Root(at) => (
+            if at.x + width <= work.right {
+                at.x
+            } else {
+                at.x - width
             },
-        ))
+            if at.y + height <= work.bottom {
+                at.y
+            } else {
+                at.y - height
+            },
+        ),
+        Anchor::Cascade(row) => {
+            let right = work.right - row.right;
+            let left = row.left - work.left;
+            let overlap = (scale * 2.).round() as i32;
+            let x = if right >= width || (left < width && right >= left) {
+                row.right - overlap
+            } else {
+                row.left - width + overlap
+            };
+            (x, row.top - ((PADDING + 1.) * scale).round() as i32)
+        }
+    };
+    let left = x.clamp(work.left, work.right - width);
+    let top = y.clamp(work.top, work.bottom - height);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
     }
 }
 
@@ -225,6 +293,9 @@ struct State {
     window: Cell<Option<gpui::WindowHandle<MenuWindow>>>,
     hwnd: Cell<isize>,
     unavailable: Cell<bool>,
+    bounds: Cell<RECT>,
+    rows: RefCell<Vec<(usize, RECT)>>,
+    painted: Rc<Painted>,
 }
 
 impl Drop for State {
@@ -245,27 +316,73 @@ impl Host {
             window: Cell::new(None),
             hwnd: Cell::new(0),
             unavailable: Cell::new(false),
+            bounds: Cell::new(RECT::default()),
+            rows: RefCell::new(Vec::new()),
+            painted: Rc::new(Painted::default()),
         }))
+    }
+
+    pub(super) fn row_bounds(&self, index: usize) -> Option<RECT> {
+        self.0
+            .rows
+            .borrow()
+            .iter()
+            .find_map(|(row, bounds)| (*row == index).then_some(*bounds))
+    }
+
+    pub(super) fn bounds(&self) -> RECT {
+        self.0.bounds.get()
     }
 
     pub(super) fn show(
         &self,
         id: u64,
         owner: &Window,
-        position: POINT,
+        anchor: Anchor,
         entries: Vec<Entry>,
-        options: (SharedString, f32, usize, Option<usize>),
+        options: ShowOptions,
         cx: &mut Context<Explorer>,
     ) -> bool {
         if self.0.unavailable.get() {
             return false;
         }
-        let (family, font, page, focused) = options;
-        let Some((fit, width, row_height, bounds)) =
-            Model::position(owner, position, &entries, font, page, focused)
+        let ShowOptions {
+            family,
+            font,
+            page,
+            focused,
+            timing,
+        } = options;
+        let Some(Geometry {
+            fit,
+            width,
+            row_height,
+            bounds,
+            scale,
+        }) = Model::position(owner, anchor, &entries, font, page, focused)
         else {
             return false;
         };
+        self.0.bounds.set(bounds);
+        let mut rows = self.0.rows.borrow_mut();
+        rows.clear();
+        for (column, entries) in entries[fit.start..fit.end].chunks(fit.rows).enumerate() {
+            let mut y = PADDING + 1.;
+            let x = PADDING + 1. + (width + COLUMN_GAP) * column as f32;
+            for (index, entry) in entries.iter().enumerate() {
+                let bottom = y + entry.height(row_height);
+                rows.push((
+                    fit.start + column * fit.rows + index,
+                    RECT {
+                        left: bounds.left + (x * scale).round() as i32,
+                        top: bounds.top + (y * scale).round() as i32,
+                        right: bounds.left + ((x + width) * scale).round() as i32,
+                        bottom: bounds.top + (bottom * scale).round() as i32,
+                    },
+                ));
+                y = bottom;
+            }
+        }
         let model = Model {
             owner: owner.window_handle(),
             owner_hwnd: owner_hwnd(owner),
@@ -278,6 +395,7 @@ impl Host {
             row_height,
             bounds,
             colors: Palette::current(),
+            timing: timing.map(|(started, windows)| (started, windows, Rc::clone(&self.0.painted))),
         };
         let state = Rc::downgrade(&self.0);
         let owner_handle = model.owner;
@@ -385,23 +503,43 @@ unsafe extern "system" fn popup_frame(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
-fn owner_action(owner: AnyWindowHandle, id: u64, control: Control, app: &mut App) {
+fn owner_action(
+    owner: AnyWindowHandle,
+    id: u64,
+    row: Option<usize>,
+    control: Control,
+    app: &mut App,
+) {
     app.defer(move |app| {
         if let Some(owner) = owner.downcast::<Explorer>() {
             let _ = owner.update(app, |view, window, cx| {
-                view.popup_window_action(id, control, window, cx)
+                view.popup_window_action(id, row, control, window, cx)
             });
         }
     });
 }
 
 fn row(entry: &Entry, index: usize, m: &Model) -> AnyElement {
+    let owner = m.owner;
+    let id = m.id;
     let row = div()
+        .id(("outside-menu-row", index))
         .h(px(entry.height(m.row_height)))
         .flex()
         .flex_shrink_0()
         .items_center()
-        .px_2();
+        .px_2()
+        .on_mouse_move(move |event, window, app| {
+            if let Some(position) = screen_position(owner_hwnd(window), event.position, window) {
+                app.defer(move |app| {
+                    if let Some(owner) = owner.downcast::<Explorer>() {
+                        let _ = owner.update(app, |view, window, cx| {
+                            view.popup_window_hover(id, index, position, window, cx);
+                        });
+                    }
+                });
+            }
+        });
     let item = match &entry.kind {
         EntryKind::Separator => {
             return row
@@ -425,19 +563,16 @@ fn row(entry: &Entry, index: usize, m: &Model) -> AnyElement {
     };
     let bg = m.colors.hover;
     let mut row = row
-        .id(("outside-menu-row", index))
         .rounded_md()
         .gap_2()
         .text_color(fg)
         .when(item.focused, |row| row.bg(m.colors.selected));
     if item.enabled {
-        let owner = m.owner;
-        let id = m.id;
         let control = item.control.clone();
         row = row
             .cursor_pointer()
             .when(!item.focused, |row| row.hover(move |row| row.bg(bg)))
-            .on_click(move |_, _, app| owner_action(owner, id, control.clone(), app));
+            .on_click(move |_, _, app| owner_action(owner, id, Some(index), control.clone(), app));
     }
     if item.reserve_icon || item.bitmap.is_some() || item.icon.is_some() {
         row = row.child(
@@ -492,6 +627,23 @@ impl Render for MenuWindow {
                     }))
             });
         div()
+            .when_some(m.timing.clone(), |menu, (started, windows, painted)| {
+                let rows = m.entries.len();
+                menu.on_children_prepainted(move |_, _, _| {
+                    if !painted.first.replace(true) {
+                        super::super::perf_sample("menu_popup_paint", started, rows);
+                    }
+                    match windows {
+                        Some(WindowsPaint::Preview) if !painted.preview.replace(true) => {
+                            super::super::perf_sample("menu_windows_preview_paint", started, rows);
+                        }
+                        Some(WindowsPaint::Live) if !painted.windows.replace(true) => {
+                            super::super::perf_sample("menu_windows_paint", started, rows);
+                        }
+                        _ => {}
+                    }
+                })
+            })
             .size_full()
             .border_1()
             .border_color(m.colors.border)
@@ -526,6 +678,7 @@ impl Render for MenuWindow {
                                         owner_action(
                                             owner,
                                             id,
+                                            None,
                                             Control::MenuPage(fit.page - 1),
                                             app,
                                         )
@@ -544,6 +697,7 @@ impl Render for MenuWindow {
                                         owner_action(
                                             owner,
                                             id,
+                                            None,
                                             Control::MenuPage(fit.page + 1),
                                             app,
                                         )
@@ -557,7 +711,35 @@ impl Render for MenuWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::Fit;
+    use super::{Anchor, Fit, RECT, popup_bounds};
+
+    #[test]
+    fn cascade_flips_at_the_work_area_edge_and_clamps_vertically() {
+        let work = RECT {
+            left: -960,
+            top: 20,
+            right: 0,
+            bottom: 520,
+        };
+        let row = RECT {
+            left: -215,
+            top: 480,
+            right: -3,
+            bottom: 506,
+        };
+        let left = popup_bounds(work, Anchor::Cascade(row), 250, 200, 1.25);
+        assert_eq!(left.right, -212);
+        assert_eq!(left.bottom, 520);
+        let row = RECT {
+            left: -955,
+            top: 21,
+            right: -705,
+            bottom: 44,
+        };
+        let right = popup_bounds(work, Anchor::Cascade(row), 250, 200, 1.25);
+        assert_eq!(right.left, -708);
+        assert_eq!(right.top, 20);
+    }
 
     #[test]
     fn long_menus_use_columns_then_pages_without_losing_entries() {

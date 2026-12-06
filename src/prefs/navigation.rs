@@ -95,10 +95,54 @@ impl QuickAccess {
     }
 
     pub(crate) fn add_folder(&mut self, path: &Path) {
-        let path = StoredPath::from_path(path);
-        if path.path().is_absolute() && !self.entries.iter().any(|item| item.has_path(&path)) {
-            self.add(ShortcutKind::Folder { path });
+        self.insert_folder(path, ShortcutDrop::End);
+    }
+
+    pub(crate) fn can_insert(&self, drop: ShortcutDrop) -> bool {
+        match drop {
+            ShortcutDrop::End => true,
+            ShortcutDrop::Before(target) | ShortcutDrop::After(target) => {
+                find(&self.entries, target).is_some()
+            }
+            ShortcutDrop::Into(target) => find(&self.entries, target)
+                .is_some_and(|item| matches!(item.kind, ShortcutKind::Group { .. })),
         }
+    }
+
+    pub(crate) fn insert_folder(&mut self, path: &Path, drop: ShortcutDrop) -> Option<u64> {
+        let path = StoredPath::from_path(path);
+        if !path.path().is_absolute()
+            || self.entries.iter().any(|item| item.has_path(&path))
+            || !self.can_insert(drop)
+        {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let item = Shortcut {
+            id,
+            kind: ShortcutKind::Folder { path },
+        };
+        match drop {
+            ShortcutDrop::End => self.entries.push(item),
+            ShortcutDrop::Before(target) | ShortcutDrop::After(target) => {
+                let (entries, index) = find_parent(&mut self.entries, target)
+                    .expect("validated insertion target exists");
+                entries.insert(
+                    index + usize::from(matches!(drop, ShortcutDrop::After(_))),
+                    item,
+                );
+            }
+            ShortcutDrop::Into(target) => {
+                let (entries, index) = find_parent(&mut self.entries, target)
+                    .expect("validated insertion group exists");
+                let ShortcutKind::Group { children, .. } = &mut entries[index].kind else {
+                    unreachable!("validated insertion target is a group");
+                };
+                children.push(item);
+            }
+        }
+        Some(id)
     }
 
     pub(crate) fn remove(&mut self, id: u64) {
@@ -245,6 +289,44 @@ fn find_parent(entries: &mut Vec<Shortcut>, id: u64) -> Option<(&mut Vec<Shortcu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_pins_use_group_and_row_boundaries_without_duplicate_ids() {
+        let mut tree = QuickAccess {
+            entries: vec![],
+            next_id: 1,
+        };
+        tree.add(ShortcutKind::Group {
+            name: "group".into(),
+            children: vec![],
+        });
+        let folder = Path::new(r"C:\folder");
+        let before = Path::new(r"C:\before");
+        let after = Path::new(r"C:\after");
+        let last = Path::new(r"C:\last");
+        assert_eq!(tree.insert_folder(folder, ShortcutDrop::Into(1)), Some(2));
+        assert_eq!(tree.insert_folder(folder, ShortcutDrop::End), None);
+        assert_eq!(tree.insert_folder(after, ShortcutDrop::Into(2)), None);
+        assert_eq!(tree.insert_folder(after, ShortcutDrop::After(99)), None);
+        assert_eq!(
+            tree.insert_folder(Path::new("relative"), ShortcutDrop::End),
+            None
+        );
+        assert_eq!(tree.insert_folder(before, ShortcutDrop::Before(2)), Some(3));
+        assert_eq!(tree.insert_folder(after, ShortcutDrop::After(2)), Some(4));
+        assert_eq!(tree.insert_folder(last, ShortcutDrop::End), Some(5));
+        assert_eq!(
+            tree.entries.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [1, 5]
+        );
+        let ShortcutKind::Group { children, .. } = &tree.entries[0].kind else {
+            panic!("expected group")
+        };
+        assert_eq!(
+            children.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [3, 2, 4]
+        );
+    }
 
     #[test]
     fn moves_across_levels_without_allowing_cycles() {

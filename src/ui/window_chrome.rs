@@ -1,30 +1,39 @@
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use gpui::{Bounds, Pixels, ScrollHandle, Window, point, px};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
         MonitorFromPoint, MonitorFromWindow, ScreenToClient,
     },
-    System::SystemServices::{MK_LBUTTON, MK_RBUTTON},
+    System::SystemServices::{MK_LBUTTON, MK_RBUTTON, SS_BLACKRECT, SS_CENTER, SS_CENTERIMAGE},
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            DefWindowProcW, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
-            HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT,
-            HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsZoomed, SM_CXDRAG, SM_CYDRAG, SM_CYFRAME,
-            SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos,
-            ShowWindow, WINDOWPLACEMENT, WM_CANCELMODE, WM_CAPTURECHANGED, WM_KEYDOWN,
-            WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
-            WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect,
+            HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
+            HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsZoomed,
+            LWA_ALPHA, SM_CXDRAG, SM_CYDRAG, SM_CYFRAME, SW_RESTORE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
+            SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_STYLE, WINDOWPLACEMENT,
+            WM_CANCELMODE, WM_CAPTURECHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+            WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
 
-use super::{Settings, owner_hwnd, tab_drop::window_at_tab_release, views::TAB_ROW_HEIGHT};
+use windows::core::{PCWSTR, w};
+
+use super::{
+    Settings, navigation::QuickAccessGeometry, owner_hwnd, tab_drop::window_at_tab_release,
+    views::TAB_ROW_HEIGHT,
+};
+use crate::prefs::ShortcutDrop;
 
 thread_local! {
     static WINDOWS: RefCell<HashMap<isize, Chrome>> = RefCell::new(HashMap::new());
@@ -39,7 +48,9 @@ struct Chrome {
     tab_buttons: [Bounds<Pixels>; 2],
     caption_buttons: Option<Bounds<Pixels>>,
     sole_tab: Option<u64>,
+    sole_tab_pinnable: bool,
     sole_tab_close: Bounds<Pixels>,
+    quick_access: Option<QuickAccessGeometry>,
     tab_move: Option<TabMove>,
     tab_releases: flume::Sender<TabRelease>,
     right_drag: Option<RightDrag>,
@@ -49,9 +60,11 @@ pub(super) struct TabRelease {
     pub(super) tab: u64,
     pub(super) position: POINT,
     pub(super) target: isize,
+    pub(super) original_drop: Option<ShortcutDrop>,
+    pub(super) original: WINDOWPLACEMENT,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct TabMove {
     tab: u64,
     down_flags: WPARAM,
@@ -61,6 +74,87 @@ struct TabMove {
     original: WINDOWPLACEMENT,
     threshold: POINT,
     moving: bool,
+    quick_access: Option<Rc<OriginalQuickAccess>>,
+    guide: HWND,
+    marker: HWND,
+    marked_drop: Option<ShortcutDrop>,
+}
+
+#[derive(Clone)]
+struct OriginalQuickAccess {
+    geometry: QuickAccessGeometry,
+    origin: POINT,
+    scale: f32,
+}
+
+impl OriginalQuickAccess {
+    fn point(&self, pointer: POINT) -> gpui::Point<Pixels> {
+        point(
+            px((pointer.x - self.origin.x) as f32 / self.scale),
+            px((pointer.y - self.origin.y) as f32 / self.scale),
+        )
+    }
+
+    fn target(&self, pointer: POINT) -> Option<ShortcutDrop> {
+        self.geometry.target(self.point(pointer))
+    }
+
+    fn create_guide(&self) -> HWND {
+        self.create_layer(
+            self.geometry.bounds,
+            w!("クイックアクセスに追加"),
+            WINDOW_STYLE(SS_CENTER.0 | SS_CENTERIMAGE.0),
+            192,
+        )
+    }
+
+    fn create_marker(&self, drop: ShortcutDrop) -> HWND {
+        self.geometry
+            .marker(drop)
+            .map_or(HWND::default(), |bounds| {
+                self.create_layer(bounds, w!(""), WINDOW_STYLE(SS_BLACKRECT.0), 135)
+            })
+    }
+
+    fn create_layer(
+        &self,
+        bounds: Bounds<Pixels>,
+        label: PCWSTR,
+        style: WINDOW_STYLE,
+        opacity: u8,
+    ) -> HWND {
+        let physical = |value: Pixels| (f32::from(value) * self.scale).round() as i32;
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+                w!("STATIC"),
+                label,
+                WS_POPUP | style,
+                self.origin.x + physical(bounds.left()),
+                self.origin.y + physical(bounds.top()),
+                physical(bounds.size.width),
+                physical(bounds.size.height),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let Ok(window) = window else {
+            return HWND::default();
+        };
+        if unsafe { SetLayeredWindowAttributes(window, COLORREF(0), opacity, LWA_ALPHA) }.is_ok() {
+            let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+            window
+        } else {
+            let _ = unsafe { DestroyWindow(window) };
+            HWND::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -89,7 +183,9 @@ pub(super) fn install(window: &Window, settings: Settings) -> flume::Receiver<Ta
                     tab_buttons: [Bounds::default(); 2],
                     caption_buttons: None,
                     sole_tab: None,
+                    sole_tab_pinnable: false,
                     sole_tab_close: Bounds::default(),
+                    quick_access: None,
                     tab_move: None,
                     tab_releases,
                     right_drag: None,
@@ -109,6 +205,7 @@ pub(super) fn tab_controls(
     scroll: &ScrollHandle,
     tab_count: usize,
     sole_tab: Option<u64>,
+    sole_tab_pinnable: bool,
     window: &Window,
 ) {
     if let [strip, new_tab, merge, ..] = bounds {
@@ -116,6 +213,7 @@ pub(super) fn tab_controls(
             chrome.tab_strip = *strip;
             chrome.tab_buttons = [*new_tab, *merge];
             chrome.sole_tab = sole_tab;
+            chrome.sole_tab_pinnable = sole_tab_pinnable;
             chrome.tabs.clear();
             let offset = scroll.offset();
             chrome.tabs.extend((0..tab_count).filter_map(|index| {
@@ -125,6 +223,35 @@ pub(super) fn tab_controls(
             }));
         });
     }
+}
+
+pub(super) fn set_quick_access_geometry(window: &Window, geometry: Option<QuickAccessGeometry>) {
+    with_chrome(HWND(owner_hwnd(window) as *mut _), |chrome| {
+        chrome.quick_access = geometry.filter(|bounds| {
+            bounds.bounds.size.width > px(0.) && bounds.bounds.size.height > px(0.)
+        });
+    });
+}
+
+pub(super) fn quick_access_target(window: &Window, mut screen: POINT) -> Option<ShortcutDrop> {
+    let hwnd = HWND(owner_hwnd(window) as *mut _);
+    if !unsafe { ScreenToClient(hwnd, &mut screen) }.as_bool() {
+        return None;
+    }
+    let scale = window.scale_factor();
+    let pointer = point(px(screen.x as f32 / scale), px(screen.y as f32 / scale));
+    with_chrome(hwnd, |chrome| {
+        chrome
+            .quick_access
+            .as_ref()
+            .and_then(|bounds| bounds.target(pointer))
+    })
+    .flatten()
+}
+
+pub(super) fn restore_tab_origin(window: &Window, placement: &WINDOWPLACEMENT) {
+    let hwnd = HWND(owner_hwnd(window) as *mut _);
+    let _ = unsafe { SetWindowPlacement(hwnd, placement) };
 }
 
 pub(super) fn sole_tab_control(
@@ -224,13 +351,19 @@ unsafe extern "system" fn subclass(
                 let mut position = message_point(lparam);
                 if drag.moving {
                     if unsafe { ClientToScreen(hwnd, &mut position) }.as_bool() {
+                        let original_drop = drag
+                            .quick_access
+                            .as_ref()
+                            .and_then(|region| region.target(position));
                         let target = window_at_tab_release(position, hwnd);
-                        if target != 0 {
+                        if target != 0 || original_drop.is_some() {
                             with_chrome(hwnd, |chrome| {
                                 let _ = chrome.tab_releases.try_send(TabRelease {
                                     tab: drag.tab,
                                     position,
                                     target,
+                                    original_drop,
+                                    original: drag.original,
                                 });
                             });
                         }
@@ -244,6 +377,7 @@ unsafe extern "system" fn subclass(
             }
         }
         WM_NCDESTROY => {
+            take_tab_move(hwnd);
             WINDOWS.with_borrow_mut(|windows| windows.remove(&(hwnd.0 as isize)));
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) };
         }
@@ -288,7 +422,19 @@ fn begin_sole_tab(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
     if unsafe { GetCapture() } != hwnd {
         return false;
     }
+    let mut origin = POINT::default();
+    let has_origin = unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool();
     with_chrome(hwnd, |chrome| {
+        let quick_access = (has_origin && chrome.sole_tab_pinnable)
+            .then(|| chrome.quick_access.clone())
+            .flatten()
+            .map(|geometry| {
+                Rc::new(OriginalQuickAccess {
+                    geometry,
+                    origin,
+                    scale: 1. / scale,
+                })
+            });
         chrome.tab_move = Some(TabMove {
             tab,
             down_flags: wparam,
@@ -298,13 +444,17 @@ fn begin_sole_tab(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
             original,
             threshold: drag_threshold(dpi),
             moving: false,
+            quick_access,
+            guide: HWND::default(),
+            marker: HWND::default(),
+            marked_drop: None,
         });
     })
     .is_some()
 }
 
 fn move_sole_tab(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
-    let Some(mut drag) = with_chrome(hwnd, |chrome| chrome.tab_move).flatten() else {
+    let Some(mut drag) = with_chrome(hwnd, |chrome| chrome.tab_move.clone()).flatten() else {
         return false;
     };
     if wparam.0 & MK_LBUTTON.0 as usize == 0 {
@@ -315,21 +465,42 @@ fn move_sole_tab(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
     if !unsafe { ClientToScreen(hwnd, &mut pointer) }.as_bool() {
         return true;
     }
-    if !drag.moving {
+    let started = !drag.moving;
+    if started {
         if !crossed_threshold(drag.start, pointer, drag.threshold) {
             return true;
         }
         drag.moving = true;
         restore_drag_origin(hwnd, &mut drag.start, &mut drag.bounds);
+        if let Some(region) = &drag.quick_access {
+            drag.guide = region.create_guide();
+        }
+    }
+    let target = drag
+        .quick_access
+        .as_ref()
+        .and_then(|region| region.target(pointer));
+    if started || drag.marked_drop != target {
+        destroy_tab_guide(drag.marker);
+        drag.marker = target
+            .and_then(|drop| {
+                drag.quick_access
+                    .as_ref()
+                    .map(|region| region.create_marker(drop))
+            })
+            .unwrap_or_default();
+        drag.marked_drop = target;
         let active = with_chrome(hwnd, |chrome| {
             if chrome.tab_move.is_some() {
-                chrome.tab_move = Some(drag);
+                chrome.tab_move = Some(drag.clone());
                 true
             } else {
                 false
             }
         });
         if active != Some(true) {
+            destroy_tab_guide(drag.guide);
+            destroy_tab_guide(drag.marker);
             return true;
         }
     }
@@ -338,7 +509,16 @@ fn move_sole_tab(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
 }
 
 fn take_tab_move(hwnd: HWND) -> Option<TabMove> {
-    with_chrome(hwnd, |chrome| chrome.tab_move.take()).flatten()
+    let drag = with_chrome(hwnd, |chrome| chrome.tab_move.take()).flatten()?;
+    destroy_tab_guide(drag.marker);
+    destroy_tab_guide(drag.guide);
+    Some(drag)
+}
+
+fn destroy_tab_guide(guide: HWND) {
+    if !guide.is_invalid() {
+        let _ = unsafe { DestroyWindow(guide) };
+    }
 }
 
 fn cancel_tab_move(hwnd: HWND) -> bool {

@@ -39,7 +39,7 @@ use crate::{
     search::{self, Search},
     shell::{self, Shell},
 };
-use controls::{MenuEditor, MenuFallback, Popup, SettingsPanel};
+use controls::{MenuEditor, MenuFallback, Popup, SettingsPanel, ShellPreview};
 use model::{Item, ItemId, Items, Location};
 use navigation::NavigationPanel;
 use views::{AssetCache, Panes};
@@ -485,6 +485,7 @@ enum NameEdit {
 struct TabDrag {
     window: AnyWindowHandle,
     tab: u64,
+    pinnable: bool,
 }
 
 pub struct Explorer {
@@ -516,6 +517,7 @@ pub struct Explorer {
     panes: Panes,
     navigation: NavigationPanel,
     popup: Option<Popup>,
+    shell_preview: Option<ShellPreview>,
     active_menu: Option<(u64, RequestKey, MenuFallback)>,
     collapsed: HashSet<String>,
     address_edit: bool,
@@ -629,6 +631,7 @@ impl Explorer {
             panes: Panes::default(),
             navigation,
             popup: None,
+            shell_preview: None,
             active_menu: None,
             collapsed: HashSet::new(),
             address_edit: false,

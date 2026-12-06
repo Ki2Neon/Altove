@@ -7,8 +7,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, Div, ElementId, Entity, MouseButton, MouseDownEvent, PathPromptOptions,
-    Render, RenderImage, Stateful, Window, div, img, prelude::*, px,
+    AnyElement, Bounds, Context, Div, ElementId, Entity, ExternalPaths, MouseButton,
+    MouseDownEvent, PathPromptOptions, Pixels, Point, Render, RenderImage, Stateful, Window, div,
+    img, point, prelude::*, px, size,
 };
 
 use crate::{
@@ -19,9 +20,12 @@ use crate::{
 };
 
 use super::{
-    Explorer, Item, Location,
+    Explorer, Item, Location, TabDrag,
     icons::{Icon, icon},
     scrolling::{WheelState, scrollbars},
+    tab_drop,
+    views::FileDrag,
+    window_chrome,
 };
 
 pub(super) struct NavigationPanel {
@@ -51,6 +55,64 @@ impl NavigationPanel {
 
 #[derive(Clone, Copy)]
 struct ShortcutDrag(u64);
+
+#[derive(Clone)]
+pub(super) struct QuickAccessGeometry {
+    pub(super) bounds: Bounds<Pixels>,
+    rows: Vec<(Bounds<Pixels>, DropRow)>,
+}
+
+#[derive(Clone, Copy)]
+struct DropRow {
+    id: u64,
+    group: bool,
+    edge: Pixels,
+    indent: Pixels,
+}
+
+impl QuickAccessGeometry {
+    pub(super) fn target(&self, pointer: Point<Pixels>) -> Option<ShortcutDrop> {
+        if !self.bounds.contains(&pointer) {
+            return None;
+        }
+        for (bounds, row) in &self.rows {
+            if !bounds.contains(&pointer) {
+                continue;
+            }
+            let on_insertion_line = pointer.x >= bounds.left() + row.indent;
+            if on_insertion_line && pointer.y < bounds.top() + row.edge {
+                return Some(ShortcutDrop::Before(row.id));
+            }
+            if on_insertion_line && pointer.y >= bounds.bottom() - row.edge {
+                return Some(ShortcutDrop::After(row.id));
+            }
+            if row.group {
+                return Some(ShortcutDrop::Into(row.id));
+            }
+            break;
+        }
+        Some(ShortcutDrop::End)
+    }
+
+    pub(super) fn marker(&self, target: ShortcutDrop) -> Option<Bounds<Pixels>> {
+        let id = match target {
+            ShortcutDrop::Before(id) | ShortcutDrop::After(id) | ShortcutDrop::Into(id) => id,
+            ShortcutDrop::End => return None,
+        };
+        let (bounds, row) = self.rows.iter().find(|(_, row)| row.id == id)?;
+        let line = |y| Bounds {
+            origin: point(bounds.left() + row.indent, y),
+            size: size(bounds.size.width - row.indent, px(3.)),
+        };
+        let marker = match target {
+            ShortcutDrop::Before(_) => line(bounds.top()),
+            ShortcutDrop::After(_) => line(bounds.bottom() - px(3.)),
+            _ => *bounds,
+        }
+        .intersect(&self.bounds);
+        (marker.size.height > px(0.) && marker.size.width > px(0.)).then_some(marker)
+    }
+}
 
 struct NavigationLabel(String);
 
@@ -193,12 +255,97 @@ impl Explorer {
     }
 
     pub(super) fn add_quick_access(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.quick_access_id(path).is_none() {
-            self.change_preferences(
-                |prefs| prefs.edit_quick_access(|access| access.add_folder(path)),
-                cx,
-            );
+        self.add_quick_access_paths(&[path.to_path_buf()], ShortcutDrop::End, cx);
+    }
+
+    fn add_quick_access_paths(
+        &mut self,
+        paths: &[PathBuf],
+        mut drop: ShortcutDrop,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.settings.0.0.borrow().quick_access().can_insert(drop) {
+            return false;
         }
+        let paths: Vec<_> = paths
+            .iter()
+            .filter(|path| path.is_absolute() && self.quick_access_id(path).is_none())
+            .collect();
+        if paths.is_empty() {
+            return false;
+        }
+        if let ShortcutDrop::Into(group) = drop {
+            self.navigation.collapsed.remove(&group);
+        }
+        let mut changed = false;
+        self.change_preferences(
+            |prefs| {
+                prefs.edit_quick_access(|access| {
+                    for path in paths {
+                        if let Some(id) = access.insert_folder(path, drop) {
+                            changed = true;
+                            if matches!(drop, ShortcutDrop::After(_)) {
+                                drop = ShortcutDrop::After(id);
+                            }
+                        }
+                    }
+                });
+            },
+            cx,
+        );
+        changed
+    }
+
+    pub(super) fn pin_tab(
+        &mut self,
+        drag: TabDrag,
+        drop: ShortcutDrop,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        tab_drop::forget_tab_drag(drag, cx);
+        if !drag.pinnable {
+            return false;
+        }
+        let find_folder = |explorer: &Explorer| {
+            explorer
+                .find_tab(drag.tab)
+                .and_then(|index| explorer.tabs[index].folder_for_operation())
+                .map(Path::to_path_buf)
+        };
+        let path = if drag.window == window.window_handle() {
+            find_folder(self)
+        } else {
+            drag.window.downcast::<Self>().and_then(|source| {
+                source
+                    .update(cx, |explorer, _, _| find_folder(explorer))
+                    .ok()
+                    .flatten()
+            })
+        };
+        path.is_some_and(|path| self.add_quick_access_paths(&[path], drop, cx))
+    }
+
+    fn pin_external_folders(
+        &mut self,
+        paths: Vec<PathBuf>,
+        drop: ShortcutDrop,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = cx.background_executor().spawn(async move {
+            paths
+                .into_iter()
+                .filter(|path| path.is_dir())
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let paths = result.await;
+            let _ = view.update_in(cx, |this, _, cx| {
+                this.add_quick_access_paths(&paths, drop, cx);
+            });
+        })
+        .detach();
     }
 
     fn pick_navigation_folder(&self, window: &Window, cx: &mut Context<Self>) {
@@ -386,10 +533,10 @@ impl Explorer {
                 });
             if let ShortcutKind::Group { children, .. } = &item.kind {
                 let row = drop_target(row, ShortcutDrop::Into(id), cx);
-                rows.push(shortcut_drop_row(row, id, depth, px(5.), cx));
+                rows.push(shortcut_drop_row(row, id, depth, px(5.), false, cx));
                 rows.extend(self.navigation_settings_rows(children, depth + 1, cx));
             } else {
-                rows.push(shortcut_drop_row(row, id, depth, px(5.), cx));
+                rows.push(shortcut_drop_row(row, id, depth, px(5.), false, cx));
             }
         }
         rows
@@ -438,17 +585,52 @@ impl Explorer {
         }
         let edit = nav_action("quick-edit", "クイックアクセスを編集", Icon::Settings)
             .on_click(cx.listener(|this, _, window, cx| this.open_navigation_settings(window, cx)));
+        let rows = self.navigation_rows(&items, 0, cx);
+        let geometry_rows = rows.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+        let viewport = self.sidebar_scroll.clone();
+        let allow_pin = !self.modal_settings;
+        let quick_access =
+            div()
+                .on_children_prepainted(move |bounds, window, _| {
+                    let geometry = bounds.first().zip(bounds.last()).filter(|_| allow_pin).map(
+                        |(first, last)| {
+                            let bounds_visible = first.union(last).intersect(&viewport.bounds());
+                            let rows = bounds
+                                .iter()
+                                .skip(1)
+                                .copied()
+                                .zip(geometry_rows.iter().copied())
+                                .collect();
+                            QuickAccessGeometry {
+                                bounds: bounds_visible,
+                                rows,
+                            }
+                        },
+                    );
+                    window_chrome::set_quick_access_geometry(window, geometry);
+                })
+                .id("quick-access-drops")
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_label("クイックアクセス").flex_1())
+                        .child(edit),
+                )
+                .children(rows.into_iter().map(|(_, element)| element))
+                .child(drop_end("quick-end", cx));
         panel = panel
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(section_label("クイックアクセス").flex_1())
-                    .child(edit),
-            )
-            .children(self.navigation_rows(&items, 0, cx))
-            .child(drop_end("quick-end", cx))
+            .child(pin_drop_target(
+                quick_access,
+                ShortcutDrop::End,
+                Role::Hover,
+                cx,
+            ))
             .child(section_label("デバイス"));
         for device in devices::snapshot().iter() {
             if let Some(location) = Item::Shell(device).location() {
@@ -485,7 +667,7 @@ impl Explorer {
         items: &[Shortcut],
         depth: usize,
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> Vec<(DropRow, AnyElement)> {
         let mut rows = Vec::new();
         for item in items {
             let id = item.id;
@@ -550,14 +732,31 @@ impl Explorer {
                         }
                         cx.notify();
                     }));
-                let row = drop_target(row, ShortcutDrop::Into(id), cx);
-                rows.push(shortcut_drop_row(row, id, current_depth, px(5.), cx));
+                let into = ShortcutDrop::Into(id);
+                let row = pin_drop_target(drop_target(row, into, cx), into, Role::Accent, cx);
+                rows.push((
+                    DropRow {
+                        id,
+                        group: true,
+                        edge: px(5.),
+                        indent: indent(current_depth),
+                    },
+                    shortcut_drop_row(row, id, current_depth, px(5.), true, cx),
+                ));
                 if expanded {
                     rows.extend(self.navigation_rows(children, depth + 1, cx));
                 }
             } else {
                 let edge = if separator { px(2.) } else { px(5.) };
-                rows.push(shortcut_drop_row(row, id, current_depth, edge, cx));
+                rows.push((
+                    DropRow {
+                        id,
+                        group: false,
+                        edge,
+                        indent: indent(current_depth),
+                    },
+                    shortcut_drop_row(row, id, current_depth, edge, true, cx),
+                ));
             }
         }
         rows
@@ -703,10 +902,11 @@ fn shortcut_drop_row(
     id: u64,
     depth: usize,
     edge: gpui::Pixels,
+    sidebar: bool,
     cx: &Context<Explorer>,
 ) -> AnyElement {
     let insertion = |label, target, top| {
-        drop_target(
+        let element = drop_target(
             div()
                 .id((label, id as usize))
                 .absolute()
@@ -717,7 +917,12 @@ fn shortcut_drop_row(
                 .when(!top, |line| line.bottom_0()),
             target,
             cx,
-        )
+        );
+        if sidebar {
+            pin_drop_target(element, target, Role::Accent, cx)
+        } else {
+            element
+        }
     };
     div()
         .relative()
@@ -744,7 +949,7 @@ fn drop_target(
     let target = cx.entity();
     element
         .can_drop(move |drag, _, app| {
-            drag.downcast_ref::<ShortcutDrag>().is_some_and(|drag| {
+            drag.downcast_ref::<ShortcutDrag>().is_none_or(|drag| {
                 target
                     .read(app)
                     .settings
@@ -759,4 +964,75 @@ fn drop_target(
         .on_drop(cx.listener(move |this, drag: &ShortcutDrag, _, cx| {
             this.accept_navigation_drop(drag.0, drop, cx);
         }))
+}
+
+fn pin_drop_target(
+    element: Stateful<Div>,
+    drop: ShortcutDrop,
+    highlight: Role,
+    cx: &Context<Explorer>,
+) -> Stateful<Div> {
+    element
+        .drag_over::<TabDrag>(move |style, drag, _, _| {
+            if drag.pinnable {
+                style.bg(color(highlight))
+            } else {
+                style
+            }
+        })
+        .drag_over::<FileDrag>(move |style, drag, _, _| {
+            if drag.folders().is_empty() {
+                style
+            } else {
+                style.bg(color(highlight))
+            }
+        })
+        .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(color(highlight)))
+        .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| {
+            this.pin_tab(*drag, drop, window, cx);
+        }))
+        .on_drop(cx.listener(move |this, drag: &FileDrag, _, cx| {
+            this.add_quick_access_paths(drag.folders(), drop, cx);
+        }))
+        .on_drop(cx.listener(move |this, drag: &ExternalPaths, window, cx| {
+            this.pin_external_folders(drag.paths().to_vec(), drop, window, cx);
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_tab_pin_uses_visible_row_edges_and_group_body() {
+        let geometry = QuickAccessGeometry {
+            bounds: Bounds {
+                origin: point(px(8.), px(10.)),
+                size: size(px(120.), px(60.)),
+            },
+            rows: vec![(
+                Bounds {
+                    origin: point(px(8.), px(20.)),
+                    size: size(px(120.), px(28.)),
+                },
+                DropRow {
+                    id: 7,
+                    group: true,
+                    edge: px(5.),
+                    indent: px(16.),
+                },
+            )],
+        };
+        let target = |x, y| geometry.target(point(px(x), px(y)));
+        assert_eq!(target(60., 9.), None);
+        assert_eq!(target(60., 12.), Some(ShortcutDrop::End));
+        assert_eq!(target(24., 24.), Some(ShortcutDrop::Before(7)));
+        assert_eq!(target(23., 24.), Some(ShortcutDrop::Into(7)));
+        assert_eq!(target(60., 25.), Some(ShortcutDrop::Into(7)));
+        assert_eq!(target(60., 43.), Some(ShortcutDrop::After(7)));
+        assert_eq!(
+            geometry.marker(ShortcutDrop::Before(7)).unwrap().left(),
+            px(24.)
+        );
+    }
 }

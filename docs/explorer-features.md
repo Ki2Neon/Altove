@@ -17,6 +17,7 @@ Windows 11 のデスクトップ版エクスプローラーを基準に、Altove
 - [ ] タブを複製する。対応ビルドではタブを別ウィンドウへ分離・移動する。
 - [x] フォルダーを中クリックしてバックグラウンドタブで開く。タブを中クリックして閉じる。
 - [x] 単独タブのドラッグでウィンドウを移動する。複数タブからドラッグして分離し、別ウィンドウのタブ行にドロップして統合する。
+- [x] 複数タブのウィンドウで、元ウィンドウの一覧にタブをドロップして分離する。
 - [ ] 設定が有効な場合、再サインイン時に前回のフォルダーウィンドウとタブを復元する。
 
 起動先は Explorer の設定、タブの復元は Windows の更新とサインイン設定に依存する。[エクスプローラーの設定](https://learn.microsoft.com/en-us/windows/apps/develop/settings/settings-common#file-explorer-classic) · [ショートカット](https://support.microsoft.com/en-us/accessibility/windows/keyboard-shortcuts-in-windows) · [タブの分離と移動](https://support.microsoft.com/en-us/servicing/os/windows-11/2023/10/october-31-2023-kb5031455-os-builds-22621-2506-and-22631-2506-preview) · [タブの複製](https://support.microsoft.com/en-gb/servicing/os/windows-11/2024/07/july-25-2024-kb5040527-os-builds-22621-3958-and-22631-3958-preview) · [タブの復元](https://support.microsoft.com/en-us/servicing/os/windows-11/2025/01/january-28-2025-kb5050094-os-build-26100-3037-preview)
@@ -39,6 +40,7 @@ Windows 11 のデスクトップ版エクスプローラーを基準に、Altove
 ### 左ペインとホーム
 
 - [x] クイックアクセスのグループを開閉し、入れ子のショートカットからフォルダーへ移動する。
+- [x] Altove のフォルダーとタブを右クリックまたはドラッグしてクイックアクセスに登録する。ファイルは登録対象から外す。
 - [x] ナビゲーションと一覧、一覧と右ペイン、詳細とプレビューの境界をドラッグし、寸法を保存する。
 - [ ] ナビゲーションペインを表示・非表示にし、ツリーの枝を展開・折りたたみする。
 - [ ] 現在地に対応するツリー項目を選択し、設定により現在のフォルダーまで展開する。
@@ -89,6 +91,7 @@ Windows 11 のデスクトップ版エクスプローラーを基準に、Altove
 
 - [x] 「Altove＋Windows」で Windows のクラシック項目をテーマ連動メニューに取り込み、Esc で閉じる。
 - [x] Windows の項目だけをテーマ連動の右クリックメニューとして表示する。アイコンがない項目もアイコンがある項目とラベルの左端を揃える。
+- [x] ホバーで親の横にサブメニューを開き、マウスと矢印キーで親子の間を移動する。
 - [ ] クリック、矢印キー、先頭文字の入力で項目に移動・選択する。`Home`・`End` で一覧の先頭・末尾へ移動する。
 - [ ] `Ctrl+クリック` や `Ctrl+矢印` と `Space` で非連続の項目を選ぶ。
 - [ ] `Shift+クリック` や `Shift+矢印` で連続範囲を選ぶ。空白から矩形ドラッグでまとめて選ぶ。

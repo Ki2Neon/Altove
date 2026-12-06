@@ -357,12 +357,19 @@ impl Explorer {
             selected: tab.selected.clone(),
             confirmed: false,
             themed: true,
+            extended: false,
             windows_only: true,
             surface,
         };
-        if let Some(token) =
-            self.start_windows_menu(&fallback, MenuPresentation::Themed, owner, position, target)
-        {
+        if let Some(token) = self.start_windows_menu(
+            &fallback,
+            MenuPresentation::Themed {
+                canonical_verbs: true,
+            },
+            owner,
+            position,
+            target,
+        ) {
             self.menu_editor.capture = Some((token, surface));
             self.menu_editor.status = Some("Windows の項目を読み込み中…".into());
         } else {

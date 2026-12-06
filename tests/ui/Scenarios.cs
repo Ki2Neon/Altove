@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 
@@ -56,6 +57,12 @@ namespace Altove.UiTests
                 case "ThemedWindowsMenu":
                     ThemedWindowsMenu(executable, artifactDirectory);
                     break;
+                case "MenuTiming":
+                    MenuTiming(executable, artifactDirectory);
+                    break;
+                case "MenuCascade":
+                    MenuCascade(executable, artifactDirectory);
+                    break;
                 case "WorkspaceLayout":
                     WorkspaceLayout(executable, artifactDirectory);
                     break;
@@ -73,6 +80,9 @@ namespace Altove.UiTests
                     break;
                 case "QuickAccessMenu":
                     QuickAccessMenu(executable, artifactDirectory);
+                    break;
+                case "QuickAccessPins":
+                    QuickAccessPins(executable, artifactDirectory);
                     break;
                 case "WindowDrag":
                     WindowDrag(executable, artifactDirectory);
@@ -203,6 +213,7 @@ namespace Altove.UiTests
                     ? null : "The pointer still highlights the shortcut row.";
             });
 
+            WindowBounds sourceBounds = desktop.Bounds(source);
             int previewX = scale.Pixels(540);
             int previewY = scale.Pixels(230);
             var preview = new Region(previewX - scale.Pixels(55), previewY - scale.Pixels(40),
@@ -216,12 +227,8 @@ namespace Altove.UiTests
                         ? null : "The tab drag changed the height or position of the Quick Access rows.";
                 }));
 
-            WindowBounds sourceBounds = desktop.Bounds(source);
-            int dropX = scale.Pixels(515);
-            int dropY = -scale.Pixels(54);
-            var drop = desktop.ScreenCoordinates(source, dropX, dropY);
+            var drop = desktop.ScreenCoordinates(source, previewX, previewY);
             WindowBounds work = desktop.WorkAreaAt(drop.X, drop.Y);
-            desktop.Drag(source, tabX, tabY, dropX, dropY);
             IntPtr detached = desktop.WaitForWindow("drag-target");
             WindowBounds placed = desktop.Bounds(detached);
             WindowClient targetClient = desktop.Client(detached);
@@ -232,7 +239,7 @@ namespace Altove.UiTests
                 Math.Max(work.Y, work.Y + work.Height - placed.Height));
             if (desktop.ExplorerWindows().Count != 2 || desktop.Bounds(source) != sourceBounds
                 || Math.Abs(placed.X - expectedX) > 1 || Math.Abs(placed.Y - expectedY) > 1)
-                throw new InvalidOperationException($"Detached tab was at {placed}, expected origin ({expectedX}, {expectedY}) with the source unchanged.");
+                throw new InvalidOperationException($"Tab detached inside the source at {placed}, expected origin ({expectedX}, {expectedY}) with the source unchanged.");
             desktop.ClickNonClient(detached, targetClient.Width - targetScale.Pixels(CaptionButtonWidth / 2),
                 targetScale.Pixels(TabCenterY), WindowHit.Close);
             WaitForState(() => desktop.ExplorerWindows().Count == 1, "The detached window did not close.");
@@ -370,6 +377,183 @@ namespace Altove.UiTests
                 WaitForState(() => desktop.FindThemedMenu(window) == IntPtr.Zero, "Escape did not close the Windows menu.");
                 RequireCleanExit(desktop);
             }
+        }
+
+        private static void MenuTiming(string executable, string artifacts)
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(artifacts, "menu-timing")).FullName;
+            string settings = ThemedWindowsSettings.Replace("altove_windows", "windows_themed", StringComparison.Ordinal);
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, settings);
+            IntPtr owner = desktop.WaitForWindow("menu-timing");
+            var scale = new Scale(desktop.Client(owner).Dpi);
+            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
+                "The timing fixture did not finish its initial listing.");
+            const int repetitions = 12;
+            const string rowMarker = "altove_perf themed_menu_rows ";
+            const string paintMarker = @"altove_perf menu_windows_(?:preview_)?paint ([\d.]+) \d+";
+            using var measurements = new StreamWriter(Path.Combine(artifacts, "menu-timing.csv"));
+            measurements.WriteLine("sample,helper_warm,first_visible_frame_ms,shell_rows_ms,first_windows_labels_ms");
+            for (int sample = 1; sample <= repetitions; sample++)
+            {
+                Thread.Sleep(350); // Let the replacement helper park before the next sample.
+                bool warm = sample % 2 == 0;
+                if (!warm)
+                    desktop.StopMenuHelpers();
+                string previousLog = desktop.ReadStandardError();
+                int before = Regex.Matches(previousLog, rowMarker).Count;
+                int painted = Regex.Matches(previousLog, paintMarker).Count;
+                var timer = Stopwatch.StartNew();
+                desktop.Click(owner, scale.Pixels(340), scale.Pixels(225), right: true);
+                IntPtr popup = WaitForThemedMenu(desktop, owner);
+                double firstVisible = 0;
+                WaitForFrame(popup, artifacts, $"timing-{sample:D2}", frame =>
+                {
+                    var fill = new Region(1, 1, frame.Width - 2, frame.Height - 2);
+                    if (fill.Count(frame, DraculaSurface) < fill.Area / 3)
+                        return "The themed frame has not painted yet.";
+                    firstVisible = timer.Elapsed.TotalMilliseconds;
+                    return null;
+                });
+                WaitForState(() => Regex.Matches(desktop.ReadStandardError(), rowMarker).Count > before,
+                    "The timing fixture received no live Windows rows.");
+                string log = desktop.ReadStandardError();
+                if (log.Contains("altove_perf menu_popup_paint "))
+                    WaitForState(() => Regex.Matches(desktop.ReadStandardError(), paintMarker).Count > painted,
+                        "The timing menu did not paint Windows labels.");
+                var metric = Regex.Matches(log,
+                    @"altove_perf native_menu_themed_root ([\d.]+) ([01])");
+                if (metric.Count != sample)
+                    throw new InvalidOperationException("Expected one Shell timing sample per opening.");
+                var latest = metric[^1];
+                if ((latest.Groups[2].Value == "1") != warm)
+                    throw new InvalidOperationException("The timing run did not exercise the requested helper state.");
+                var renders = Regex.Matches(desktop.ReadStandardError(), paintMarker);
+                string firstLabels = renders.Count > painted ? renders[painted].Groups[1].Value : latest.Groups[1].Value;
+                measurements.WriteLine(FormattableString.Invariant(
+                    $"{sample},{latest.Groups[2].Value},{firstVisible:F3},{latest.Groups[1].Value},{firstLabels}"));
+                measurements.Flush();
+                desktop.Key(owner, Escape);
+                WaitForState(() => desktop.FindThemedMenu(owner) == IntPtr.Zero,
+                    "The timing menu remained open after Escape.");
+            }
+            RequireCleanExit(desktop);
+        }
+
+        private static void MenuCascade(string executable, string artifacts)
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(artifacts, "cascade-root")).FullName;
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, DraculaSettings);
+            IntPtr owner = desktop.WaitForWindow("cascade-root");
+            var scale = new Scale(desktop.Client(owner).Dpi);
+            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
+                "The cascade fixture did not finish its initial listing.");
+            desktop.Click(owner, scale.Pixels(350), scale.Pixels(185), right: true);
+            IntPtr root = WaitForThemedMenu(desktop, owner);
+            WaitForFrame(root, artifacts, "cascade-root", frame =>
+                new Region(30, 6, frame.Width - 36, scale.Pixels(65)).Count(frame, DraculaInk, 24) > 24
+                    ? null : "The three lead view categories did not render.");
+
+            IntPtr Child()
+            {
+                IntPtr child = IntPtr.Zero;
+                WaitForState(() =>
+                {
+                    var menus = desktop.ThemedMenus(owner);
+                    child = menus.FirstOrDefault(window => window != root);
+                    return menus.Count == 2 && menus.Contains(root) && child != IntPtr.Zero;
+                }, "The child did not open alongside its parent.");
+                return child;
+            }
+
+            desktop.MovePointer(root, scale.Pixels(72), scale.Pixels(18));
+            IntPtr first = Child();
+            var bounds = desktop.Bounds(root);
+            var childBounds = desktop.Bounds(first);
+            if (childBounds.X < bounds.X + bounds.Width - scale.Pixels(8)
+                && childBounds.X + childBounds.Width > bounds.X + scale.Pixels(8))
+                throw new InvalidOperationException("The submenu overlapped the parent instead of opening to its side.");
+            VisualFrame firstFrame = WaitForFrame(first, artifacts, "cascade-view-hover", frame =>
+                new Region(25, 6, frame.Width - 36, scale.Pixels(80)).Count(frame, DraculaInk, 24) > 25
+                    ? null : "The child had no rendered options.");
+            desktop.MovePointer(first, scale.Pixels(60), scale.Pixels(18));
+            WaitForFrame(first, artifacts, "cascade-pointer-transfer", frame =>
+                desktop.ThemedMenus(owner).Contains(root) && frame.Height == firstFrame.Height
+                    ? null : "The child vanished when the pointer entered it.");
+
+            desktop.Key(owner, 0x25); // Left closes only the child.
+            WaitForState(() => desktop.ThemedMenus(owner).SequenceEqual(new[] { root }),
+                "Left did not return to the parent menu.");
+            desktop.Key(owner, 0x27); // Right reopens the focused branch.
+            Child();
+            desktop.Key(owner, Escape);
+            WaitForState(() => desktop.ThemedMenus(owner).SequenceEqual(new[] { root }),
+                "Escape did not close only the deepest menu.");
+            desktop.MovePointer(root, scale.Pixels(72), scale.Pixels(44));
+            IntPtr sibling = Child();
+            WaitForFrame(sibling, artifacts, "cascade-sibling", frame =>
+                frame.Height < firstFrame.Height ? null : "Hovering the sibling did not switch submenu contents.");
+            desktop.Click(owner, scale.Pixels(510), scale.Pixels(550));
+            WaitForState(() => desktop.ThemedMenus(owner).Count == 0,
+                "Clicking outside the chain did not close all menus.");
+            RequireCleanExit(desktop);
+
+            VerifyWindowsCascade(executable, folder, Directory.CreateDirectory(Path.Combine(artifacts, "windows")).FullName);
+        }
+
+        private static void VerifyWindowsCascade(string executable, string folder, string artifacts)
+        {
+            string settings = ThemedWindowsSettings.Replace("altove_windows", "windows_themed", StringComparison.Ordinal);
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, settings);
+            IntPtr owner = desktop.WaitForWindow("cascade-root");
+            var scale = new Scale(desktop.Client(owner).Dpi);
+            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
+                "The Windows submenu fixture did not finish its initial listing.");
+            desktop.Click(owner, scale.Pixels(350), scale.Pixels(185), right: true);
+            IntPtr root = WaitForThemedMenu(desktop, owner);
+            WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf themed_menu_rows [1-9]\d*"),
+                "The Windows submenu fixture received no Shell rows.");
+            int row = -1;
+            WaitForFrame(root, artifacts, "windows-cascade-root", frame =>
+            {
+                // The Shell submenu chevrons occupy the rightmost fixed-width column.
+                int firstInk = -1;
+                for (int y = scale.Pixels(8); y < frame.Height - scale.Pixels(8); y++)
+                {
+                    var line = new Region(frame.Width - scale.Pixels(27), y, scale.Pixels(12), 1);
+                    if (line.Count(frame, DraculaInk, 24) > 0)
+                    {
+                        if (firstInk < 0)
+                            firstInk = y;
+                    }
+                    else if (firstInk >= 0)
+                    {
+                        if (y - firstInk >= scale.Pixels(4) && y - firstInk <= scale.Pixels(10))
+                            row = (firstInk + y) / 2;
+                        firstInk = -1;
+                    }
+                }
+                return row >= 0 ? null : "The Windows root had no visible enabled submenu chevron.";
+            });
+            desktop.MovePointer(root, scale.Pixels(65), row);
+            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf native_menu_themed_submenu "),
+                "Hovering the Windows row did not obtain a live Shell submenu.");
+            IntPtr child = IntPtr.Zero;
+            WaitForState(() =>
+            {
+                var menus = desktop.ThemedMenus(owner);
+                child = menus.FirstOrDefault(window => window != root);
+                return menus.Count == 2 && menus.Contains(root) && child != IntPtr.Zero;
+            }, "The live Shell submenu did not keep its parent visible.");
+            WaitForFrame(child, artifacts, "windows-cascade-child", frame =>
+                new Region(28, 5, frame.Width - 35, frame.Height - 9).Count(frame, DraculaInk, 24) > 25
+                    ? null : "The live Shell submenu labels were not rendered.");
+            desktop.Key(owner, Escape);
+            WaitForState(() => desktop.ThemedMenus(owner).SequenceEqual(new[] { root }),
+                "Escape did not return from the live Shell submenu to its parent.");
+            desktop.Key(owner, Escape);
+            WaitForState(() => desktop.ThemedMenus(owner).Count == 0,
+                "Escape did not close the Windows-themed parent.");
+            RequireCleanExit(desktop);
         }
 
         private static void WorkspaceLayout(string executable, string artifacts)
@@ -793,6 +977,132 @@ namespace Altove.UiTests
             if (!Directory.Exists(pinned))
                 throw new InvalidOperationException("Unpinning removed the folder from disk.");
             RequireCleanExit(desktop);
+        }
+
+        private static void QuickAccessPins(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "qa-pins")).FullName;
+            string menuFolder = Directory.CreateDirectory(Path.Combine(root, "01-menu-folder")).FullName;
+            string dragFolder = Directory.CreateDirectory(Path.Combine(root, "02-drag-folder")).FullName;
+            string menuTab = Directory.CreateDirectory(Path.Combine(root, "03-menu-tab")).FullName;
+            string dragTab = Directory.CreateDirectory(Path.Combine(root, "04-drag-tab")).FullName;
+            string file = Path.Combine(root, "05-file.txt");
+            File.WriteAllText(file, "Folders only");
+            string settings = WorkspaceSettings[..^1] + ",\"quick_access\":{\"entries\":["
+                + "{\"id\":8,\"kind\":\"group\",\"name\":\"Pin target\",\"children\":[]}],\"next_id\":9}}";
+            string persisted;
+            using (var desktop = new PrivateDesktop(executable, root, artifacts, settings))
+            {
+                IntPtr owner = desktop.WaitForWindow("qa-pins");
+                var scale = new Scale(desktop.Client(owner).Dpi);
+                int listX = scale.Pixels(290);
+                int Row(int index) => scale.Pixels(175 + index * 31);
+                int tabX = scale.Pixels(206);
+                int tabY = scale.Pixels(TabCenterY);
+                int quickX = scale.Pixels(82);
+                int headerY = scale.Pixels(281);
+                int groupY = scale.Pixels(305);
+                var view = new Region(listX - scale.Pixels(42), Row(0) - scale.Pixels(11), scale.Pixels(145), scale.Pixels(140));
+                WaitForFrame(owner, artifacts, "pin-source-rows", frame =>
+                    view.Count(frame, DraculaInk, 24) > 90 ? null : "The four folders and the file were not drawn.");
+
+                desktop.Click(owner, listX, Row(0), right: true);
+                IntPtr menu = WaitForThemedMenu(desktop, owner);
+                WaitForFrame(menu, artifacts, "pin-folder-menu", frame =>
+                    frame.Height > scale.Pixels(289) ? null : "The folder did not open its complete context menu.");
+                desktop.Click(menu, scale.Pixels(67), scale.Pixels(5 + 9 * 26 + 2 * 9 + 13));
+                WaitForState(() => ReadPinned(desktop.PreferencesPath, menuFolder, null) == 1,
+                    "The folder context menu did not add the folder at the root.");
+
+                desktop.Drag(owner, listX, Row(1), quickX, groupY);
+                WaitForState(() => ReadPinned(desktop.PreferencesPath, dragFolder, 8) == 1,
+                    "Dragging a folder over the group did not add it inside that group.");
+                desktop.Drag(owner, listX, Row(4), quickX, groupY);
+                Thread.Sleep(150);
+                if (!File.Exists(file) || ReadPinned(desktop.PreferencesPath, file, 8) != 0
+                    || ReadPinned(desktop.PreferencesPath, file, null) != 0)
+                    throw new InvalidOperationException("Dropping a file in Quick Access registered or moved the file.");
+
+                var secondTab = new Region(scale.Pixels(160), scale.Pixels(7), scale.Pixels(85), scale.Pixels(5));
+                void OpenBackgroundTab(int index)
+                {
+                    int listed = Regex.Matches(desktop.ReadStandardError(), "altove_perf browse_sorted ").Count;
+                    desktop.MiddleClick(owner, listX, Row(index));
+                    WaitForState(() => Regex.Matches(desktop.ReadStandardError(), "altove_perf browse_sorted ").Count > listed,
+                        "The background folder tab did not finish loading.");
+                    WaitForFrame(owner, artifacts, $"pin-open-tab-{index}", frame =>
+                        secondTab.Count(frame, DraculaBorder, 12) >= scale.Pixels(45)
+                            ? null : "The target did not open in a background tab.");
+                }
+                void CloseBackgroundTab(int index)
+                {
+                    desktop.MiddleClick(owner, tabX, tabY);
+                    WaitForFrame(owner, artifacts, $"pin-close-tab-{index}", frame =>
+                        secondTab.Count(frame, DraculaBorder, 12) < scale.Pixels(25)
+                            ? null : "The background tab did not close.");
+                }
+
+                OpenBackgroundTab(2);
+                desktop.Click(owner, tabX, tabY, right: true);
+                IntPtr tabMenu = WaitForThemedMenu(desktop, owner);
+                VisualFrame tabFrame = WaitForFrame(tabMenu, artifacts, "pin-inactive-tab-menu", frame =>
+                    frame.Height > scale.Pixels(130) ? null : "The inactive tab menu was incomplete.");
+                desktop.Click(tabMenu, scale.Pixels(70), tabFrame.Height - scale.Pixels(18));
+                WaitForState(() => ReadPinned(desktop.PreferencesPath, menuTab, null) == 1,
+                    "The tab menu did not register the clicked inactive tab.");
+                if (desktop.Title(owner) != "qa-pins")
+                    throw new InvalidOperationException("Pinning an inactive tab changed the active folder.");
+                CloseBackgroundTab(2);
+
+                OpenBackgroundTab(3);
+                desktop.Drag(owner, tabX, tabY, quickX, headerY);
+                WaitForState(() => ReadPinned(desktop.PreferencesPath, dragTab, null) == 1,
+                    "Dropping a tab on the Quick Access header did not register it.");
+                if (desktop.ExplorerWindows().Count != 1)
+                    throw new InvalidOperationException("Registering a tab also detached it.");
+                CloseBackgroundTab(3);
+
+                WindowBounds original = desktop.Bounds(owner);
+                var originalTarget = desktop.ScreenCoordinates(owner, quickX, headerY);
+                const string guideTitle = "クイックアクセスに追加";
+                desktop.Drag(owner, scale.Pixels(55), tabY, quickX, headerY, () =>
+                {
+                    IntPtr guide = desktop.WaitForWindow(guideTitle, timeoutMs: 2000);
+                    WindowBounds bounds = desktop.Bounds(guide);
+                    if (originalTarget.X < bounds.X || originalTarget.X >= bounds.X + bounds.Width
+                        || originalTarget.Y < bounds.Y || originalTarget.Y >= bounds.Y + bounds.Height)
+                        throw new InvalidOperationException("The sole-tab guide did not cover the original Quick Access target.");
+                });
+                WaitForState(() => desktop.Bounds(owner) == original
+                    && desktop.FindWindow(guideTitle) == IntPtr.Zero
+                    && ReadPinned(desktop.PreferencesPath, root, null) == 1,
+                    "The sole tab was not registered without moving the source window.");
+                persisted = ReadShared(desktop.PreferencesPath);
+                RequireCleanExit(desktop);
+            }
+
+            string reopened = Directory.CreateDirectory(Path.Combine(artifacts, "reopened")).FullName;
+            using var restarted = new PrivateDesktop(executable, root, reopened, persisted);
+            IntPtr window = restarted.WaitForWindow("qa-pins");
+            var restartedScale = new Scale(restarted.Client(window).Dpi);
+            var nested = new Region(restartedScale.Pixels(42), restartedScale.Pixels(331),
+                restartedScale.Pixels(135), restartedScale.Pixels(33));
+            VisualFrame after = WaitForFrame(window, reopened, "pin-restored-after-restart", frame =>
+                nested.FindFirstRow(frame, DraculaInk) >= 0 ? null : "The grouped shortcut was not restored.");
+            restarted.Click(window, restartedScale.Pixels(75), nested.FindFirstRow(after, DraculaInk) + restartedScale.Pixels(3));
+            restarted.WaitForWindow("02-drag-folder");
+            RequireCleanExit(restarted);
+        }
+
+        private static int ReadPinned(string settings, string path, long? parent)
+        {
+            using var data = JsonDocument.Parse(ReadShared(settings));
+            var entries = data.RootElement.GetProperty("quick_access").GetProperty("entries");
+            if (parent.HasValue)
+                entries = entries.EnumerateArray().Single(item => item.GetProperty("id").GetInt64() == parent.Value)
+                    .GetProperty("children");
+            return entries.EnumerateArray().Count(item => item.TryGetProperty("path", out var units)
+                && new string(units.EnumerateArray().Select(unit => (char)unit.GetInt32()).ToArray()) == path);
         }
 
         private static void ThemeGroups(string executable, string artifacts)

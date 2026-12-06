@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Run')]
     [ValidateSet('ContextMenu', 'ContextMenuLayout', 'ThemeGroups', 'NativeMenu', 'ThemedWindowsMenu',
         'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', 'TitleBar',
-        'QuickAccessMenu', 'WindowDrag', 'FolderSizes', 'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', IgnoreCase = $false)]
+        'QuickAccessMenu', 'QuickAccessPins', 'MenuCascade', 'MenuTiming', 'WindowDrag', 'FolderSizes',
+        'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -32,12 +33,15 @@ if ($List) {
     'ThemeGroups   テーマのライト・ダーク分類と配色変更後の描画を検証'
     'NativeMenu    Windows クラシックメニューを非表示デスクトップで描画して検証'
     'ThemedWindowsMenu   Altove＋Windows の取得とテーマ描画を検証'
+    'MenuCascade        親を残すサブメニューのホバー操作とキー操作を検証'
+    'MenuTiming         Windows メニューの表示と Shell 項目の取得を繰り返し計測'
     'WorkspaceLayout     ペイン境界のドラッグと幅の保存を検証'
     'ColumnInsertion     詳細列の挿入線と並べ替えの保存を検証'
     'QuickAccess         グループ展開と入れ子のショートカットを検証'
     'WindowAndAddress    パス補完、マウス履歴、追加起動とタブ統合を検証'
     'TitleBar            タブとウィンドウ操作が同じ行にあり、両方操作できることを検証'
     'QuickAccessMenu     左ペインの右クリックメニューとクイックアクセスからの削除を検証'
+    'QuickAccessPins     タブとフォルダーをクイックアクセスに追加し、ファイルの拒否と再起動後の保持を検証'
     'WindowDrag          右ドラッグの既定値・ウィンドウの移動・通常の右クリックを検証'
     'FolderSizes         フォルダーのサイズ表示と配下変更時の自動更新を検証'
     'ItemDisplayModes    項目の表示のドラッグ適用・Shift 範囲適用を検証'
