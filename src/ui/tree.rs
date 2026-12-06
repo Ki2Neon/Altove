@@ -10,7 +10,9 @@ use std::{
 use gpui::{AnyElement, Context, div, prelude::*, px};
 
 use crate::browser::{self, Entry, EntryKind, Lane, ListingOptions};
+use crate::theme::{Role, color};
 
+use super::icons::{Icon, icon};
 use super::{Explorer, Location};
 
 const PAGE: usize = 60;
@@ -196,10 +198,10 @@ impl Explorer {
             let visit = path.clone();
             let id = gpui::ElementId::Name(path.to_string_lossy().into_owned().into());
             let mark = match branch {
-                Some(Branch::Ready(_)) => "⌄",
-                Some(Branch::Loading(..)) => "…",
-                Some(Branch::Failed(_)) => "↻",
-                None => "›",
+                Some(Branch::Ready(_)) => Icon::ExpandMore,
+                Some(Branch::Loading(..)) => Icon::Hourglass,
+                Some(Branch::Failed(_)) => Icon::Refresh,
+                None => Icon::ChevronRight,
             };
             panel = panel.child(
                 div()
@@ -215,7 +217,7 @@ impl Explorer {
                             .w(px(16.))
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .child(mark)
+                            .child(icon(mark, px(16.), color(Role::Muted)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if matches!(
                                     this.tree.branches.get(&expand),

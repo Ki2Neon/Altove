@@ -1,5 +1,7 @@
 mod controls;
+pub(crate) mod icons;
 mod model;
+mod scrolling;
 mod tab_drop;
 mod tree;
 mod views;
@@ -30,7 +32,7 @@ use crate::{
     search::{self, Search},
     shell::{self, Shell},
 };
-use controls::{MenuFallback, Popup};
+use controls::{MenuFallback, Popup, SettingsPanel};
 use model::{Item, ItemId, Items, Location};
 use tree::FolderTree;
 use views::{AssetCache, Panes};
@@ -219,6 +221,8 @@ struct Tab {
     cursor: Option<usize>,
     anchor: Option<usize>,
     scroll: UniformListScrollHandle,
+    horizontal_scroll: ScrollHandle,
+    scroll_wheel: scrolling::WheelState,
     warning: Option<String>,
 }
 
@@ -242,6 +246,8 @@ impl Tab {
             cursor: None,
             anchor: None,
             scroll: UniformListScrollHandle::new(),
+            horizontal_scroll: ScrollHandle::default(),
+            scroll_wheel: scrolling::WheelState::default(),
             warning: None,
         }
     }
@@ -258,6 +264,10 @@ impl Tab {
         let offset = self.scroll.0.borrow().base_handle.offset();
         tab.scroll = UniformListScrollHandle::new();
         tab.scroll.0.borrow().base_handle.set_offset(offset);
+        tab.horizontal_scroll = ScrollHandle::default();
+        tab.horizontal_scroll
+            .set_offset(self.horizontal_scroll.offset());
+        tab.scroll_wheel = scrolling::WheelState::default();
         tab.pending = None;
         tab
     }
@@ -390,6 +400,7 @@ struct TabDrag {
 pub struct Explorer {
     tabs: Vec<Tab>,
     tab_strip: ScrollHandle,
+    sidebar_scroll: ScrollHandle,
     active: usize,
     next_view: u64,
     home: PathBuf,
@@ -399,7 +410,7 @@ pub struct Explorer {
     name: Entity<Input>,
     editor: Option<NameEdit>,
     list_focus: FocusHandle,
-    settings_focus: FocusHandle,
+    settings_panel: SettingsPanel,
     browser: Browser,
     search: Search,
     shell: Shell,
@@ -444,6 +455,7 @@ impl Explorer {
         let address = cx.new(|cx| Input::new("フォルダーのパス", cx));
         let query = cx.new(|cx| Input::new("フォルダー内を検索", cx));
         let name = cx.new(|cx| Input::new("名前", cx));
+        let settings_panel = SettingsPanel::new(window, cx);
 
         cx.subscribe_in(&address, window, Self::address_event)
             .detach();
@@ -470,6 +482,7 @@ impl Explorer {
         let mut explorer = Self {
             tabs: vec![tab],
             tab_strip: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::default(),
             active: 0,
             next_view: 2,
             home,
@@ -479,7 +492,7 @@ impl Explorer {
             name,
             editor: None,
             list_focus: cx.focus_handle(),
-            settings_focus: cx.focus_handle(),
+            settings_panel,
             browser,
             search,
             shell,
@@ -819,6 +832,8 @@ impl Explorer {
         if moved {
             tab.clear_selection();
             tab.scroll = UniformListScrollHandle::new();
+            tab.horizontal_scroll = ScrollHandle::default();
+            tab.scroll_wheel = scrolling::WheelState::default();
             tab.query.clear();
             tab.results = Arc::from([]);
         }

@@ -17,6 +17,8 @@ use windows::{
     core::PCWSTR,
 };
 
+use crate::theme::Theme;
+
 const VERSION: u32 = 1;
 const RECENT_LIMIT: usize = 32;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -173,6 +175,8 @@ struct FolderView {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
+    #[serde(deserialize_with = "read_theme")]
+    pub theme: Theme,
     pub startup: Startup,
     pub last_folder: Option<StoredPath>,
     pub default_view: ViewPrefs,
@@ -190,9 +194,15 @@ pub struct Preferences {
     folder_views: Vec<FolderView>,
 }
 
+fn read_theme<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Theme, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            theme: Theme::System,
             startup: Startup::Home,
             last_folder: None,
             default_view: ViewPrefs::default(),
@@ -440,6 +450,31 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
+    fn theme_defaults_preserve_other_settings_for_legacy_and_unknown_values() {
+        for json in [
+            r#"{"version":1,"startup":"this_pc","show_hidden":true}"#,
+            r#"{"version":1,"theme":"future_theme","startup":"this_pc","show_hidden":true}"#,
+            r#"{"version":1,"theme":null,"startup":"this_pc","show_hidden":true}"#,
+        ] {
+            let settings: SettingsFile = serde_json::from_str(json).unwrap();
+            assert_eq!(settings.version, VERSION);
+            assert_eq!(settings.preferences.theme, Theme::System);
+            assert_eq!(settings.preferences.startup, Startup::ThisPc);
+            assert!(settings.preferences.show_hidden);
+        }
+    }
+
+    #[test]
+    fn every_theme_has_a_distinct_persisted_value() {
+        let mut seen = std::collections::HashSet::new();
+        for theme in Theme::ALL {
+            let json = serde_json::to_string(&theme).unwrap();
+            assert_eq!(serde_json::from_str::<Theme>(&json).unwrap(), theme);
+            assert!(seen.insert(json));
+        }
+    }
+
+    #[test]
     fn the_latest_settings_replace_the_previous_version_and_preserve_windows_paths() {
         let root = env::temp_dir().join(format!(
             "altove-prefs-{}-{}",
@@ -461,10 +496,12 @@ mod tests {
         let store = PrefsStore::for_path(Some(path.clone()));
         store.save(&preferences);
         preferences.startup = Startup::ThisPc;
+        preferences.theme = Theme::Dracula;
         store.save(&preferences);
         drop(store);
         let reopened = read(&path);
         assert_eq!(reopened.startup, Startup::ThisPc);
+        assert_eq!(reopened.theme, Theme::Dracula);
         assert_eq!(reopened.pins[0].path(), folder);
         assert_eq!(reopened.recents[0].path(), folder);
         assert_eq!(reopened.view(&folder).layout, Layout::Tiles);

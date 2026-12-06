@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use gpui::{Rgba, Window, WindowAppearance, rgb};
+use serde::{Deserialize, Serialize};
 use windows::Win32::{
     Graphics::Gdi::{
         COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
@@ -28,18 +29,298 @@ pub(crate) enum Role {
     Hover,
 }
 
-#[derive(Clone, Copy)]
-enum ColorTheme {
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Theme {
     Light,
     Dark,
+    Monokai,
+    #[serde(rename = "github_light")]
+    GitHubLight,
+    #[serde(rename = "github_dark")]
+    GitHubDark,
+    VisualStudioLight,
+    VisualStudioDark,
+    NightOwl,
+    LightOwl,
+    Dracula,
+    OneDark,
+    Nord,
+    SolarizedLight,
+    SolarizedDark,
+    #[default]
+    #[serde(other)]
+    System,
+}
+
+impl Theme {
+    pub(crate) const ALL: [Self; 15] = [
+        Self::System,
+        Self::Light,
+        Self::Dark,
+        Self::Monokai,
+        Self::GitHubLight,
+        Self::GitHubDark,
+        Self::VisualStudioLight,
+        Self::VisualStudioDark,
+        Self::NightOwl,
+        Self::LightOwl,
+        Self::Dracula,
+        Self::OneDark,
+        Self::Nord,
+        Self::SolarizedLight,
+        Self::SolarizedDark,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::System => "システム",
+            Self::Light => "ライト",
+            Self::Dark => "ダーク",
+            Self::Monokai => "Monokai",
+            Self::GitHubLight => "GitHub Light",
+            Self::GitHubDark => "GitHub Dark",
+            Self::VisualStudioLight => "Visual Studio Light",
+            Self::VisualStudioDark => "Visual Studio Dark",
+            Self::NightOwl => "Night Owl",
+            Self::LightOwl => "Light Owl",
+            Self::Dracula => "Dracula",
+            Self::OneDark => "One Dark",
+            Self::Nord => "Nord",
+            Self::SolarizedLight => "Solarized Light",
+            Self::SolarizedDark => "Solarized Dark",
+        }
+    }
+
+    pub(crate) const fn search_terms(self) -> &'static str {
+        match self {
+            Self::System => "system windows 自動 OS 既定",
+            Self::VisualStudioLight => "vs vscode ライト 明るい",
+            Self::VisualStudioDark => "vs vscode ダーク 暗い",
+            Self::Light | Self::GitHubLight | Self::LightOwl | Self::SolarizedLight => {
+                "light ライト 明るい"
+            }
+            _ => "dark ダーク 暗い",
+        }
+    }
+
+    pub(crate) fn swatches(self) -> [Rgba; 3] {
+        let palette = self.palette();
+        [palette.surface, palette.ink, palette.accent].map(rgb)
+    }
+
+    const fn palette(self) -> Palette {
+        match self {
+            Self::System | Self::Light => Palette {
+                surface: 0xffffff,
+                panel: 0xf3f7f8,
+                bar: 0xeaf2f4,
+                border: 0xcadadd,
+                ink: 0x183036,
+                muted: 0x536c71,
+                accent: 0x126e70,
+                selected: 0xd9eeed,
+                hover: 0xeff7f7,
+            },
+            Self::Dark => Palette {
+                surface: 0x161f22,
+                panel: 0x1c282b,
+                bar: 0x213034,
+                border: 0x465b60,
+                ink: 0xe8f0f0,
+                muted: 0xa5b9bd,
+                accent: 0x79d4d1,
+                selected: 0x315a5b,
+                hover: 0x283e42,
+            },
+            Self::Monokai => Palette {
+                surface: 0x272822,
+                panel: 0x20211c,
+                bar: 0x30312b,
+                border: 0x55564a,
+                ink: 0xf8f8f2,
+                muted: 0xb9b9ac,
+                accent: 0xa6e22e,
+                selected: 0x444638,
+                hover: 0x35362e,
+            },
+            Self::GitHubLight => Palette {
+                surface: 0xffffff,
+                panel: 0xf6f8fa,
+                bar: 0xeef1f4,
+                border: 0xd0d7de,
+                ink: 0x1f2328,
+                muted: 0x53606b,
+                accent: 0x075ebf,
+                selected: 0xddf4ff,
+                hover: 0xeff3f6,
+            },
+            Self::GitHubDark => Palette {
+                surface: 0x0d1117,
+                panel: 0x161b22,
+                bar: 0x21262d,
+                border: 0x424b55,
+                ink: 0xe6edf3,
+                muted: 0x9da7b3,
+                accent: 0x58a6ff,
+                selected: 0x25384f,
+                hover: 0x1b222c,
+            },
+            Self::VisualStudioLight => Palette {
+                surface: 0xffffff,
+                panel: 0xf3f3f3,
+                bar: 0xe8e8e8,
+                border: 0xc9c9c9,
+                ink: 0x202020,
+                muted: 0x505050,
+                accent: 0x005a9c,
+                selected: 0xcce8ff,
+                hover: 0xe9f2fb,
+            },
+            Self::VisualStudioDark => Palette {
+                surface: 0x1e1e1e,
+                panel: 0x252526,
+                bar: 0x2d2d2d,
+                border: 0x505050,
+                ink: 0xd4d4d4,
+                muted: 0xa6a6a6,
+                accent: 0x75beff,
+                selected: 0x264f78,
+                hover: 0x2a2d2e,
+            },
+            Self::NightOwl => Palette {
+                surface: 0x011627,
+                panel: 0x081e31,
+                bar: 0x10293e,
+                border: 0x365063,
+                ink: 0xd6deeb,
+                muted: 0x9aaec2,
+                accent: 0x82aaff,
+                selected: 0x1d3b53,
+                hover: 0x0d2638,
+            },
+            Self::LightOwl => Palette {
+                surface: 0xfbfbfb,
+                panel: 0xf0f0f0,
+                bar: 0xeaeaea,
+                border: 0xc9c9d2,
+                ink: 0x403f53,
+                muted: 0x58596a,
+                accent: 0x0550ae,
+                selected: 0xdce5f0,
+                hover: 0xecf1f6,
+            },
+            Self::Dracula => Palette {
+                surface: 0x282a36,
+                panel: 0x21222c,
+                bar: 0x343746,
+                border: 0x565a70,
+                ink: 0xf8f8f2,
+                muted: 0xbfc0cf,
+                accent: 0xbd93f9,
+                selected: 0x44475a,
+                hover: 0x343746,
+            },
+            Self::OneDark => Palette {
+                surface: 0x282c34,
+                panel: 0x21252b,
+                bar: 0x303540,
+                border: 0x545b69,
+                ink: 0xabb2bf,
+                muted: 0x9da5b5,
+                accent: 0x61afef,
+                selected: 0x3e4451,
+                hover: 0x333842,
+            },
+            Self::Nord => Palette {
+                surface: 0x2e3440,
+                panel: 0x292e39,
+                bar: 0x3b4252,
+                border: 0x5a657a,
+                ink: 0xeceff4,
+                muted: 0xb9c5d8,
+                accent: 0x88c0d0,
+                selected: 0x434c5e,
+                hover: 0x3b4252,
+            },
+            Self::SolarizedLight => Palette {
+                surface: 0xfdf6e3,
+                panel: 0xeee8d5,
+                bar: 0xe8e2cf,
+                border: 0xc7c0a9,
+                ink: 0x334c52,
+                muted: 0x4e6468,
+                accent: 0x005f8f,
+                selected: 0xd5e7e7,
+                hover: 0xe9efdc,
+            },
+            Self::SolarizedDark => Palette {
+                surface: 0x002b36,
+                panel: 0x00242e,
+                bar: 0x073642,
+                border: 0x38616a,
+                ink: 0xa6b6b4,
+                muted: 0x93a1a1,
+                accent: 0x68bef3,
+                selected: 0x124a55,
+                hover: 0x0b3844,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    surface: u32,
+    panel: u32,
+    bar: u32,
+    border: u32,
+    ink: u32,
+    muted: u32,
+    accent: u32,
+    selected: u32,
+    hover: u32,
+}
+
+impl Palette {
+    fn color(self, role: Role) -> u32 {
+        match role {
+            Role::Surface => self.surface,
+            Role::Panel => self.panel,
+            Role::Bar => self.bar,
+            Role::Border => self.border,
+            Role::Ink | Role::SelectionText => self.ink,
+            Role::Muted => self.muted,
+            Role::Accent => self.accent,
+            Role::Selected => self.selected,
+            Role::Hover => self.hover,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColorTheme {
+    Preset(Theme),
     Contrast,
 }
 
-thread_local! {
-    static ACTIVE: Cell<ColorTheme> = const { Cell::new(ColorTheme::Light) };
+impl ColorTheme {
+    fn resolve(preferred: Theme, dark: bool, contrast: bool) -> Self {
+        if contrast {
+            Self::Contrast
+        } else if preferred == Theme::System {
+            Self::Preset(if dark { Theme::Dark } else { Theme::Light })
+        } else {
+            Self::Preset(preferred)
+        }
+    }
 }
 
-pub(crate) fn update(window: &Window) {
+thread_local! {
+    static ACTIVE: Cell<ColorTheme> = const { Cell::new(ColorTheme::Preset(Theme::Light)) };
+}
+
+pub(crate) fn update(window: &Window, preferred: Theme) {
     let mut config = HIGHCONTRASTW {
         cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -54,42 +335,17 @@ pub(crate) fn update(window: &Window) {
     }
     .is_ok()
         && config.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
-    let theme = if active {
-        ColorTheme::Contrast
-    } else {
-        match window.appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => ColorTheme::Dark,
-            WindowAppearance::Light | WindowAppearance::VibrantLight => ColorTheme::Light,
-        }
-    };
-    ACTIVE.set(theme);
+    let dark = matches!(
+        window.appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    );
+    ACTIVE.set(ColorTheme::resolve(preferred, dark, active));
 }
 
 pub(crate) fn color(role: Role) -> Rgba {
     use Role::*;
     let value = match ACTIVE.get() {
-        ColorTheme::Light => match role {
-            Surface => 0xffffff,
-            Panel => 0xf3f7f8,
-            Bar => 0xeaf2f4,
-            Border => 0xcadadd,
-            Ink | SelectionText => 0x183036,
-            Muted => 0x536c71,
-            Accent => 0x126e70,
-            Selected => 0xd9eeed,
-            Hover => 0xeff7f7,
-        },
-        ColorTheme::Dark => match role {
-            Surface => 0x161f22,
-            Panel => 0x1c282b,
-            Bar => 0x213034,
-            Border => 0x465b60,
-            Ink | SelectionText => 0xe8f0f0,
-            Muted => 0xa5b9bd,
-            Accent => 0x79d4d1,
-            Selected => 0x315a5b,
-            Hover => 0x283e42,
-        },
+        ColorTheme::Preset(theme) => theme.palette().color(role),
         ColorTheme::Contrast => system_color(match role {
             Surface | Hover => COLOR_WINDOW,
             Panel | Bar => COLOR_BTNFACE,
@@ -103,7 +359,80 @@ pub(crate) fn color(role: Role) -> Rgba {
     rgb(value)
 }
 
+pub(crate) fn scrim() -> Rgba {
+    Rgba {
+        a: 0.46,
+        ..rgb(0x000000)
+    }
+}
+
 fn system_color(index: SYS_COLOR_INDEX) -> u32 {
     let bgr = unsafe { GetSysColor(index) };
     (bgr & 0xff) << 16 | bgr & 0xff00 | (bgr >> 16) & 0xff
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_contrast_takes_precedence_and_system_follows_appearance() {
+        assert_eq!(
+            ColorTheme::resolve(Theme::System, false, false),
+            ColorTheme::Preset(Theme::Light)
+        );
+        assert_eq!(
+            ColorTheme::resolve(Theme::System, true, false),
+            ColorTheme::Preset(Theme::Dark)
+        );
+        assert_eq!(
+            ColorTheme::resolve(Theme::Nord, false, false),
+            ColorTheme::Preset(Theme::Nord)
+        );
+        for preferred in Theme::ALL {
+            assert_eq!(
+                ColorTheme::resolve(preferred, true, true),
+                ColorTheme::Contrast
+            );
+        }
+    }
+
+    #[test]
+    fn preset_text_is_readable_on_the_main_surfaces() {
+        for theme in Theme::ALL {
+            let palette = theme.palette();
+            for (foreground, background) in [
+                (palette.ink, palette.surface),
+                (palette.ink, palette.panel),
+                (palette.ink, palette.bar),
+                (palette.ink, palette.selected),
+                (palette.muted, palette.surface),
+                (palette.muted, palette.panel),
+                (palette.accent, palette.panel),
+            ] {
+                assert!(
+                    contrast_ratio(foreground, background) >= 4.5,
+                    "{}: {foreground:06x} on {background:06x}",
+                    theme.label()
+                );
+            }
+        }
+    }
+
+    fn contrast_ratio(foreground: u32, background: u32) -> f64 {
+        fn luminance(rgb: u32) -> f64 {
+            let channel = |shift| {
+                let value = f64::from((rgb >> shift) & 0xff_u32) / 255.;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        let a = luminance(foreground);
+        let b = luminance(background);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
 }

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, ClipboardItem, Context, Pixels, Point, ScrollHandle, SharedString, Window,
-    anchored, deferred, div, point, prelude::*, px, rgba,
+    anchored, deferred, div, point, prelude::*, px,
 };
 use windows::Win32::{
     Foundation::{HWND, POINT},
@@ -14,14 +14,20 @@ use crate::{
     native_menu::{MenuAction, MenuRequest, MenuResult, MenuTarget, NativeOutcome},
     prefs::{Column, GroupBy, Layout, Preferences, Startup},
     shell,
-    theme::{Role, color},
+    theme::{Role, Theme, color},
 };
 
 use super::{
     Command, Explorer, TAB_LIMIT,
+    icons::{Icon, icon},
     model::{Item, ItemId, Location},
     owner_hwnd,
 };
+
+#[path = "settings.rs"]
+mod settings;
+
+pub(super) use settings::SettingsPanel;
 
 #[derive(Clone)]
 pub(super) struct MenuFallback {
@@ -120,6 +126,7 @@ enum Control {
     Command(Command),
     Show(Options, Point<Pixels>),
     Settings(bool),
+    Theme(Theme),
     Startup(Startup),
     Toggle(Toggle),
     Layout(Layout),
@@ -152,6 +159,8 @@ enum Control {
 struct Choice {
     title: SharedString,
     control: Control,
+    leading: Option<Icon>,
+    swatches: Option<[gpui::Rgba; 3]>,
     marked: bool,
     enabled: bool,
     focused: bool,
@@ -162,6 +171,8 @@ impl Choice {
         Self {
             title: title.into(),
             control,
+            leading: None,
+            swatches: None,
             marked: false,
             enabled: true,
             focused: false,
@@ -170,6 +181,16 @@ impl Choice {
 
     fn marked(mut self, marked: bool) -> Self {
         self.marked = marked;
+        self
+    }
+
+    fn leading(mut self, glyph: Icon) -> Self {
+        self.leading = Some(glyph);
+        self
+    }
+
+    fn swatches(mut self, colors: [gpui::Rgba; 3]) -> Self {
+        self.swatches = Some(colors);
         self
     }
 
@@ -458,9 +479,9 @@ impl Explorer {
                 );
             }
             choices.extend([
-                Choice::new("表示  ›", Show(Options::View, fallback.at)),
-                Choice::new("並べ替え  ›", Show(Options::Sort, fallback.at)),
-                Choice::new("グループ化  ›", Show(Options::Group, fallback.at)),
+                Choice::new("表示", Show(Options::View, fallback.at)),
+                Choice::new("並べ替え", Show(Options::Sort, fallback.at)),
+                Choice::new("グループ化", Show(Options::Group, fallback.at)),
                 Choice::new("更新", Dispatch(Command::Refresh)),
                 Choice::new("新しいフォルダー", Dispatch(Command::NewFolder))
                     .if_enabled(pane && !busy),
@@ -535,7 +556,7 @@ impl Explorer {
                 })
                 .chain([
                     Choice::new("コンパクト表示", Compact).marked(view.compact),
-                    Choice::new("列の設定  ›", Show(Options::Columns, at)),
+                    Choice::new("列の設定", Show(Options::Columns, at)),
                     Choice::new("ナビゲーション", Control::Toggle(Toggle::Sidebar))
                         .marked(prefs.sidebar),
                     Choice::new("詳細ペイン", Control::Toggle(Toggle::Details))
@@ -615,8 +636,10 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.modal_settings {
-            if command == Command::ClearSelection {
-                self.set_settings(false, window, cx);
+            match command {
+                Command::ClearSelection => self.revert_settings_search(window, cx),
+                Command::FocusSearch => self.focus_settings_search(window, cx),
+                _ => {}
             }
             return true;
         }
@@ -707,221 +730,6 @@ impl Explorer {
         .into_any_element()
     }
 
-    pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_settings(!self.modal_settings, window, cx);
-    }
-
-    fn set_settings(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss_menu();
-        self.modal_settings = show;
-        window.focus(if show {
-            &self.settings_focus
-        } else {
-            &self.list_focus
-        });
-        cx.notify();
-    }
-
-    pub(super) fn settings_panel(&self, cx: &Context<Self>) -> AnyElement {
-        if !self.modal_settings {
-            return div().absolute().into_any_element();
-        }
-        let prefs = self.settings.0.0.borrow();
-        let view = self.view(self.current());
-        let startups = [
-            (Startup::Home, "ホーム"),
-            (Startup::ThisPc, "PC"),
-            (Startup::Last, "最後のフォルダー"),
-        ];
-        let switches = [
-            (Toggle::SingleClick, "シングルクリックで開く"),
-            (Toggle::Checkboxes, "項目選択のチェック ボックスを表示"),
-            (Toggle::Extensions, "ファイル名拡張子を表示"),
-            (Toggle::Hidden, "隠しファイルを表示"),
-            (Toggle::System, "保護されたシステムファイルを表示"),
-            (Toggle::Sidebar, "ナビゲーション ペインを表示"),
-            (Toggle::Details, "詳細ペインを表示"),
-            (Toggle::Preview, "プレビュー ペインを表示"),
-            (Toggle::Recents, "最近使った項目を表示"),
-        ];
-        let content = div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_4()
-            .child(section("起動時の場所"))
-            .children(
-                startups
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (startup, label))| {
-                        self.control_button(
-                            ("startup-choice", i),
-                            Choice::new(label, Control::Startup(startup))
-                                .marked(prefs.startup == startup),
-                            cx,
-                        )
-                    }),
-            )
-            .child(section("表示と操作"))
-            .children(
-                switches
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (toggle, label))| {
-                        self.control_button(
-                            ("setting-toggle", i),
-                            Choice::new(label, Control::Toggle(toggle))
-                                .marked(toggle.checked(&prefs)),
-                            cx,
-                        )
-                    }),
-            )
-            .child(section("列の表示・幅・順序"))
-            .children(view.columns.iter().enumerate().map(|(i, settings)| {
-                let column = settings.column;
-                let width = settings.width;
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div().flex_1().child(
-                            self.control_button(
-                                ("visible-column", i),
-                                Choice::new(column_label(column), Control::ColumnVisible(column))
-                                    .marked(settings.visible)
-                                    .if_enabled(column != Column::Name),
-                                cx,
-                            ),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .text_color(color(Role::Muted))
-                            .child(format!("{width} px")),
-                    )
-                    .children([
-                        self.control_button(
-                            ("narrow-column", i),
-                            Choice::new("− 幅", Control::ColumnWidth(column, -24))
-                                .if_enabled(width > 48),
-                            cx,
-                        ),
-                        self.control_button(
-                            ("widen-column", i),
-                            Choice::new("＋ 幅", Control::ColumnWidth(column, 24))
-                                .if_enabled(width < 2048),
-                            cx,
-                        ),
-                        self.control_button(
-                            ("raise-column", i),
-                            Choice::new("↑ 上へ", Control::ColumnMove(column, -1))
-                                .if_enabled(i > 0),
-                            cx,
-                        ),
-                        self.control_button(
-                            ("lower-column", i),
-                            Choice::new("↓ 下へ", Control::ColumnMove(column, 1))
-                                .if_enabled(i + 1 < view.columns.len()),
-                            cx,
-                        ),
-                    ])
-            }))
-            .child(section("既定値と履歴"))
-            .children([
-                self.control_button(
-                    "save-view-default",
-                    Choice::new("現在の表示を既定にする", Control::SaveDefault),
-                    cx,
-                ),
-                self.control_button(
-                    "reset-current-view",
-                    Choice::new("このフォルダーを既定の表示に戻す", Control::ResetFolder)
-                        .if_enabled(self.current().path().is_some()),
-                    cx,
-                ),
-                self.control_button(
-                    "reset-folder-views",
-                    Choice::new("全フォルダーを既定の表示に戻す", Control::ResetViews),
-                    cx,
-                ),
-                self.control_button(
-                    "clear-recents",
-                    Choice::new("最近使った項目を消去", Control::ClearRecents)
-                        .if_enabled(!prefs.recents.is_empty()),
-                    cx,
-                ),
-            ]);
-        deferred(
-            div()
-                .id("settings-backdrop")
-                .track_focus(&self.settings_focus)
-                .tab_group()
-                .tab_index(0)
-                .tab_stop(false)
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    match event.keystroke.key.as_str() {
-                        "escape" => this.set_settings(false, window, cx),
-                        "tab" if event.keystroke.modifiers.shift => window.focus_prev(),
-                        "tab" => window.focus_next(),
-                        _ => return,
-                    }
-                    cx.stop_propagation();
-                    window.prevent_default();
-                }))
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .occlude()
-                .bg(rgba(0x15323552))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w(px(580.))
-                        .max_w_full()
-                        .h_full()
-                        .max_h(px(620.))
-                        .border_1()
-                        .border_color(color(Role::Border))
-                        .bg(color(Role::Surface))
-                        .rounded_lg()
-                        .shadow_lg()
-                        .text_color(color(Role::Ink))
-                        .text_size(px(13.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_4()
-                                .py_2()
-                                .bg(color(Role::Panel))
-                                .border_b_1()
-                                .border_color(color(Role::Border))
-                                .child(
-                                    div()
-                                        .text_size(px(18.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child("設定"),
-                                )
-                                .child(self.control_button(
-                                    "close-settings",
-                                    Choice::new("閉じる", Control::Settings(false)),
-                                    cx,
-                                )),
-                        )
-                        .child(content),
-                ),
-        )
-        .into_any_element()
-    }
-
     fn control_button(
         &self,
         id: impl Into<gpui::ElementId>,
@@ -931,11 +739,21 @@ impl Explorer {
         let Choice {
             title,
             control,
+            leading,
+            swatches,
             marked,
             enabled,
             focused,
         } = choice;
         let highlighted = marked || focused;
+        let submenu = matches!(control, Control::Show(..));
+        let foreground = color(if highlighted {
+            Role::SelectionText
+        } else if enabled {
+            Role::Ink
+        } else {
+            Role::Muted
+        });
         div()
             .id(id)
             .flex()
@@ -944,13 +762,7 @@ impl Explorer {
             .min_h(px(26.))
             .px_2()
             .rounded_md()
-            .text_color(color(if highlighted {
-                Role::SelectionText
-            } else if enabled {
-                Role::Ink
-            } else {
-                Role::Muted
-            }))
+            .text_color(foreground)
             .when(highlighted, |row| row.bg(color(Role::Selected)))
             .when(enabled, |row| {
                 row.cursor_pointer()
@@ -974,11 +786,31 @@ impl Explorer {
             })
             .child(
                 div()
-                    .w(px(12.))
-                    .text_color(color(Role::SelectionText))
-                    .child(if marked { "✓" } else { "" }),
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .when_some(leading.or(marked.then_some(Icon::Check)), |row, glyph| {
+                        row.child(icon(glyph, px(16.), foreground))
+                    }),
             )
-            .child(title)
+            .child(
+                div()
+                    .min_w_0()
+                    .when(submenu || swatches.is_some(), |label| label.flex_1())
+                    .child(title),
+            )
+            .when(submenu, |row| {
+                row.child(icon(Icon::ChevronRight, px(16.), foreground))
+            })
+            .when_some(swatches, |row, colors| {
+                row.child(div().flex().gap_1().children(colors.map(|swatch| {
+                    div()
+                        .size(px(10.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(color(Role::Border))
+                        .bg(swatch)
+                })))
+            })
     }
 
     fn use_control(&mut self, control: Control, window: &mut Window, cx: &mut Context<Self>) {
@@ -999,6 +831,11 @@ impl Explorer {
                 self.popup = Some(Popup::new(PopupKind::Options(options, at)))
             }
             Control::Settings(show) => self.set_settings(show, window, cx),
+            Control::Theme(theme) => {
+                if self.settings.0.0.borrow().theme != theme {
+                    self.change_preferences(|prefs| prefs.theme = theme, cx);
+                }
+            }
             Control::Startup(startup) => {
                 self.change_preferences(|prefs| prefs.startup = startup, cx)
             }
@@ -1122,14 +959,4 @@ fn screen_position(owner: isize, at: Point<Pixels>, window: &Window) -> Option<P
     unsafe { ClientToScreen(HWND(owner as *mut _), &mut position) }
         .as_bool()
         .then_some(position)
-}
-
-fn section(title: &'static str) -> impl IntoElement {
-    div()
-        .mt_3()
-        .mb_1()
-        .px_2()
-        .text_color(color(Role::Muted))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .child(title)
 }

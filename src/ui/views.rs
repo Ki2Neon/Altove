@@ -18,6 +18,7 @@ use crate::presentation::{AssetTarget, Event, IconImage, ItemDetails, Preview, R
 use crate::theme::{self, Role, color};
 
 use super::controls::column_label;
+use super::icons::{Icon, icon};
 use super::{
     Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TAB_LIMIT, TabDrag, model::ItemId,
 };
@@ -492,7 +493,21 @@ impl Explorer {
         enabled: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        button(label, label, enabled).on_click(cx.listener(move |this, _, window, cx| {
+        let symbol = match command {
+            Command::Back => Some(Icon::ArrowLeft),
+            Command::Forward => Some(Icon::ArrowRight),
+            Command::Parent => Some(Icon::ArrowUp),
+            Command::Refresh => Some(Icon::Refresh),
+            Command::NewTab => Some(Icon::Add),
+            Command::NewFolder => Some(Icon::FolderAdd),
+            _ => None,
+        };
+        let control = if let Some(symbol) = symbol {
+            icon_button(label, symbol, enabled).child(label)
+        } else {
+            button(label, label, enabled)
+        };
+        control.on_click(cx.listener(move |this, _, window, cx| {
             if enabled {
                 this.dispatch(command, window, cx);
             }
@@ -576,13 +591,15 @@ impl Explorer {
                                         this.switch_to(index, window, cx)
                                     })),
                             )
-                            .child(button(("tab-close", id), "×", true).on_click(cx.listener(
-                                move |this, _, window, cx| this.close_tab(index, window, cx),
-                            )))
+                            .child(icon_button(("tab-close", id), Icon::Close, true).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.close_tab(index, window, cx)
+                                }),
+                            ))
                     })),
             )
             .child(
-                self.control("＋ タブ", Command::NewTab, self.tabs.len() < TAB_LIMIT, cx)
+                self.control("タブ", Command::NewTab, self.tabs.len() < TAB_LIMIT, cx)
                     .flex_shrink_0()
                     .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
                         this.receive_tab(*drag, None, window, cx)
@@ -592,16 +609,16 @@ impl Explorer {
 
     fn sidebar(&mut self, cx: &Context<Self>) -> impl IntoElement {
         let mut places = vec![
-            ("ホーム".to_owned(), Location::Home, "⌂"),
-            ("PC".to_owned(), Location::ThisPc, "▣"),
-            ("ネットワーク".to_owned(), Location::Network, "◇"),
-            ("ごみ箱".to_owned(), Location::RecycleBin, "▤"),
+            ("ホーム".to_owned(), Location::Home, Icon::Home),
+            ("PC".to_owned(), Location::ThisPc, Icon::Computer),
+            ("ネットワーク".to_owned(), Location::Network, Icon::Network),
+            ("ごみ箱".to_owned(), Location::RecycleBin, Icon::Delete),
         ];
         places.extend(self.known_folders.iter().map(|folder| {
             (
                 folder.name.to_string_lossy().into_owned(),
                 Location::Folder(folder.path.clone()),
-                "▰",
+                Icon::Folder,
             )
         }));
         let pins: Vec<_> = self
@@ -616,10 +633,11 @@ impl Explorer {
         let this_place = self.current().destination().cloned();
         let mut panel = div()
             .id("sidebar")
-            .w(px(SIDEBAR_WIDTH))
-            .flex_shrink_0()
+            .w_full()
+            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
             .bg(color(Role::Panel))
             .border_r_1()
             .border_color(color(Role::Border))
@@ -627,7 +645,7 @@ impl Explorer {
             .flex()
             .flex_col()
             .gap_1();
-        for (index, (label, location, glyph)) in places.into_iter().enumerate() {
+        for (index, (label, location, symbol)) in places.into_iter().enumerate() {
             let selected = this_place.as_ref() == Some(&location);
             let target = location
                 .path()
@@ -635,7 +653,7 @@ impl Explorer {
                 .or_else(|| location.place().map(AssetTarget::Place));
             let icon = target.and_then(|target| self.asset(target, 20, false, None));
             panel = panel.child(
-                nav_row(("place", index), label, glyph, icon, selected).on_click(
+                nav_row(("place", index), label, symbol, icon, selected).on_click(
                     cx.listener(move |this, _, _, cx| this.visit_location(location.clone(), cx)),
                 ),
             );
@@ -652,30 +670,45 @@ impl Explorer {
             let location = Location::Folder(path.clone());
             let selected = this_place.as_ref() == Some(&location);
             let icon = self.asset(AssetTarget::Path(path.clone()), 20, false, None);
-            panel =
-                panel.child(
-                    nav_row(("pin", index), file_label(&path), "▰", icon, selected)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.visit_location(location.clone(), cx)
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.pin_menu(path.clone(), event.position, cx)
-                            }),
-                        ),
-                );
-        }
-        panel
-            .child(
-                button(
-                    "pin-current",
-                    "現在の場所をピン留め",
-                    self.current().path().is_some(),
+            panel = panel.child(
+                nav_row(
+                    ("pin", index),
+                    file_label(&path),
+                    Icon::Folder,
+                    icon,
+                    selected,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.pin_current(cx))),
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.visit_location(location.clone(), cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.pin_menu(path.clone(), event.position, cx)
+                    }),
+                ),
+            );
+        }
+        let panel = panel
+            .child(
+                icon_button("pin-current", Icon::Pin, self.current().path().is_some())
+                    .child("現在の場所をピン留め")
+                    .on_click(cx.listener(|this, _, _, cx| this.pin_current(cx))),
             )
-            .child(self.folder_tree(cx))
+            .child(self.folder_tree(cx));
+        div()
+            .id("sidebar-region")
+            .relative()
+            .w(px(SIDEBAR_WIDTH))
+            .flex_shrink_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(panel)
+            .child(super::scrolling::scrollbars(
+                Some(self.sidebar_scroll.clone()),
+                None,
+            ))
     }
 
     fn address_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -719,7 +752,7 @@ impl Explorer {
                         .min_w_0()
                         .gap_1()
                         .when(index != 0, |row| {
-                            row.child(div().text_color(color(Role::Muted)).child("›"))
+                            row.child(icon(Icon::ChevronRight, px(14.), color(Role::Muted)))
                         })
                         .child(
                             button(("crumb", index), file_label(&path), true)
@@ -753,15 +786,15 @@ impl Explorer {
             .px_2()
             .py_2()
             .bg(color(Role::Panel))
-            .child(self.control("← 戻る", Command::Back, tab.position > 0, cx))
+            .child(self.control("戻る", Command::Back, tab.position > 0, cx))
             .child(self.control(
-                "→ 進む",
+                "進む",
                 Command::Forward,
                 tab.position + 1 < tab.history.len(),
                 cx,
             ))
             .child(self.control(
-                "↑",
+                "上へ",
                 Command::Parent,
                 tab.path().and_then(Path::parent).is_some(),
                 cx,
@@ -788,18 +821,16 @@ impl Explorer {
             )
             .when(tab.path().is_some(), |row| {
                 row.child(
-                    button(
-                        "recursive-search",
-                        if tab.recursive {
-                            "配下 ✓"
-                        } else {
-                            "配下"
-                        },
-                        true,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_recursive(!this.current().recursive, cx)
-                    })),
+                    button("recursive-search", "配下", true)
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when(tab.recursive, |row| {
+                            row.child(icon(Icon::Check, px(14.), color(Role::Accent)))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_recursive(!this.current().recursive, cx)
+                        })),
                 )
             })
     }
@@ -827,7 +858,7 @@ impl Explorer {
             .border_b_1()
             .border_color(color(Role::Border))
             .bg(color(Role::Surface))
-            .child(self.control("＋ 新規フォルダー", Command::NewFolder, folder, cx))
+            .child(self.control("新規フォルダー", Command::NewFolder, folder, cx))
             .child(self.control("切り取り", Command::Cut, files, cx))
             .child(self.control("コピー", Command::Copy, files, cx))
             .child(self.control("貼り付け", Command::Paste, folder, cx))
@@ -867,12 +898,13 @@ impl Explorer {
             .when(!tab.query.trim().is_empty(), |row| {
                 row.child(self.control("ファイルの場所を開く", Command::OpenParent, one, cx))
             })
-            .child(menu_button("表示 ▾", MenuAction::View, cx))
-            .child(menu_button("並べ替え ▾", MenuAction::Sort, cx))
-            .child(menu_button("グループ ▾", MenuAction::Group, cx))
+            .child(menu_button("表示", MenuAction::View, cx))
+            .child(menu_button("並べ替え", MenuAction::Sort, cx))
+            .child(menu_button("グループ", MenuAction::Group, cx))
             .child(div().flex_1())
             .child(
-                button("settings", "設定", true)
+                icon_button("settings", Icon::Settings, true)
+                    .child("設定")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
             )
     }
@@ -923,18 +955,24 @@ impl Explorer {
                     .map(|column| {
                         let kind = column.column;
                         let label = column_label(kind);
-                        let name = if kind == view.sort {
-                            format!("{label} {}", if view.descending { "↓" } else { "↑" })
-                        } else {
-                            label.into()
-                        };
-                        button(("column", kind as usize), name, true)
+                        button_frame(("column", kind as usize), true)
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .w(px(f32::from(column.width)))
                             .flex_shrink_0()
                             .rounded_none()
                             .border_r_1()
                             .border_color(color(Role::Border))
-                            .truncate()
+                            .child(div().min_w_0().truncate().child(label))
+                            .when(kind == view.sort, |button| {
+                                let direction = if view.descending {
+                                    Icon::ArrowDown
+                                } else {
+                                    Icon::ArrowUp
+                                };
+                                button.child(icon(direction, px(14.), color(Role::Muted)))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| this.column_sort(kind, cx)))
                             .on_drag(ColumnDrag(kind), move |_, _, _, app| {
                                 app.new(|_| DragLabel(label.into()))
@@ -1004,7 +1042,20 @@ impl Explorer {
             thumbnail,
             if thumbnail { modified } else { None },
         );
-        let icon = visual_icon(if directory { "▰" } else { "▯" }, asset, metrics.image);
+        let icon = visual_icon(
+            if directory {
+                Icon::Folder
+            } else {
+                Icon::Description
+            },
+            asset,
+            metrics.image,
+            if selected {
+                Role::SelectionText
+            } else {
+                Role::Accent
+            },
+        );
         let mut card = div()
             .id(("file", index))
             .flex()
@@ -1234,6 +1285,12 @@ impl Explorer {
             "項目がない"
         };
         let details = prefs.layout == Layout::Details;
+        let vertical = (!empty).then(|| tab.scroll.0.borrow().base_handle.clone());
+        let horizontal = details.then(|| tab.horizontal_scroll.clone());
+        let wheel = tab.scroll_wheel.clone();
+        let wheel_vertical = vertical.clone();
+        let wheel_horizontal = horizontal.clone();
+        let view = cx.entity_id();
         let content =
             div()
                 .flex_1()
@@ -1275,14 +1332,16 @@ impl Explorer {
                                 .map(|row| match this.assets.projection.row(row, count) {
                                     DisplayRow::Group(label, group_count) => {
                                         let collapsed = this.collapsed.contains(&label);
-                                        button(
+                                        icon_button(
                                             ("group", row),
-                                            format!(
-                                                "{} {label}  ({group_count})",
-                                                if collapsed { "›" } else { "⌄" }
-                                            ),
+                                            if collapsed {
+                                                Icon::ChevronRight
+                                            } else {
+                                                Icon::ExpandMore
+                                            },
                                             true,
                                         )
+                                        .child(format!("{label}  ({group_count})"))
                                         .flex()
                                         .items_center()
                                         .h(px(metrics.height))
@@ -1314,17 +1373,26 @@ impl Explorer {
                     ))
                 });
         div()
-            .id("files-region")
+            .id(("files-region", tab.id))
             .flex_1()
             .min_h_0()
             .min_w_0()
             .relative()
             .flex()
             .flex_col()
-            .when(details, |region| region.overflow_x_scroll())
             .bg(color(Role::Surface))
             .key_context("AltoveRows")
             .track_focus(&self.list_focus)
+            .on_scroll_wheel(move |event, window, app| {
+                wheel.handle(
+                    event,
+                    wheel_vertical.clone(),
+                    wheel_horizontal.clone(),
+                    view,
+                    window,
+                    app,
+                );
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1337,7 +1405,22 @@ impl Explorer {
             .on_drop(cx.listener(|this, paths: &FileDrag, window, cx| {
                 this.drop_paths(paths.paths(), None, window.modifiers().shift, window, cx);
             }))
-            .child(content)
+            .child(
+                div()
+                    .id("files-viewport")
+                    .w_full()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when_some(horizontal.clone(), |region, handle| {
+                        region.track_scroll(&handle)
+                    })
+                    .child(content),
+            )
+            .child(super::scrolling::scrollbars(vertical, horizontal))
     }
 
     fn info_panes(
@@ -1455,27 +1538,28 @@ impl Explorer {
                                 .justify_between()
                                 .gap_2()
                                 .px_1()
-                                .child(button("pdf-prev", "←", page > 0).on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                .child(icon_button("pdf-prev", Icon::ArrowLeft, page > 0).on_click(
+                                    cx.listener(move |this, _, _, cx| {
                                         if page > 0
                                             && let Some((path, _, _)) = &this.panes.key
                                         {
                                             this.preview_page(path.clone(), page - 1);
                                             cx.notify();
                                         }
-                                    },
-                                )))
-                                .child(format!("{} / {pages}", page + 1))
-                                .child(button("pdf-next", "→", page + 1 < pages).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        if page + 1 < pages
-                                            && let Some((path, _, _)) = &this.panes.key
-                                        {
-                                            this.preview_page(path.clone(), page + 1);
-                                            cx.notify();
-                                        }
                                     }),
-                                )),
+                                ))
+                                .child(format!("{} / {pages}", page + 1))
+                                .child(
+                                    icon_button("pdf-next", Icon::ArrowRight, page + 1 < pages)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if page + 1 < pages
+                                                && let Some((path, _, _)) = &this.panes.key
+                                            {
+                                                this.preview_page(path.clone(), page + 1);
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
                         )
                         .child(
                             img(image.clone())
@@ -1505,7 +1589,7 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        theme::update(window);
+        theme::update(window, self.settings.0.0.borrow().theme);
         self.sync_caption(window);
         self.reset_selection_panes(cx);
         for image in self.assets.retired_previews.drain(..) {
@@ -1654,7 +1738,7 @@ pub(super) fn file_list(
         .track_scroll(scroll)
         .flex_1()
         .min_h_0()
-        .overflow_x_hidden()
+        .overflow_hidden()
 }
 
 fn path_for_item(this: &Explorer, index: usize) -> Option<PathBuf> {
@@ -1670,6 +1754,10 @@ fn button(
     label: impl Into<gpui::SharedString>,
     enabled: bool,
 ) -> Stateful<Div> {
+    button_frame(id, enabled).child(label.into())
+}
+
+fn button_frame(id: impl Into<gpui::ElementId>, enabled: bool) -> Stateful<Div> {
     div()
         .id(id)
         .px_2()
@@ -1681,23 +1769,39 @@ fn button(
                 .cursor_pointer()
                 .hover(|style| style.bg(color(Role::Hover)))
         })
-        .child(label.into())
+}
+
+fn icon_button(id: impl Into<gpui::ElementId>, symbol: Icon, enabled: bool) -> Stateful<Div> {
+    button_frame(id, enabled)
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(icon(
+            symbol,
+            px(16.),
+            color(if enabled { Role::Ink } else { Role::Muted }),
+        ))
 }
 
 fn menu_button(label: &'static str, menu: MenuAction, cx: &Context<Explorer>) -> Stateful<Div> {
-    button(label, label, true).on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-            window.focus(&this.list_focus);
-            this.options_menu(menu, event.position, cx);
-        }),
-    )
+    button(label, label, true)
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(icon(Icon::ExpandMore, px(14.), color(Role::Ink)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                window.focus(&this.list_focus);
+                this.options_menu(menu, event.position, cx);
+            }),
+        )
 }
 
 fn nav_row(
     id: impl Into<gpui::ElementId>,
     label: String,
-    glyph: &'static str,
+    fallback: Icon,
     image: Option<Arc<RenderImage>>,
     selected: bool,
 ) -> Stateful<Div> {
@@ -1728,7 +1832,16 @@ fn nav_row(
                 Role::Hover
             }))
         })
-        .child(visual_icon(glyph, image, 20))
+        .child(visual_icon(
+            fallback,
+            image,
+            20,
+            if selected {
+                Role::SelectionText
+            } else {
+                Role::Accent
+            },
+        ))
         .child(div().min_w_0().truncate().child(label))
 }
 
@@ -1748,9 +1861,9 @@ fn selection_checkbox(index: usize, selected: bool, cx: &Context<Explorer>) -> S
         } else {
             Role::Surface
         }))
-        .text_color(color(Role::SelectionText))
-        .text_xs()
-        .when(selected, |check| check.child("✓"))
+        .when(selected, |check| {
+            check.child(icon(Icon::Check, px(12.), color(Role::SelectionText)))
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -1764,7 +1877,12 @@ fn selection_checkbox(index: usize, selected: bool, cx: &Context<Explorer>) -> S
         .on_click(|_, _, app| app.stop_propagation())
 }
 
-fn visual_icon(glyph: &'static str, image: Option<Arc<RenderImage>>, size: u32) -> AnyElement {
+fn visual_icon(
+    fallback: Icon,
+    image: Option<Arc<RenderImage>>,
+    size: u32,
+    tint: Role,
+) -> AnyElement {
     let side = px(size as f32);
     if let Some(image) = image {
         img(image)
@@ -1781,9 +1899,11 @@ fn visual_icon(glyph: &'static str, image: Option<Arc<RenderImage>>, size: u32) 
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px((size as f32 * 0.78).clamp(13., 54.)))
-            .text_color(color(Role::Accent))
-            .child(glyph)
+            .child(icon(
+                fallback,
+                px((size as f32 * 0.78).clamp(13., 54.)),
+                color(tint),
+            ))
             .into_any_element()
     }
 }
@@ -1932,9 +2052,9 @@ mod tests {
     use super::{Items, Projection, file_list};
 
     #[test]
-    fn file_list_keeps_vertical_wheel_scrolling() {
+    fn file_list_leaves_wheel_handling_to_the_files_region() {
         let mut list = file_list(1, 3, UniformListScrollHandle::new(), |_, _, _| Vec::new());
-        assert_eq!(list.style().overflow.y, Some(Overflow::Scroll));
+        assert_eq!(list.style().overflow.y, Some(Overflow::Hidden));
         assert_eq!(list.style().overflow.x, Some(Overflow::Hidden));
     }
 
