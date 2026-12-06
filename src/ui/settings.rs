@@ -1,6 +1,8 @@
+use std::{ops::RangeInclusive, rc::Rc};
+
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Pixels, ScrollHandle, Window, deferred, div, point,
-    prelude::*, px,
+    AnyElement, Context, Entity, FocusHandle, MouseButton, MouseMoveEvent, Pixels, ScrollHandle,
+    Window, deferred, div, point, prelude::*, px,
 };
 
 use crate::{
@@ -27,6 +29,33 @@ pub(in crate::ui) struct SettingsPanel {
     wheel: WheelState,
     font_picker: bool,
     fonts: Option<Vec<String>>,
+    item_mode_anchor: Option<String>,
+    item_mode_paint: Option<ItemModePaint>,
+}
+
+#[derive(Clone)]
+pub(super) struct ItemModeRow {
+    keys: Rc<[String]>,
+    index: usize,
+}
+
+impl ItemModeRow {
+    fn key(&self) -> &str {
+        &self.keys[self.index]
+    }
+
+    fn range_from(&self, anchor: Option<&str>) -> RangeInclusive<usize> {
+        let first = anchor
+            .and_then(|key| self.keys.iter().position(|visible| visible == key))
+            .unwrap_or(self.index);
+        first.min(self.index)..=first.max(self.index)
+    }
+}
+
+struct ItemModePaint {
+    mode: DisplayMode,
+    last: String,
+    changed: bool,
 }
 
 impl SettingsPanel {
@@ -42,6 +71,8 @@ impl SettingsPanel {
             wheel: WheelState::default(),
             font_picker: false,
             fonts: None,
+            item_mode_anchor: None,
+            item_mode_paint: None,
         }
     }
 
@@ -283,6 +314,7 @@ impl Explorer {
 
     pub(super) fn set_settings(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menu();
+        self.reset_item_mode_selection();
         self.modal_settings = show;
         if show {
             self.focus_settings_search(window, cx);
@@ -303,6 +335,7 @@ impl Explorer {
         if self.settings_panel.query.read(cx).value().is_empty() {
             self.set_settings(false, window, cx);
         } else {
+            self.reset_item_mode_selection();
             self.settings_panel.clear_query(cx);
             self.focus_settings_search(window, cx);
             cx.notify();
@@ -319,6 +352,7 @@ impl Explorer {
         if self.modal_settings {
             match event {
                 InputEvent::Changed => {
+                    self.reset_item_mode_selection();
                     self.settings_panel.reset_scroll();
                     cx.notify();
                 }
@@ -363,6 +397,7 @@ impl Explorer {
                     .when(!selected, |row| row.hover(|row| row.bg(color(Role::Hover))))
                     .child(category.title())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.reset_item_mode_selection();
                         this.settings_panel.category = category;
                         this.settings_panel.clear_query(cx);
                         cx.notify();
@@ -431,6 +466,15 @@ impl Explorer {
                 .tab_group()
                 .tab_index(0)
                 .tab_stop(false)
+                .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
+                    if event.button == MouseButton::Left {
+                        this.finish_item_mode_paint();
+                    }
+                }))
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.finish_item_mode_paint()),
+                )
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
                         "escape" => this.revert_settings_search(window, cx),
@@ -510,6 +554,7 @@ impl Explorer {
                                                     ))
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
+                                                            this.reset_item_mode_selection();
                                                             this.settings_panel.clear_query(cx);
                                                             this.focus_settings_search(window, cx);
                                                             cx.notify();
@@ -996,20 +1041,36 @@ impl Explorer {
             .chain(TOOLBAR_EXTRA.iter().map(|(key, title, _)| (*key, *title)))
             .map(|(key, title)| (format!("toolbar:{key}"), title.to_owned()))
             .collect();
-        for (heading, items) in [
+        let groups = [
             ("ツールバー", toolbar),
             ("Altove メニュー", self.menu_display_items()),
             ("ナビゲーション", self.navigation_display_items()),
-        ] {
-            let items: Vec<_> = items
-                .into_iter()
-                .filter(|(_, title)| {
-                    filter.includes(
-                        Category::ItemDisplay,
-                        &[heading, title, "アイコン 文字 非表示"],
-                    )
-                })
-                .collect();
+        ]
+        .map(|(heading, mut items)| {
+            items.retain(|(_, title)| {
+                filter.includes(
+                    Category::ItemDisplay,
+                    &[heading, title, "アイコン 文字 非表示"],
+                )
+            });
+            (heading, items)
+        });
+        let keys: Rc<[String]> = groups
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|(key, _)| key.clone()))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        rows.push(
+            div()
+                .text_xs()
+                .text_color(color(Role::Muted))
+                .child("表示方法を押したままなぞると連続適用。Shift＋クリックで範囲に適用。")
+                .into_any_element(),
+        );
+        let mut index = 0;
+        for (heading, items) in groups {
             if items.is_empty() {
                 continue;
             }
@@ -1022,12 +1083,21 @@ impl Explorer {
             );
             rows.extend(items.into_iter().map(|(key, title)| {
                 let selected = prefs.appearance.item_mode(&key);
+                let item = ItemModeRow {
+                    keys: keys.clone(),
+                    index,
+                };
+                index += 1;
+                let paint_item = item.clone();
                 div()
-                    .id(gpui::SharedString::from(key.clone()))
+                    .id(gpui::SharedString::from(key))
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap(px(2.))
+                    .on_mouse_move(cx.listener(move |this, event, _, cx| {
+                        this.paint_item_mode(&paint_item, event, cx);
+                    }))
                     .child(div().min_w(px(146.)).flex_1().child(title))
                     .children(
                         [
@@ -1041,7 +1111,7 @@ impl Explorer {
                         .map(|(index, (mode, title))| {
                             self.control_button(
                                 ("display-mode", index),
-                                Choice::new(title, Control::ItemMode(key.clone(), mode))
+                                Choice::new(title, Control::ItemMode(item.clone(), mode))
                                     .marked(selected == mode),
                                 cx,
                             )
@@ -1050,6 +1120,105 @@ impl Explorer {
                     .into_any_element()
             }));
         }
+    }
+
+    pub(super) fn begin_item_mode_paint(
+        &mut self,
+        item: &ItemModeRow,
+        mode: DisplayMode,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if extend {
+            self.select_item_mode(item, mode, true, cx);
+            return;
+        }
+        self.finish_item_mode_paint();
+        let key = item.key().to_owned();
+        let changed = self.apply_item_modes(&item.keys[item.range_from(None)], mode, cx);
+        self.settings_panel.item_mode_anchor = Some(key.clone());
+        self.settings_panel.item_mode_paint = Some(ItemModePaint {
+            mode,
+            last: key,
+            changed,
+        });
+    }
+
+    pub(super) fn select_item_mode(
+        &mut self,
+        item: &ItemModeRow,
+        mode: DisplayMode,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_item_mode_paint();
+        let anchor = self
+            .settings_panel
+            .item_mode_anchor
+            .as_deref()
+            .filter(|key| extend && item.keys.iter().any(|visible| visible.as_str() == *key));
+        let range = item.range_from(anchor);
+        if anchor.is_none() {
+            self.settings_panel.item_mode_anchor = Some(item.key().to_owned());
+        }
+        if self.apply_item_modes(&item.keys[range], mode, cx) {
+            self.settings.0.1.save(&self.settings.0.0.borrow());
+        }
+    }
+
+    fn paint_item_mode(
+        &mut self,
+        item: &ItemModeRow,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_item_mode_paint();
+            return;
+        }
+        let Some(mut paint) = self.settings_panel.item_mode_paint.take() else {
+            return;
+        };
+        if paint.last != item.key() {
+            let range = item.range_from(Some(&paint.last));
+            paint.changed |= self.apply_item_modes(&item.keys[range], paint.mode, cx);
+            item.key().clone_into(&mut paint.last);
+        }
+        self.settings_panel.item_mode_paint = Some(paint);
+    }
+
+    fn apply_item_modes(&self, keys: &[String], mode: DisplayMode, cx: &mut Context<Self>) -> bool {
+        let mut prefs = self.settings.0.0.borrow_mut();
+        let mut changed = false;
+        for key in keys {
+            if prefs.appearance.item_mode(key) != mode {
+                if mode == DisplayMode::Both {
+                    prefs.appearance.items.remove(key);
+                } else {
+                    prefs.appearance.items.insert(key.clone(), mode);
+                }
+                changed = true;
+            }
+        }
+        drop(prefs);
+        if changed {
+            cx.refresh_windows();
+        }
+        changed
+    }
+
+    pub(in crate::ui) fn finish_item_mode_paint(&mut self) {
+        if let Some(paint) = self.settings_panel.item_mode_paint.take() {
+            self.settings_panel.item_mode_anchor = Some(paint.last);
+            if paint.changed {
+                self.settings.0.1.save(&self.settings.0.0.borrow());
+            }
+        }
+    }
+
+    fn reset_item_mode_selection(&mut self) {
+        self.finish_item_mode_paint();
+        self.settings_panel.item_mode_anchor = None;
     }
 
     fn column_setting(
@@ -1119,7 +1288,24 @@ impl Explorer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Category, ContextMenuStyle, Filter, Theme, ThemeKind};
+    use super::{Category, ContextMenuStyle, Filter, ItemModeRow, Theme, ThemeKind};
+
+    #[test]
+    fn item_mode_ranges_include_both_ends_and_use_the_visible_order() {
+        let keys: std::rc::Rc<[String]> = ["one", "three", "five"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let top = ItemModeRow {
+            keys: keys.clone(),
+            index: 0,
+        };
+        let bottom = ItemModeRow { keys, index: 2 };
+        assert_eq!(top.range_from(Some("five")), 0..=2);
+        assert_eq!(bottom.range_from(Some("one")), 0..=2);
+        assert_eq!(bottom.range_from(Some("two")), 2..=2);
+        assert_eq!(bottom.range_from(Some("five")), 2..=2);
+    }
 
     #[test]
     fn whitespace_search_keeps_the_selected_category() {

@@ -31,6 +31,7 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `QuickAccessMenu` は左ペインの右クリックメニューから別タブを開き、ホームのフォルダーをクイックアクセスから削除できることを検証する。
 - `WindowDrag` はタブ行の空白の判定、右ドラッグの既定値と有効時の移動、最大化からの復元、通常の右クリックメニューを検証する。
 - `FolderSizes` は空フォルダーと配下にファイルがあるフォルダーのサイズ表示を確認し、下位フォルダー内のファイル追加・容量変更・フォルダー間の移動・削除が自動で反映されることを検証する。
+- `ItemDisplayModes` は「項目の表示」で左ドラッグを始めた表示方法が複数行に適用されること、ボタンを離すと適用が止まること、Shift＋クリックの逆順の範囲適用が保存されることを検証する。
 
 ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。このビルドでは、テストランナーが指定した非入力デスクトップ上でのみ最前面チェックを省き、Windows のメニューを実際に描画する。通常の Release の最前面制御は、このケースでは未検証。`-Binary` と `NativeMenu` を併用するなら、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
 

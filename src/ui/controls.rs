@@ -4,8 +4,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, Pixels, Point, RenderImage, ScrollHandle,
-    SharedString, Window, anchored, deferred, div, img, point, prelude::*, px,
+    AnyElement, ClickEvent, ClipboardItem, Context, FontWeight, MouseButton, MouseDownEvent,
+    Pixels, Point, RenderImage, ScrollHandle, SharedString, Window, anchored, deferred, div, img,
+    point, prelude::*, px,
 };
 use windows::Win32::{
     Foundation::{HWND, POINT},
@@ -221,7 +222,7 @@ impl Toggle {
 #[derive(Clone)]
 enum Control {
     Command(Command),
-    ItemMode(String, DisplayMode),
+    ItemMode(settings::ItemModeRow, DisplayMode),
     FontSize { minimum: bool, delta: i8 },
     ChooseFont,
     FontFamily(Option<String>),
@@ -1352,6 +1353,11 @@ impl Explorer {
             focused,
             ..
         } = choice;
+        let item_mode = match &control {
+            Control::ItemMode(item, mode) => Some((item.clone(), *mode)),
+            _ => None,
+        };
+        let handles_mouse_press = item_mode.is_some();
         let highlighted = marked || focused;
         let submenu = matches!(control, Control::Show(..));
         let foreground = color(if highlighted {
@@ -1387,9 +1393,20 @@ impl Explorer {
                             Role::Hover
                         }))
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.use_control(control.clone(), window, cx);
+                    .when_some(item_mode, |row, (item, mode)| {
+                        row.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.begin_item_mode_paint(&item, mode, event.modifiers.shift, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, event, window, cx| {
+                        if !handles_mouse_press || matches!(event, ClickEvent::Keyboard(_)) {
+                            cx.stop_propagation();
+                            this.use_control(control.clone(), window, cx);
+                        }
                     }))
             })
             .when(
@@ -1563,16 +1580,7 @@ impl Explorer {
         }
         match control {
             Control::Command(command) => self.dispatch(command, window, cx),
-            Control::ItemMode(key, mode) => self.change_preferences(
-                |prefs| {
-                    if mode == DisplayMode::Both {
-                        prefs.appearance.items.remove(&key);
-                    } else {
-                        prefs.appearance.items.insert(key, mode);
-                    }
-                },
-                cx,
-            ),
+            Control::ItemMode(item, mode) => self.select_item_mode(&item, mode, false, cx),
             Control::FontSize { minimum, delta } => self.change_preferences(
                 |prefs| {
                     let style = &mut prefs.appearance;

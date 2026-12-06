@@ -231,6 +231,60 @@ public sealed class PrivateDesktop : IDisposable
         Post(window, right ? 0x0205u : 0x0202u, 0, point);
     }
 
+    public void ShiftClick(IntPtr window, int clientX, int clientY)
+    {
+        RequireClientPoint(window, clientX, clientY);
+        uint targetThread = GetWindowThreadProcessId(window, out _);
+        int point = PackedPoint(clientX, clientY);
+        Exception failure = null;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                if (!SetThreadDesktop(desktop))
+                    throw LastError("SetThreadDesktop");
+                uint sourceThread = GetCurrentThreadId();
+                var previous = new byte[256];
+                GetKeyboardState(previous); // Initialize the private thread's input queue.
+                if (!AttachThreadInput(sourceThread, targetThread, true))
+                    throw LastError("AttachThreadInput");
+                try
+                {
+                    if (!GetKeyboardState(previous))
+                        throw LastError("GetKeyboardState");
+                    var shifted = (byte[])previous.Clone();
+                    shifted[0x10] |= 0x80; // VK_SHIFT
+                    shifted[0xa0] |= 0x80; // VK_LSHIFT
+                    if (!SetKeyboardState(shifted))
+                        throw LastError("SetKeyboardState");
+                    try
+                    {
+                        Send(window, 0x0200, point, 4); // WM_MOUSEMOVE, MK_SHIFT
+                        Send(window, 0x0201, point, 5); // WM_LBUTTONDOWN, MK_SHIFT | MK_LBUTTON
+                        Send(window, 0x0202, point, 4); // WM_LBUTTONUP, MK_SHIFT
+                    }
+                    finally
+                    {
+                        SetKeyboardState(previous);
+                    }
+                }
+                finally
+                {
+                    AttachThreadInput(sourceThread, targetThread, false);
+                }
+            }
+            catch (Exception error)
+            {
+                failure = error;
+            }
+        }) { IsBackground = true };
+        worker.Start();
+        if (!worker.Join(5000))
+            throw new TimeoutException("The private Shift click did not complete.");
+        if (failure != null)
+            throw new InvalidOperationException("The private Shift click failed.", failure);
+    }
+
     public void MovePointer(IntPtr window, int clientX, int clientY)
     {
         RequireClientPoint(window, clientX, clientY);
@@ -687,6 +741,14 @@ public sealed class PrivateDesktop : IDisposable
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetThreadDesktop(IntPtr desktop);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool AttachThreadInput(uint source, uint target, bool attach);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetKeyboardState([Out] byte[] state);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetKeyboardState(byte[] state);
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll")]
     private static extern IntPtr GetProcessWindowStation();
@@ -744,6 +806,8 @@ public sealed class PrivateDesktop : IDisposable
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, ref SecurityAttributes security, uint creation, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(SafeFileHandle process, uint timeout);
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetExitCodeProcess(SafeFileHandle process, out uint code);
 }

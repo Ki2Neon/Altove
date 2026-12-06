@@ -19,6 +19,7 @@ namespace Altove.UiTests
         private const int DraculaMuted = 0xbfc0cf;
         private const int DraculaAccent = 0xbd93f9;
         private const int DraculaHover = 0x343746;
+        private const int DraculaSelected = 0x44475a;
         private const int DarkAccent = 0x79d4d1;
         private const int GitHubLightSurface = 0xffffff;
         private const int GitHubLightPanel = 0xf6f8fa;
@@ -76,9 +77,104 @@ namespace Altove.UiTests
                 case "FolderSizes":
                     FolderSizes(executable, artifactDirectory);
                     break;
+                case "ItemDisplayModes":
+                    ItemDisplayModes(executable, artifactDirectory);
+                    break;
                 default:
                     throw new ArgumentException("Unknown UI scenario: " + name, nameof(name));
             }
+        }
+
+        private static void ItemDisplayModes(string executable, string artifacts)
+        {
+            using var desktop = new PrivateDesktop(executable, null, artifacts, DraculaSettings);
+            IntPtr window = desktop.WaitForWindow("ホーム");
+            var client = desktop.Client(window);
+            var scale = new Scale(client.Dpi);
+            int bodyTop = scale.Pixels(TabRowHeight);
+            int bodyHeight = client.Height - bodyTop;
+            int dialogWidth = Math.Min(scale.Pixels(840), client.Width - scale.Pixels(32));
+            int dialogRight = (client.Width + dialogWidth) / 2;
+            int dialogTop = bodyTop + Math.Max(scale.Pixels(16), (bodyHeight - scale.Pixels(650)) / 2);
+            int iconX = dialogRight - scale.Pixels(202);
+            int textX = dialogRight - scale.Pixels(127);
+            int hiddenX = dialogRight - scale.Pixels(53);
+            int pitch = scale.Pixels(30);
+            int firstY = -1;
+            var selectedColumn = new Region(dialogRight - scale.Pixels(362),
+                dialogTop + scale.Pixels(124), scale.Pixels(92), scale.Pixels(122));
+
+            desktop.Click(window, client.Width - scale.Pixels(30), scale.Pixels(108));
+            var header = new Region(dialogRight - dialogWidth + scale.Pixels(12),
+                dialogTop + scale.Pixels(7), scale.Pixels(90), scale.Pixels(36));
+            WaitForFrame(window, artifacts, "item-display-settings", frame =>
+                header.Count(frame, DraculaPanel) > header.Area / 3
+                    ? null : "The settings header did not render.");
+            desktop.TypeText(window, "ツールバー");
+
+            Region Cell(int x, int y) =>
+                new Region(x - scale.Pixels(17), y - scale.Pixels(6), scale.Pixels(34), scale.Pixels(12));
+            bool Selected(VisualFrame frame, int x, int y)
+            {
+                var region = Cell(x, y);
+                return region.Count(frame, DraculaSelected) > region.Area / 3;
+            }
+            bool HasMode(string text, string key, string mode) =>
+                Regex.IsMatch(text, "\"" + Regex.Escape("toolbar:" + key) + "\"\\s*:\\s*\"" + mode + "\"");
+
+            WaitForFrame(window, artifacts, "item-display-before", frame =>
+            {
+                int top = selectedColumn.FindFirstRow(frame, DraculaSelected);
+                if (top < 0)
+                    return "Toolbar item display choices did not render.";
+                firstY = top + scale.Pixels(12);
+                int bothX = dialogRight - scale.Pixels(314);
+                return Enumerable.Range(0, 5).All(row => Selected(frame, bothX, firstY + row * pitch))
+                    ? null : "The first five toolbar rows did not show their default display method.";
+            });
+
+            desktop.Drag(window, iconX, firstY, textX, firstY + 2 * pitch, () =>
+                WaitForFrame(window, artifacts, "item-display-during-drag", frame =>
+                    Enumerable.Range(0, 3).All(row => Selected(frame, iconX, firstY + row * pitch))
+                        ? null : "The drag did not keep using its starting display method."));
+            WaitForState(() =>
+            {
+                string text = ReadShared(desktop.PreferencesPath);
+                return HasMode(text, "back", "icon_only") && HasMode(text, "forward", "icon_only")
+                    && HasMode(text, "parent", "icon_only");
+            }, "Dragging did not persist the first three icon-only settings.");
+
+            int refreshY = firstY + 3 * pitch;
+            int chooseFolderY = firstY + 4 * pitch;
+            desktop.MovePointer(window, hiddenX, chooseFolderY);
+            var releasedCell = Cell(hiddenX, chooseFolderY);
+            WaitForFrame(window, artifacts, "item-display-released", frame =>
+                releasedCell.Count(frame, DraculaHover) > releasedCell.Area / 3
+                    ? null : "Moving after release still applied the display method.");
+
+            desktop.Click(window, textX, refreshY);
+            WaitForState(() => HasMode(ReadShared(desktop.PreferencesPath), "refresh", "text_only"),
+                "The plain click did not persist the anchor row's setting.");
+            desktop.ShiftClick(window, hiddenX, firstY);
+            WaitForState(() =>
+            {
+                string text = ReadShared(desktop.PreferencesPath);
+                return new[] { "back", "forward", "parent", "refresh" }
+                    .All(key => HasMode(text, key, "hidden")) && !text.Contains("\"toolbar:choose-folder\"");
+            }, "Shift-click did not persist the reverse inclusive range with its selected method.");
+            WaitForFrame(window, artifacts, "item-display-shift-range", frame =>
+                Enumerable.Range(0, 4).All(row => Selected(frame, hiddenX, firstY + row * pitch))
+                    ? null : "The selected Shift range did not repaint.");
+
+            desktop.ShiftClick(window, textX, firstY + pitch);
+            WaitForState(() =>
+            {
+                string text = ReadShared(desktop.PreferencesPath);
+                return HasMode(text, "back", "hidden")
+                    && new[] { "forward", "parent", "refresh" }.All(key => HasMode(text, key, "text_only"))
+                    && !text.Contains("\"toolbar:choose-folder\"");
+            }, "A second Shift-click changed the anchor or applied the method outside its range.");
+            RequireCleanExit(desktop);
         }
 
         private static void ThemedWindowsMenu(string executable, string artifacts)

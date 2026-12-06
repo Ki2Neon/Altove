@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Run')]
     [ValidateSet('ContextMenu', 'ThemeGroups', 'NativeMenu', 'ThemedWindowsMenu',
         'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', 'TitleBar',
-        'QuickAccessMenu', 'WindowDrag', 'FolderSizes', IgnoreCase = $false)]
+        'QuickAccessMenu', 'WindowDrag', 'FolderSizes', 'ItemDisplayModes', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -39,6 +39,7 @@ if ($List) {
     'QuickAccessMenu     左ペインの右クリックメニューとクイックアクセスからの削除を検証'
     'WindowDrag          右ドラッグの既定値・ウィンドウの移動・通常の右クリックを検証'
     'FolderSizes         フォルダーのサイズ表示と配下変更時の自動更新を検証'
+    'ItemDisplayModes    項目の表示のドラッグ適用・Shift 範囲適用を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }

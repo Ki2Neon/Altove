@@ -553,6 +553,7 @@ impl Explorer {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.completion.invalidate();
+                this.finish_item_mode_paint();
                 cx.notify();
             }
         })
@@ -2277,6 +2278,7 @@ impl Explorer {
 
     fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.operation.is_none() && !self.native_command_running() {
+            self.finish_item_mode_paint();
             return true;
         }
         self.status = Some("実行中のファイル操作が完了するまで待ってください".into());
