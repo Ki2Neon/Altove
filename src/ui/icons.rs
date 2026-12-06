@@ -5,7 +5,7 @@ use md_icons::outlined;
 
 macro_rules! icons {
     ($($variant:ident => $name:literal, $asset:ident;)*) => {
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub(crate) enum Icon {
             $($variant,)*
         }
@@ -34,24 +34,56 @@ icons! {
     ArrowLeft => "arrow_back", ICON_ARROW_BACK;
     ArrowRight => "arrow_forward", ICON_ARROW_FORWARD;
     ArrowUp => "arrow_upward", ICON_ARROW_UPWARD;
+    Block => "block", ICON_BLOCK;
+    Calendar => "calendar_today", ICON_CALENDAR_TODAY;
+    Category => "category", ICON_CATEGORY;
     Check => "check", ICON_CHECK;
+    Checkbox => "check_box", ICON_CHECK_BOX;
     ChevronRight => "chevron_right", ICON_CHEVRON_RIGHT;
     Close => "close", ICON_CLOSE;
     Computer => "computer", ICON_COMPUTER;
+    Copy => "content_copy", ICON_CONTENT_COPY;
+    Cut => "content_cut", ICON_CONTENT_CUT;
     Delete => "delete", ICON_DELETE;
+    DeleteForever => "delete_forever", ICON_DELETE_FOREVER;
+    DensitySmall => "density_small", ICON_DENSITY_SMALL;
     Description => "description", ICON_DESCRIPTION;
+    DockLeft => "dock_to_left", ICON_DOCK_TO_LEFT;
+    Edit => "edit", ICON_EDIT;
     ExpandMore => "expand_more", ICON_EXPAND_MORE;
     Folder => "folder", ICON_FOLDER;
     FolderAdd => "create_new_folder", ICON_CREATE_NEW_FOLDER;
+    FolderOpen => "folder_open", ICON_FOLDER_OPEN;
+    Grid => "grid_view", ICON_GRID_VIEW;
     Home => "home", ICON_HOME;
     Hourglass => "hourglass_top", ICON_HOURGLASS_TOP;
+    Info => "info", ICON_INFO;
+    Link => "link", ICON_LINK;
     Network => "schema", ICON_SCHEMA;
+    OpenNew => "open_in_new", ICON_OPEN_IN_NEW;
     Palette => "palette", ICON_PALETTE;
+    Paste => "content_paste", ICON_CONTENT_PASTE;
     Pin => "push_pin", ICON_PUSH_PIN;
+    Preview => "preview", ICON_PREVIEW;
     Refresh => "refresh", ICON_REFRESH;
     Remove => "remove", ICON_REMOVE;
+    Restore => "restore_from_trash", ICON_RESTORE_FROM_TRASH;
     Search => "search", ICON_SEARCH;
     Settings => "settings", ICON_SETTINGS;
+    Sort => "sort", ICON_SORT;
+    SortByName => "sort_by_alpha", ICON_SORT_BY_ALPHA;
+    Tab => "tab", ICON_TAB;
+    TabDuplicate => "tab_duplicate", ICON_TAB_DUPLICATE;
+    TabMove => "tab_move", ICON_TAB_MOVE;
+    TableRows => "table_rows", ICON_TABLE_ROWS;
+    Unpin => "keep_off", ICON_KEEP_OFF;
+    Usage => "data_usage", ICON_DATA_USAGE;
+    ViewColumn => "view_column", ICON_VIEW_COLUMN;
+    ViewList => "view_list", ICON_VIEW_LIST;
+    ViewModule => "view_module", ICON_VIEW_MODULE;
+    VisibilityOff => "visibility_off", ICON_VISIBILITY_OFF;
+    Window => "window", ICON_WINDOW;
+    Workspaces => "workspaces", ICON_WORKSPACES;
 }
 
 pub(crate) fn icon(symbol: Icon, size: Pixels, tint: Rgba) -> Svg {

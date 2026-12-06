@@ -5,8 +5,8 @@ use gpui::{
 
 use crate::{
     input::{Input, InputEvent},
-    prefs::{Column, ColumnPrefs, Preferences, Startup, ViewPrefs},
-    theme::{Role, Theme, color, scrim},
+    prefs::{Column, ColumnPrefs, ContextMenuStyle, Preferences, Startup, ViewPrefs},
+    theme::{Role, Theme, ThemeKind, color, scrim},
     ui::{
         icons::{Icon, icon},
         scrolling::scrollbars,
@@ -118,6 +118,47 @@ impl Filter {
                 .join(" "),
         );
         self.words.iter().all(|word| haystack.contains(word))
+    }
+
+    fn themes(&self, kind: ThemeKind) -> impl Iterator<Item = (usize, Theme)> + '_ {
+        Theme::ALL
+            .into_iter()
+            .enumerate()
+            .filter(move |(_, theme)| {
+                theme.kind() == kind
+                    && self.includes(
+                        Category::Appearance,
+                        &[
+                            theme.label(),
+                            theme.search_terms(),
+                            "テーマ 配色 theme color palette",
+                        ],
+                    )
+            })
+    }
+
+    fn menu_styles(&self) -> impl Iterator<Item = (usize, ContextMenuStyle, &'static str)> + '_ {
+        [
+            (ContextMenuStyle::Altove, "Altove（テーマに連動）", "themed"),
+            (
+                ContextMenuStyle::WindowsClassic,
+                "Windows クラシック（Windows の外観）",
+                "classic native shell ネイティブ",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, title, terms))| {
+            self.includes(
+                Category::Interaction,
+                &[
+                    title,
+                    terms,
+                    "右クリックメニュー コンテキストメニュー context menu right click",
+                ],
+            )
+        })
+        .map(|(index, (style, title, _))| (index, style, title))
     }
 }
 
@@ -457,33 +498,36 @@ impl Explorer {
         let mut rows = Vec::new();
         match category {
             Category::Appearance => {
-                let themes = Theme::ALL
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, theme)| {
-                        includes(&[
-                            theme.label(),
-                            theme.search_terms(),
-                            "テーマ 配色 theme color palette",
-                        ])
-                    })
-                    .map(|(index, theme)| {
-                        self.control_button(
-                            ("theme-setting", index),
-                            Choice::new(theme.label(), Control::Theme(theme))
-                                .marked(theme == prefs.theme)
-                                .swatches(theme.swatches()),
-                            cx,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if !themes.is_empty() {
-                    rows.push(
-                        div()
-                            .text_color(color(Role::Muted))
-                            .child("テーマ")
-                            .into_any_element(),
-                    );
+                for (kind, heading) in [
+                    (ThemeKind::System, None),
+                    (ThemeKind::Light, Some("ライトテーマ")),
+                    (ThemeKind::Dark, Some("ダークテーマ")),
+                ] {
+                    let themes = filter
+                        .themes(kind)
+                        .map(|(index, theme)| {
+                            self.control_button(
+                                ("theme-setting", index),
+                                Choice::new(theme.label(), Control::Theme(theme))
+                                    .marked(theme == prefs.theme)
+                                    .swatches(theme.swatches()),
+                                cx,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if themes.is_empty() {
+                        continue;
+                    }
+                    if let Some(heading) = heading {
+                        rows.push(
+                            div()
+                                .pt_3()
+                                .text_color(color(Role::Muted))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(heading)
+                                .into_any_element(),
+                        );
+                    }
                     rows.push(
                         div()
                             .flex()
@@ -594,6 +638,26 @@ impl Explorer {
                     prefs,
                     cx,
                 ));
+                let mut styles = filter.menu_styles().peekable();
+                if styles.peek().is_some() {
+                    rows.push(
+                        div()
+                            .pt_3()
+                            .text_color(color(Role::Muted))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("右クリックメニュー")
+                            .into_any_element(),
+                    );
+                    rows.extend(styles.map(|(index, style, title)| {
+                        self.control_button(
+                            ("context-menu-style", index),
+                            Choice::new(title, Control::ContextMenuStyle(style))
+                                .marked(style == prefs.context_menu),
+                            cx,
+                        )
+                        .into_any_element()
+                    }));
+                }
             }
             Category::Columns => {
                 for (index, setting) in view.columns.iter().enumerate() {
@@ -762,7 +826,7 @@ impl Explorer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Category, Filter};
+    use super::{Category, ContextMenuStyle, Filter, Theme, ThemeKind};
 
     #[test]
     fn whitespace_search_keeps_the_selected_category() {
@@ -785,5 +849,55 @@ mod tests {
             Filter::new(Category::Files, "幅 SIZE")
                 .includes(Category::Columns, &["サイズ", "幅 size"])
         );
+    }
+
+    #[test]
+    fn appearance_groups_include_system_and_all_presets_once() {
+        let filter = Filter::new(Category::Appearance, "");
+        let themes = |kind| {
+            filter
+                .themes(kind)
+                .map(|(_, theme)| theme)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(themes(ThemeKind::System), [Theme::System]);
+        assert_eq!(
+            themes(ThemeKind::Light),
+            [
+                Theme::Light,
+                Theme::GitHubLight,
+                Theme::VisualStudioLight,
+                Theme::LightOwl,
+                Theme::SolarizedLight,
+            ],
+        );
+        let grouped = [ThemeKind::System, ThemeKind::Light, ThemeKind::Dark]
+            .into_iter()
+            .flat_map(|kind| filter.themes(kind).map(|(index, _)| index));
+        let mut indexes = grouped.collect::<Vec<_>>();
+        indexes.sort_unstable();
+        assert_eq!(indexes, (0..Theme::ALL.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn theme_search_keeps_only_matching_groups() {
+        let filter = Filter::new(Category::Columns, "外観 ＧｉｔＨｕＢ ｄＡＲＫ");
+        assert!(filter.themes(ThemeKind::System).next().is_none());
+        assert!(filter.themes(ThemeKind::Light).next().is_none());
+        let dark = filter.themes(ThemeKind::Dark).map(|(_, theme)| theme);
+        assert!(dark.eq([Theme::GitHubDark]));
+    }
+
+    #[test]
+    fn context_menu_style_is_searchable_across_categories() {
+        fn styles(filter: &Filter) -> impl Iterator<Item = ContextMenuStyle> + '_ {
+            filter.menu_styles().map(|(_, style, _)| style)
+        }
+        let appearance = Filter::new(Category::Appearance, "");
+        assert_eq!(styles(&appearance).next(), None);
+        let both = Filter::new(Category::Appearance, "右クリック ＭＥＮＵ");
+        assert!(styles(&both).eq([ContextMenuStyle::Altove, ContextMenuStyle::WindowsClassic]));
+        let windows = Filter::new(Category::Appearance, "コンテキストメニュー NATIVE");
+        assert!(styles(&windows).eq([ContextMenuStyle::WindowsClassic]));
     }
 }

@@ -8,8 +8,8 @@ use std::{
         process::CommandExt,
     },
     path::PathBuf,
-    process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -35,7 +35,7 @@ use windows::{
                 AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
                 DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetForegroundWindow,
                 GetMenuItemCount, GetWindowLongPtrW, GetWindowThreadProcessId, HMENU, IsWindow,
-                MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+                MF_SEPARATOR, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
                 SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_RETURNCMD,
                 TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CANCELMODE, WM_DRAWITEM, WM_INITMENUPOPUP,
                 WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -46,6 +46,9 @@ use windows::{
 };
 
 use crate::shell::{NativePidl, item_context_menu};
+
+#[path = "native_menu/icons.rs"]
+mod icons;
 
 const WORKER_ARG: &str = "--altove-native-menu-worker";
 const FIRST_NATIVE_ID: u32 = 32;
@@ -60,6 +63,7 @@ pub struct MenuRequest {
     pub x: i32,
     pub y: i32,
     pub target: MenuTarget,
+    pub include_altove_items: bool,
 }
 
 pub enum MenuTarget {
@@ -112,21 +116,28 @@ enum Phase {
 type State = Arc<Mutex<Option<ActiveMenu>>>;
 
 pub struct NativeMenu {
-    requests: Sender<MenuRequest>,
+    requests: Sender<QueuedMenu>,
     active: State,
 }
 
+struct QueuedMenu {
+    request: MenuRequest,
+    started: Instant,
+}
+
 pub fn start() -> (NativeMenu, Receiver<MenuResult>) {
-    let (requests, request_rx) = flume::bounded::<MenuRequest>(1);
+    let (requests, request_rx) = flume::bounded::<QueuedMenu>(1);
     let (results, result_rx) = flume::bounded(8);
     let active = State::default();
     let worker_state = active.clone();
     let _ = thread::Builder::new()
         .name("altove-native-menu".into())
         .spawn(move || {
+            let helpers = HelperPool::shared();
+            let perf = env::var_os("ALTOVE_PERF").is_some();
             while let Ok(request) = request_rx.recv() {
-                let token = request.token;
-                let result = run_menu(request, &worker_state, &results);
+                let token = request.request.token;
+                let result = run_menu(request, &worker_state, &results, &helpers, perf);
                 let mut state = worker_state.lock().unwrap();
                 if state.is_some_and(|menu| menu.token == token) {
                     *state = None;
@@ -146,7 +157,10 @@ impl NativeMenu {
         }
         let token = request.token;
         self.requests
-            .try_send(request)
+            .try_send(QueuedMenu {
+                request,
+                started: Instant::now(),
+            })
             .map_err(|_| "Windows のメニューを起動できない".to_owned())?;
         *active = Some(ActiveMenu {
             token,
@@ -187,6 +201,7 @@ struct WireRequest {
     x: i32,
     y: i32,
     target: WireTarget,
+    include_altove_items: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,6 +213,8 @@ enum WireTarget {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum WireEvent {
+    Parked,
+    Prepared,
     Ready(isize),
     Choosing,
     Selected,
@@ -229,11 +246,167 @@ fn menu_phase(state: &State, token: u64) -> Option<Phase> {
         .map(|menu| menu.phase)
 }
 
+struct HelperPool {
+    parked: Mutex<Option<MenuHelper>>,
+    refill: Sender<()>,
+}
+
+impl HelperPool {
+    fn shared() -> Arc<Self> {
+        static SHARED: Mutex<Weak<HelperPool>> = Mutex::new(Weak::new());
+        let mut shared = SHARED.lock().unwrap();
+        if let Some(pool) = shared.upgrade() {
+            return pool;
+        }
+
+        let (refill, requests) = flume::bounded(1);
+        let pool = Arc::new(Self {
+            parked: Mutex::new(None),
+            refill,
+        });
+        let weak = Arc::downgrade(&pool);
+        let _ = thread::Builder::new()
+            .name("altove-native-menu-spare".into())
+            .spawn(move || {
+                while requests.recv().is_ok() {
+                    if weak
+                        .upgrade()
+                        .is_none_or(|pool| pool.parked.lock().unwrap().is_some())
+                    {
+                        continue;
+                    }
+                    // A parked helper has initialized OLE but never loaded the selected item's
+                    // Shell extensions. Once used, the helper always exits.
+                    if let Ok(helper) = MenuHelper::launch()
+                        && matches!(
+                            helper.events.recv_timeout(STARTUP_TIMEOUT),
+                            Ok(WireEvent::Parked)
+                        )
+                        && let Some(pool) = weak.upgrade()
+                    {
+                        *pool.parked.lock().unwrap() = Some(helper);
+                    }
+                }
+            });
+        let _ = pool.refill.try_send(());
+        *shared = Arc::downgrade(&pool);
+        pool
+    }
+
+    fn dispatch(&self, request: &WireRequest) -> Result<(MenuHelper, bool), String> {
+        let candidate = self.parked.lock().unwrap().take();
+        let _ = self.refill.try_send(());
+        if let Some(mut helper) = candidate
+            && helper.send(request).is_ok()
+        {
+            return Ok((helper, true));
+        }
+        let mut helper = MenuHelper::launch()?;
+        helper.send(request)?;
+        Ok((helper, false))
+    }
+}
+
+struct MenuHelper {
+    child: Child,
+    input: Option<ChildStdin>,
+    events: Receiver<WireEvent>,
+}
+
+impl MenuHelper {
+    fn launch() -> Result<Self, String> {
+        let mut child = Command::new(env::current_exe().map_err(|error| error.to_string())?)
+            .arg(WORKER_ARG)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let input = child.stdin.take().expect("piped worker input");
+        let output = child.stdout.take().expect("piped worker output");
+        let (sender, events) = flume::bounded(2);
+        let helper = Self {
+            child,
+            input: Some(input),
+            events,
+        };
+        thread::Builder::new()
+            .name("altove-native-menu-ipc".into())
+            .spawn(move || {
+                let mut output = BufReader::new(output);
+                while let Ok(Some(event)) = read_message(&mut output) {
+                    if sender.send(event).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(helper)
+    }
+
+    fn send(&mut self, request: &WireRequest) -> Result<(), String> {
+        // Grant the launcher permission at dispatch while Altove owns the foreground.
+        let _ = unsafe { AllowSetForegroundWindow(self.child.id()) };
+        write_message(self.input.as_mut().expect("worker input"), request)
+            .map_err(|error| error.to_string())
+    }
+
+    fn finish(&mut self, popup: Option<isize>, finished: bool) {
+        drop(self.input.take());
+        let cancel = popup.is_some_and(|popup| {
+            let window = HWND(popup as *mut _);
+            let mut process = 0;
+            unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+            process == self.child.id()
+                && unsafe { PostMessageW(Some(window), WM_CANCELMODE, WPARAM(0), LPARAM(0)) }
+                    .is_ok()
+        });
+        if finished || cancel {
+            // Allow the owner window to restore foreground and the STA to release its resources.
+            for _ in 0..5 {
+                if self.child.try_wait().is_ok_and(|status| status.is_some()) {
+                    break;
+                }
+                thread::sleep(POLL);
+            }
+        }
+    }
+}
+
+impl Drop for MenuHelper {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        if !self.child.try_wait().is_ok_and(|status| status.is_some()) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MenuTiming {
+    started: Instant,
+    warm: bool,
+}
+
+impl MenuTiming {
+    fn sample(self, stage: &str) {
+        eprintln!(
+            "altove_perf native_menu_{stage} {:.3} {}",
+            self.started.elapsed().as_secs_f64() * 1000.,
+            u8::from(self.warm)
+        );
+    }
+}
+
 fn run_menu(
-    request: MenuRequest,
+    queued: QueuedMenu,
     state: &State,
     results: &Sender<MenuResult>,
+    helpers: &HelperPool,
+    perf: bool,
 ) -> Result<NativeOutcome, String> {
+    let QueuedMenu { request, started } = queued;
     if menu_phase(state, request.token).is_none() {
         return Ok(NativeOutcome::Dismissed);
     }
@@ -241,6 +414,7 @@ fn run_menu(
         owner: request.owner,
         x: request.x,
         y: request.y,
+        include_altove_items: request.include_altove_items,
         target: match request.target {
             MenuTarget::Paths(paths) => WireTarget::Paths(
                 paths
@@ -254,69 +428,25 @@ fn run_menu(
             }
         },
     };
-    let mut child = Command::new(env::current_exe().map_err(|error| error.to_string())?)
-        .arg(WORKER_ARG)
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    // Windows grants foreground permission to the child while Altove owns the foreground.
-    // The helper checks the effective permission before displaying any window.
-    let _ = unsafe { AllowSetForegroundWindow(child.id()) };
-    let mut input = child.stdin.take().expect("piped worker input");
-    let output = child.stdout.take().expect("piped worker output");
-    let (events, event_rx) = flume::bounded(2);
-    let reader = thread::Builder::new()
-        .name("altove-native-menu-ipc".into())
-        .spawn(move || {
-            let mut output = BufReader::new(output);
-            while let Ok(Some(event)) = read_message(&mut output) {
-                if events.send(event).is_err() {
-                    break;
-                }
-            }
-        });
-    let mut popup_window = None;
-    let result = if let Err(error) = reader {
-        Err(error.to_string())
-    } else if let Err(error) = write_message(&mut input, &wire) {
-        Err(error.to_string())
-    } else {
-        wait_for_menu(
-            request.token,
-            state,
-            results,
-            &mut input,
-            &event_rx,
-            &mut popup_window,
-        )
-    };
-    drop(input);
-    drop(event_rx);
-    if !matches!(
-        result,
-        Ok(NativeOutcome::AppAction(_) | NativeOutcome::Invoked)
-    ) && menu_phase(state, request.token) != Some(Phase::Confirmed)
-    {
-        if let Some(window) = popup_window {
-            let hwnd = HWND(window as *mut _);
-            let mut process = 0;
-            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
-            if process == child.id() {
-                let _ = unsafe { PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0)) };
-                // Let Windows end menu tracking so the helper can restore the previous owner.
-                for _ in 0..5 {
-                    if child.try_wait().is_ok_and(|status| status.is_some()) {
-                        return result;
-                    }
-                    thread::sleep(POLL);
-                }
-            }
-        }
-        let _ = child.kill();
+    let (mut helper, warm) = helpers.dispatch(&wire)?;
+    let timing = perf.then_some(MenuTiming { started, warm });
+    if let Some(timing) = timing {
+        timing.sample("dispatch");
     }
-    let _ = child.wait();
+    let mut popup_window = None;
+    let result = wait_for_menu(
+        request.token,
+        state,
+        results,
+        helper.input.as_mut().expect("worker input"),
+        &helper.events,
+        &mut popup_window,
+        timing,
+    );
+    helper.finish(
+        popup_window,
+        result.is_ok() && menu_phase(state, request.token).is_some(),
+    );
     result
 }
 
@@ -327,6 +457,7 @@ fn wait_for_menu(
     input: &mut impl Write,
     events: &Receiver<WireEvent>,
     popup_window: &mut Option<isize>,
+    timing: Option<MenuTiming>,
 ) -> Result<NativeOutcome, String> {
     let mut deadline = Some(Instant::now() + STARTUP_TIMEOUT);
     let mut authorized = false;
@@ -344,7 +475,20 @@ fn wait_for_menu(
             return Err("Windows のメニューから応答がない".into());
         }
         match events.recv_timeout(POLL) {
+            Ok(WireEvent::Parked) => {
+                if let Some(timing) = timing {
+                    timing.sample("ole_ready");
+                }
+            }
+            Ok(WireEvent::Prepared) => {
+                if let Some(timing) = timing {
+                    timing.sample("prepared");
+                }
+            }
             Ok(WireEvent::Ready(window)) => {
+                if let Some(timing) = timing {
+                    timing.sample("ready");
+                }
                 *popup_window = Some(window);
                 deadline = None;
             }
@@ -392,10 +536,13 @@ pub fn try_worker() -> bool {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let result = (|| {
-        let request = read_message(&mut input)
-            .map_err(|error| error.to_string())?
-            .ok_or("メニューの要求がない")?;
-        worker_menu(request, &mut input, &mut output)
+        unsafe { OleInitialize(None) }.map_err(|error| error.to_string())?;
+        let _ole = Apartment;
+        write_message(&mut output, &WireEvent::Parked).map_err(|error| error.to_string())?;
+        match read_message(&mut input).map_err(|error| error.to_string())? {
+            Some(request) => worker_menu(request, &mut input, &mut output),
+            None => Ok(WireEvent::Dismissed),
+        }
     })();
     let _ = write_message(&mut output, &result.unwrap_or_else(WireEvent::Failed));
     true
@@ -505,30 +652,31 @@ fn worker_menu(
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<WireEvent, String> {
-    unsafe { OleInitialize(None) }.map_err(|error| error.to_string())?;
-    let _ole = Apartment;
     let host = MenuWindow::new()?;
-    let popup = Popup(unsafe { CreatePopupMenu() }.map_err(|error| error.to_string())?);
     let parent_window = HWND(request.owner as *mut _);
+    // Menu bitmaps must remain valid until the menu is destroyed.
+    let mut bitmap_items = icons::BitmapItems::new(parent_window);
+    let popup = Popup(unsafe { CreatePopupMenu() }.map_err(|error| error.to_string())?);
     let (menu, items) = create_menu(host.0, &request.target)?;
-    unsafe { AppendMenuW(popup.0, MF_STRING, 5, w!("Altove の操作…")) }
-        .map_err(|error| error.to_string())?;
-    if matches!(request.target, WireTarget::Background(_)) {
-        for (id, label) in [
-            (1, w!("表示…")),
-            (2, w!("並べ替え…")),
-            (3, w!("グループ化…")),
-            (4, w!("再読み込み")),
-        ] {
-            unsafe { AppendMenuW(popup.0, MF_STRING, id, label) }
-                .map_err(|error| error.to_string())?;
+    if request.include_altove_items {
+        use md_icons::outlined::*;
+        icons::BitmapItems::share_check_and_icon_column(popup.0)?;
+        bitmap_items.append(popup.0, 5, "Altove の操作…", ICON_SETTINGS)?;
+        if matches!(request.target, WireTarget::Background(_)) {
+            for (id, label, svg) in [
+                (1, "表示…", ICON_VIEW_LIST),
+                (2, "並べ替え…", ICON_SORT),
+                (3, "グループ化…", ICON_CATEGORY),
+                (4, "再読み込み", ICON_REFRESH),
+            ] {
+                bitmap_items.append(popup.0, id, label, svg)?;
+            }
+        } else if matches!(request.target, WireTarget::Paths(_)) {
+            bitmap_items.append(popup.0, 6, "親フォルダーを開く", ICON_DRIVE_FOLDER_UPLOAD)?;
         }
-    } else if matches!(request.target, WireTarget::Paths(_)) {
-        unsafe { AppendMenuW(popup.0, MF_STRING, 6, w!("親フォルダーを開く")) }
+        unsafe { AppendMenuW(popup.0, MF_SEPARATOR, 0, PCWSTR::null()) }
             .map_err(|error| error.to_string())?;
     }
-    unsafe { AppendMenuW(popup.0, MF_SEPARATOR, 0, PCWSTR::null()) }
-        .map_err(|error| error.to_string())?;
     let before = unsafe { GetMenuItemCount(Some(popup.0)) };
     let mut flags = CMF_EXTENDEDVERBS;
     if matches!(&request.target, WireTarget::Paths(paths) if paths.len() == 1) {
@@ -547,6 +695,7 @@ fn worker_menu(
     if unsafe { GetMenuItemCount(Some(popup.0)) } <= before {
         return Err("Windows からメニュー項目を取得できない".into());
     }
+    write_message(&mut *output, &WireEvent::Prepared).map_err(|error| error.to_string())?;
     if !unsafe { IsWindow(Some(parent_window)) }.as_bool()
         || unsafe { GetForegroundWindow() } != parent_window
     {
@@ -728,9 +877,29 @@ mod tests {
         let (_event_tx, event_rx) = flume::bounded(1);
         let (results, _result_rx) = flume::bounded(1);
         let mut pipe = Vec::new();
-        let outcome = wait_for_menu(4, &active, &results, &mut pipe, &event_rx, &mut None);
+        let outcome = wait_for_menu(4, &active, &results, &mut pipe, &event_rx, &mut None, None);
         assert!(matches!(outcome, Ok(NativeOutcome::Dismissed)));
         assert!(pipe.is_empty());
+    }
+
+    #[test]
+    fn preparing_a_helper_does_not_select_or_authorize_a_command() {
+        let active = State::default();
+        *active.lock().unwrap() = Some(ActiveMenu {
+            token: 9,
+            phase: Phase::Opening,
+        });
+        let (events, event_rx) = flume::bounded(3);
+        let (results, result_rx) = flume::bounded(1);
+        events.send(WireEvent::Parked).unwrap();
+        events.send(WireEvent::Prepared).unwrap();
+        events.send(WireEvent::Dismissed).unwrap();
+        let mut input = Vec::new();
+        let result = wait_for_menu(9, &active, &results, &mut input, &event_rx, &mut None, None);
+        assert!(matches!(result, Ok(NativeOutcome::Dismissed)));
+        assert!(matches!(menu_phase(&active, 9), Some(Phase::Opening)));
+        assert!(result_rx.is_empty());
+        assert!(input.is_empty());
     }
 
     #[test]

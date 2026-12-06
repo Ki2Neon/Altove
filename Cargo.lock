@@ -73,6 +73,7 @@ dependencies = [
  "notify",
  "nucleo-matcher",
  "raw-window-handle",
+ "resvg",
  "serde",
  "serde_json",
  "unicode-segmentation",

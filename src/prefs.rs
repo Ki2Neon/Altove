@@ -34,6 +34,15 @@ pub enum Startup {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ContextMenuStyle {
+    WindowsClassic,
+    #[default]
+    #[serde(other)]
+    Altove,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Layout {
     #[default]
     Details,
@@ -177,6 +186,7 @@ struct FolderView {
 pub struct Preferences {
     #[serde(deserialize_with = "read_theme")]
     pub theme: Theme,
+    pub context_menu: ContextMenuStyle,
     pub startup: Startup,
     pub last_folder: Option<StoredPath>,
     pub default_view: ViewPrefs,
@@ -203,6 +213,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: Theme::System,
+            context_menu: ContextMenuStyle::Altove,
             startup: Startup::Home,
             last_folder: None,
             default_view: ViewPrefs::default(),
@@ -448,6 +459,31 @@ fn write(path: &Path, preferences: Preferences) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn context_menu_style_defaults_and_preserves_explicit_selection() {
+        for (json, expected) in [
+            (
+                r#"{"version":1,"show_hidden":true}"#,
+                ContextMenuStyle::Altove,
+            ),
+            (
+                r#"{"version":1,"context_menu":"future","show_hidden":true}"#,
+                ContextMenuStyle::Altove,
+            ),
+            (
+                r#"{"version":1,"context_menu":"windows_classic","show_hidden":true}"#,
+                ContextMenuStyle::WindowsClassic,
+            ),
+        ] {
+            let settings: SettingsFile = serde_json::from_str(json).unwrap();
+            assert_eq!(settings.preferences.context_menu, expected);
+            assert!(settings.preferences.show_hidden);
+            let saved = serde_json::to_string(&settings).unwrap();
+            let reopened: SettingsFile = serde_json::from_str(&saved).unwrap();
+            assert_eq!(reopened.preferences.context_menu, expected);
+        }
+    }
 
     #[test]
     fn theme_defaults_preserve_other_settings_for_legacy_and_unknown_values() {

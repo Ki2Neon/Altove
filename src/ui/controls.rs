@@ -12,7 +12,7 @@ use windows::Win32::{
 use crate::{
     browser::RequestKey,
     native_menu::{MenuAction, MenuRequest, MenuResult, MenuTarget, NativeOutcome},
-    prefs::{Column, GroupBy, Layout, Preferences, Startup},
+    prefs::{Column, ContextMenuStyle, GroupBy, Layout, Preferences, Startup},
     shell,
     theme::{Role, Theme, color},
 };
@@ -124,6 +124,8 @@ impl Toggle {
 #[derive(Clone)]
 enum Control {
     Command(Command),
+    WindowsMenu,
+    ContextMenuStyle(ContextMenuStyle),
     Show(Options, Point<Pixels>),
     Settings(bool),
     Theme(Theme),
@@ -154,6 +156,71 @@ enum Control {
     CloseTab(u64),
     DuplicateTab(u64),
     MoveTab(u64),
+}
+
+impl Control {
+    fn menu_icon(&self) -> Option<Icon> {
+        use super::Command as Cmd;
+
+        Some(match self {
+            Self::Command(Cmd::Refresh) => Icon::Refresh,
+            Self::Command(Cmd::NewFolder) => Icon::FolderAdd,
+            Self::Command(Cmd::Properties) => Icon::Info,
+            Self::Command(Cmd::Activate) | Self::OpenPath(_) => Icon::FolderOpen,
+            Self::Command(Cmd::Copy) => Icon::Copy,
+            Self::Command(Cmd::Cut) => Icon::Cut,
+            Self::Command(Cmd::Paste) | Self::PasteInto(_) => Icon::Paste,
+            Self::Command(Cmd::Rename) => Icon::Edit,
+            Self::Command(Cmd::Delete) => Icon::Delete,
+            Self::Command(Cmd::DeletePermanently) | Self::EmptyBin => Icon::DeleteForever,
+            Self::WindowsMenu => Icon::Window,
+            Self::Show(Options::View, _) => Icon::ViewList,
+            Self::Show(Options::Sort, _) => Icon::Sort,
+            Self::Show(Options::Group, _) => Icon::Workspaces,
+            Self::Show(Options::Columns, _) => Icon::ViewColumn,
+            Self::Settings(_) => Icon::Settings,
+            Self::Layout(Layout::Details) => Icon::TableRows,
+            Self::Layout(Layout::List) => Icon::ViewList,
+            Self::Layout(Layout::Content) => Icon::Description,
+            Self::Layout(Layout::Tiles) => Icon::ViewModule,
+            Self::Layout(_) => Icon::Grid,
+            Self::Sort(column) | Self::ColumnVisible(column) => column_icon(*column),
+            Self::Descending(false) => Icon::ArrowUp,
+            Self::Descending(true) => Icon::ArrowDown,
+            Self::Group(GroupBy::None) => Icon::Block,
+            Self::Group(GroupBy::Name) => Icon::SortByName,
+            Self::Group(GroupBy::Kind) => Icon::Category,
+            Self::Group(GroupBy::Modified | GroupBy::Created) => Icon::Calendar,
+            Self::Group(GroupBy::Size) => Icon::Usage,
+            Self::Compact => Icon::DensitySmall,
+            Self::Toggle(Toggle::Sidebar) => Icon::DockLeft,
+            Self::Toggle(Toggle::Details) => Icon::ViewColumn,
+            Self::Toggle(Toggle::Preview) => Icon::Preview,
+            Self::Toggle(Toggle::Extensions) => Icon::Description,
+            Self::Toggle(Toggle::Hidden) => Icon::VisibilityOff,
+            Self::Toggle(Toggle::Checkboxes) => Icon::Checkbox,
+            Self::OpenParent => Icon::ArrowUp,
+            Self::Reveal(_) => Icon::OpenNew,
+            Self::OpenTab(_) => Icon::Tab,
+            Self::CopyPath => Icon::Link,
+            Self::Pin(_) => Icon::Pin,
+            Self::Unpin(_) => Icon::Unpin,
+            Self::Restore => Icon::Restore,
+            Self::CloseTab(_) => Icon::Close,
+            Self::DuplicateTab(_) => Icon::TabDuplicate,
+            Self::MoveTab(_) => Icon::TabMove,
+            _ => return None,
+        })
+    }
+}
+
+fn column_icon(column: Column) -> Icon {
+    match column {
+        Column::Name => Icon::SortByName,
+        Column::Kind => Icon::Category,
+        Column::Modified | Column::Created => Icon::Calendar,
+        Column::Size => Icon::Usage,
+    }
 }
 
 struct Choice {
@@ -197,6 +264,17 @@ impl Choice {
     fn if_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
+    }
+
+    fn glyphs(&self, menu: bool) -> (Option<Icon>, bool) {
+        if menu {
+            (
+                self.leading.or_else(|| self.control.menu_icon()),
+                self.marked,
+            )
+        } else {
+            (self.leading.or(self.marked.then_some(Icon::Check)), false)
+        }
     }
 }
 
@@ -271,6 +349,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let started = self.perf.then(std::time::Instant::now);
         if self.current().pending.is_some() || self.modal_settings {
             return;
         }
@@ -306,44 +385,106 @@ impl Explorer {
             selected: tab.selected.clone(),
             confirmed: false,
         };
-        let target = if fallback.selected.is_empty() {
-            tab.path()
-                .map(|path| MenuTarget::Background(path.to_path_buf()))
-        } else {
-            let paths = tab.selected_paths();
-            if paths.len() == fallback.selected.len() {
-                Some(MenuTarget::Paths(paths))
-            } else {
-                let pidls = self.selected_shell();
-                (pidls.len() == fallback.selected.len()).then_some(MenuTarget::Shell(pidls))
-            }
-        };
-        let owner = owner_hwnd(window);
-        if let Some(target) = target
-            && self.operation.is_none()
-            && !self.native_command_running()
-            && owner != 0
-            && let Some(POINT { x, y }) = screen_position(owner, at, window)
+        let style = self.settings.0.0.borrow().context_menu;
+        if (style == crate::prefs::ContextMenuStyle::WindowsClassic
+            || position.is_some() && window.modifiers().shift)
+            && self.show_windows_context(&fallback, true, window, cx)
         {
-            let token = self.request_id();
-            if self
-                .native
-                .show(MenuRequest {
-                    token,
-                    owner,
-                    x,
-                    y,
-                    target,
-                })
-                .is_ok()
-            {
-                self.active_menu = Some((token, fallback.key, fallback));
-                cx.notify();
-                return;
-            }
+            return;
         }
         self.popup = Some(Popup::new(PopupKind::Context(fallback)));
+        if let Some(started) = started {
+            let selected = self.current().selected.len();
+            window.on_next_frame(move |_, _| {
+                super::perf_sample("context_menu_frame", started, selected);
+            });
+        }
         cx.notify();
+    }
+
+    fn has_windows_menu_target(&self) -> bool {
+        let tab = self.current();
+        if tab.pending.is_some() {
+            return false;
+        }
+        match tab.selected.iter().next() {
+            None => tab.path().is_some(),
+            Some(ItemId::File(first)) => {
+                let parent = first.parent();
+                tab.selected
+                    .iter()
+                    .all(|item| matches!(item, ItemId::File(path) if path.parent() == parent))
+            }
+            Some(ItemId::Shell(_)) => tab
+                .selected
+                .iter()
+                .all(|item| matches!(item, ItemId::Shell(_))),
+        }
+    }
+
+    fn open_windows_context(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(popup) = self.popup.take() else {
+            return;
+        };
+        if let PopupKind::Context(fallback) = &popup.kind
+            && fallback.accepts(self)
+            && self.show_windows_context(fallback, false, window, cx)
+        {
+            return;
+        }
+        self.popup = Some(popup);
+        cx.notify();
+    }
+
+    fn show_windows_context(
+        &mut self,
+        fallback: &MenuFallback,
+        include_altove_items: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.operation.is_some()
+            || self.native_command_running()
+            || !self.has_windows_menu_target()
+        {
+            return false;
+        }
+        let owner = owner_hwnd(window);
+        if owner == 0 {
+            return false;
+        }
+        let Some(POINT { x, y }) = screen_position(owner, fallback.at, window) else {
+            return false;
+        };
+        let target = match self.current().selected.iter().next() {
+            None => {
+                let Some(path) = self.current().path() else {
+                    return false;
+                };
+                MenuTarget::Background(path.to_path_buf())
+            }
+            Some(ItemId::File(_)) => MenuTarget::Paths(self.current().selected_paths()),
+            Some(ItemId::Shell(_)) => MenuTarget::Shell(self.selected_shell()),
+        };
+        let token = self.request_id();
+        match self.native.show(MenuRequest {
+            token,
+            owner,
+            x,
+            y,
+            target,
+            include_altove_items,
+        }) {
+            Ok(()) => {
+                self.active_menu = Some((token, fallback.key, fallback.clone()));
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                self.status = Some(error);
+                false
+            }
+        }
     }
 
     pub(super) fn menu_event(
@@ -540,6 +681,12 @@ impl Explorer {
                     .if_enabled(item.is_some() && !busy),
             ]);
         }
+        if self.has_windows_menu_target() {
+            choices.push(
+                Choice::new("Windows のその他の操作", Control::WindowsMenu)
+                    .if_enabled(!busy && !self.native_command_running()),
+            );
+        }
         choices
     }
 
@@ -713,6 +860,7 @@ impl Explorer {
                         .rounded_lg()
                         .shadow_lg()
                         .bg(color(Role::Surface))
+                        .text_color(color(Role::Ink))
                         .border_1()
                         .border_color(color(Role::Border))
                         .text_size(px(13.))
@@ -736,14 +884,15 @@ impl Explorer {
         choice: Choice,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let (leading, check_at_end) = choice.glyphs(!self.modal_settings);
         let Choice {
             title,
             control,
-            leading,
             swatches,
             marked,
             enabled,
             focused,
+            ..
         } = choice;
         let highlighted = marked || focused;
         let submenu = matches!(control, Control::Show(..));
@@ -784,20 +933,27 @@ impl Explorer {
                         this.use_control(control.clone(), window, cx);
                     }))
             })
-            .child(
-                div()
-                    .w(px(16.))
-                    .flex_shrink_0()
-                    .when_some(leading.or(marked.then_some(Icon::Check)), |row, glyph| {
-                        row.child(icon(glyph, px(16.), foreground))
-                    }),
-            )
+            .when(leading.is_some() || self.modal_settings, |row| {
+                row.child(
+                    div()
+                        .w(px(16.))
+                        .flex_shrink_0()
+                        .when_some(leading, |row, glyph| {
+                            row.child(icon(glyph, px(16.), foreground))
+                        }),
+                )
+            })
             .child(
                 div()
                     .min_w_0()
-                    .when(submenu || swatches.is_some(), |label| label.flex_1())
+                    .when(submenu || check_at_end || swatches.is_some(), |label| {
+                        label.flex_1()
+                    })
                     .child(title),
             )
+            .when(check_at_end, |row| {
+                row.child(icon(Icon::Check, px(16.), foreground))
+            })
             .when(submenu, |row| {
                 row.child(icon(Icon::ChevronRight, px(16.), foreground))
             })
@@ -824,9 +980,17 @@ impl Explorer {
             cx.notify();
             return;
         }
-        self.dismiss_menu();
+        if !matches!(control, Control::WindowsMenu) {
+            self.dismiss_menu();
+        }
         match control {
             Control::Command(command) => self.dispatch(command, window, cx),
+            Control::WindowsMenu => self.open_windows_context(window, cx),
+            Control::ContextMenuStyle(style) => {
+                if self.settings.0.0.borrow().context_menu != style {
+                    self.change_preferences(|prefs| prefs.context_menu = style, cx);
+                }
+            }
             Control::Show(options, at) => {
                 self.popup = Some(Popup::new(PopupKind::Options(options, at)))
             }
@@ -959,4 +1123,21 @@ fn screen_position(owner: isize, at: Point<Pixels>, window: &Window) -> Option<P
     unsafe { ClientToScreen(HWND(owner as *mut _), &mut position) }
         .as_bool()
         .then_some(position)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Choice, Column, Command, Control, Icon};
+
+    #[test]
+    fn context_menu_rows_use_action_icons_without_hiding_the_checked_state() {
+        let windows = Choice::new("Windows メニュー", Control::WindowsMenu);
+        let copy = Choice::new("コピー", Control::Command(Command::Copy));
+        let checked = Choice::new("サイズ", Control::Sort(Column::Size)).marked(true);
+        assert_eq!(windows.glyphs(true), (Some(Icon::Window), false));
+        assert_eq!(copy.glyphs(true), (Some(Icon::Copy), false));
+        assert_eq!(checked.glyphs(true), (Some(Icon::Usage), true));
+        assert_eq!(checked.glyphs(false), (Some(Icon::Check), false));
+        assert_eq!(copy.glyphs(false), (None, false));
+    }
 }

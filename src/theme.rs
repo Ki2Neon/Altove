@@ -53,6 +53,13 @@ pub(crate) enum Theme {
     System,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ThemeKind {
+    System,
+    Light,
+    Dark,
+}
+
 impl Theme {
     pub(crate) const ALL: [Self; 15] = [
         Self::System,
@@ -92,15 +99,35 @@ impl Theme {
         }
     }
 
+    pub(crate) const fn kind(self) -> ThemeKind {
+        match self {
+            Self::System => ThemeKind::System,
+            Self::Light
+            | Self::GitHubLight
+            | Self::VisualStudioLight
+            | Self::LightOwl
+            | Self::SolarizedLight => ThemeKind::Light,
+            Self::Dark
+            | Self::Monokai
+            | Self::GitHubDark
+            | Self::VisualStudioDark
+            | Self::NightOwl
+            | Self::Dracula
+            | Self::OneDark
+            | Self::Nord
+            | Self::SolarizedDark => ThemeKind::Dark,
+        }
+    }
+
     pub(crate) const fn search_terms(self) -> &'static str {
         match self {
-            Self::System => "system windows 自動 OS 既定",
             Self::VisualStudioLight => "vs vscode ライト 明るい",
             Self::VisualStudioDark => "vs vscode ダーク 暗い",
-            Self::Light | Self::GitHubLight | Self::LightOwl | Self::SolarizedLight => {
-                "light ライト 明るい"
-            }
-            _ => "dark ダーク 暗い",
+            _ => match self.kind() {
+                ThemeKind::System => "system windows 自動 OS 既定",
+                ThemeKind::Light => "light ライト 明るい",
+                ThemeKind::Dark => "dark ダーク 暗い",
+            },
         }
     }
 
