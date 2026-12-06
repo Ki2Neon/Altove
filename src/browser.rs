@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering as Compare,
     collections::{HashMap, VecDeque},
     ffi::OsString,
     fs,
@@ -8,10 +9,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::prefs::Column;
 
 const PREVIEW_ROWS: usize = 128;
 const EVENT_CAPACITY: usize = 32;
@@ -23,6 +26,90 @@ pub struct Entry {
     pub path: PathBuf,
     pub name: OsString,
     pub kind: EntryKind,
+    pub metadata: EntryMetadata,
+}
+
+impl Entry {
+    pub fn new(path: PathBuf, name: OsString, kind: EntryKind) -> Self {
+        Self {
+            path,
+            name,
+            kind,
+            metadata: EntryMetadata::default(),
+        }
+    }
+
+    pub(crate) fn from_dir_entry(item: &fs::DirEntry) -> std::io::Result<Self> {
+        let file_type = item.file_type()?;
+        let kind = if is_directory(file_type) {
+            EntryKind::Directory
+        } else if file_type.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        let mut entry = Self::new(item.path(), item.file_name(), kind);
+        // On Windows DirEntry retains the enumeration metadata, including creation time
+        // and attributes, so this does not need to reopen each listed file.
+        let metadata = item.metadata()?;
+        entry.metadata.modified = metadata.modified().ok();
+        entry.metadata.created = metadata.created().ok();
+        entry.metadata.size = (kind == EntryKind::File).then_some(metadata.len());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            entry.metadata.attributes = metadata.file_attributes();
+        }
+        if file_type.is_symlink() {
+            entry.metadata.attributes |= REPARSE_POINT;
+        }
+        Ok(entry)
+    }
+}
+
+const HIDDEN: u32 = 0x0002;
+const SYSTEM: u32 = 0x0004;
+pub(crate) const REPARSE_POINT: u32 = 0x0400;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntryMetadata {
+    pub created: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+    pub size: Option<u64>,
+    pub attributes: u32,
+}
+
+impl EntryMetadata {
+    pub(crate) fn is_reparse_point(&self) -> bool {
+        self.attributes & REPARSE_POINT != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ListingOptions {
+    pub sort: Column,
+    pub descending: bool,
+    pub show_hidden: bool,
+    pub show_system: bool,
+}
+
+impl Default for ListingOptions {
+    fn default() -> Self {
+        Self {
+            sort: Column::Name,
+            descending: false,
+            show_hidden: false,
+            show_system: false,
+        }
+    }
+}
+
+impl ListingOptions {
+    pub(crate) fn is_visible(self, entry: &Entry) -> bool {
+        let attributes = entry.metadata.attributes;
+        (self.show_hidden || attributes & HIDDEN == 0)
+            && (self.show_system || attributes & (HIDDEN | SYSTEM) != (HIDDEN | SYSTEM))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,10 +153,11 @@ struct Request {
     key: RequestKey,
     path: PathBuf,
     cancelled: Arc<AtomicBool>,
+    options: ListingOptions,
 }
 
-#[derive(Clone, Copy)]
-enum Lane {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
     Classify,
     Local,
     Remote,
@@ -154,7 +242,12 @@ pub fn start() -> (Browser, flume::Receiver<Event>) {
 }
 
 impl Browser {
+    #[cfg(test)]
     pub fn request(&self, key: RequestKey, path: PathBuf) {
+        self.request_ordered(key, path, ListingOptions::default());
+    }
+
+    pub fn request_ordered(&self, key: RequestKey, path: PathBuf, options: ListingOptions) {
         let lane = route(&path, self.system_drive);
         let mut state = self.shared.state.lock().unwrap();
         state.cancel(key.view);
@@ -164,6 +257,7 @@ impl Browser {
             key,
             path,
             cancelled,
+            options,
         });
         self.shared.pending.notify_all();
     }
@@ -212,7 +306,7 @@ fn next_request(shared: &Shared, lane: Lane) -> Option<Request> {
 }
 
 #[cfg(windows)]
-fn route(path: &Path, system_drive: Option<u8>) -> Lane {
+pub(crate) fn route(path: &Path, system_drive: Option<u8>) -> Lane {
     use std::path::{Component, Prefix};
 
     match path.components().next() {
@@ -228,7 +322,7 @@ fn route(path: &Path, system_drive: Option<u8>) -> Lane {
 }
 
 #[cfg(not(windows))]
-fn route(_: &Path, _: Option<u8>) -> Lane {
+pub(crate) fn route(_: &Path, _: Option<u8>) -> Lane {
     Lane::Local
 }
 
@@ -255,11 +349,7 @@ fn classify_requests(shared: Arc<Shared>) {
         if request.cancelled.load(Ordering::Relaxed) {
             continue;
         }
-        let lane = if drive_letter(&request.path).is_some_and(requires_isolation) {
-            Lane::Remote
-        } else {
-            Lane::Local
-        };
+        let lane = classify_path(&request.path);
         let mut state = shared.state.lock().unwrap();
         if !request.cancelled.load(Ordering::Relaxed) && !state.shutdown {
             state.queue(lane).push_back(request);
@@ -268,8 +358,16 @@ fn classify_requests(shared: Arc<Shared>) {
     }
 }
 
+pub(crate) fn classify_path(path: &Path) -> Lane {
+    if drive_letter(path).is_some_and(requires_isolation) {
+        Lane::Remote
+    } else {
+        Lane::Local
+    }
+}
+
 #[cfg(windows)]
-pub(crate) fn requires_isolation(drive: u8) -> bool {
+fn requires_isolation(drive: u8) -> bool {
     use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
 
     const DRIVE_UNKNOWN: u32 = 0;
@@ -283,7 +381,7 @@ pub(crate) fn requires_isolation(drive: u8) -> bool {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn requires_isolation(_: u8) -> bool {
+fn requires_isolation(_: u8) -> bool {
     false
 }
 
@@ -293,8 +391,9 @@ fn list_directories(shared: Arc<Shared>, lane: Lane, sender: flume::Sender<Event
             key,
             path,
             cancelled,
+            options,
         } = request;
-        let result = read_entries(&path, &cancelled, |entries| {
+        let result = read_entries(&path, options, &cancelled, |entries| {
             let _ = sender.try_send(Event::Preview {
                 key,
                 path: path.clone(),
@@ -339,6 +438,7 @@ struct Listing {
 
 fn read_entries(
     path: &Path,
+    options: ListingOptions,
     cancelled: &AtomicBool,
     mut publish_preview: impl FnMut(Vec<Entry>),
 ) -> std::io::Result<Option<Listing>> {
@@ -357,21 +457,17 @@ fn read_entries(
         };
         match result {
             Ok(item) => {
-                let kind = match item.file_type() {
-                    Ok(kind) if is_directory(kind) => EntryKind::Directory,
-                    Ok(kind) if kind.is_file() => EntryKind::File,
-                    Ok(_) => EntryKind::Other,
+                let entry = match Entry::from_dir_entry(&item) {
+                    Ok(entry) => entry,
                     Err(error) => {
                         error_count += 1;
                         first_error.get_or_insert(error);
-                        EntryKind::Other
+                        Entry::new(item.path(), item.file_name(), EntryKind::Other)
                     }
                 };
-                entries.push(Entry {
-                    path: item.path(),
-                    name: item.file_name(),
-                    kind,
-                });
+                if options.is_visible(&entry) {
+                    entries.push(entry);
+                }
             }
             Err(error) => {
                 error_count += 1;
@@ -385,7 +481,7 @@ fn read_entries(
             && !cancelled.load(Ordering::Relaxed)
         {
             let mut preview = entries.clone();
-            sort_entries(&mut preview);
+            sort_entries(&mut preview, options);
             publish_preview(preview);
             preview_sent = true;
         }
@@ -393,7 +489,7 @@ fn read_entries(
     if cancelled.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    sort_entries(&mut entries);
+    sort_entries(&mut entries, options);
     let warning = first_error.map(|error| format!("Failed to read {error_count} item(s): {error}"));
     Ok(Some(Listing { entries, warning }))
 }
@@ -409,12 +505,105 @@ fn is_directory(kind: fs::FileType) -> bool {
     kind.is_dir()
 }
 
-fn sort_entries(entries: &mut [Entry]) {
+pub(crate) fn sort_entries(entries: &mut [Entry], options: ListingOptions) {
+    let mut compare_names = NameComparison::default();
     entries.sort_unstable_by(|left, right| {
-        (left.kind != EntryKind::Directory)
-            .cmp(&(right.kind != EntryKind::Directory))
-            .then_with(|| left.name.cmp(&right.name))
+        entry_kind_order(left)
+            .cmp(&entry_kind_order(right))
+            .then_with(|| {
+                let primary = match options.sort {
+                    Column::Name => {
+                        compare_names.compare(&left.name, &right.name, options.descending)
+                    }
+                    Column::Kind => order_optional(
+                        Path::new(&left.name).extension(),
+                        Path::new(&right.name).extension(),
+                        options.descending,
+                        |left, right| compare_names.compare(left, right, false),
+                    ),
+                    Column::Created => order_optional(
+                        left.metadata.created,
+                        right.metadata.created,
+                        options.descending,
+                        |a, b| a.cmp(&b),
+                    ),
+                    Column::Modified => order_optional(
+                        left.metadata.modified,
+                        right.metadata.modified,
+                        options.descending,
+                        |a, b| a.cmp(&b),
+                    ),
+                    Column::Size => order_optional(
+                        left.metadata.size,
+                        right.metadata.size,
+                        options.descending,
+                        |a, b| a.cmp(&b),
+                    ),
+                };
+                primary
+                    .then_with(|| compare_names.compare(&left.name, &right.name, false))
+                    .then_with(|| left.path.cmp(&right.path))
+            })
     });
+}
+
+fn entry_kind_order(entry: &Entry) -> bool {
+    entry.kind != EntryKind::Directory
+}
+
+fn order_optional<T>(
+    left: Option<T>,
+    right: Option<T>,
+    descending: bool,
+    compare: impl FnOnce(T, T) -> Compare,
+) -> Compare {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            let order = compare(left, right);
+            if descending { order.reverse() } else { order }
+        }
+        (Some(_), None) => Compare::Less,
+        (None, Some(_)) => Compare::Greater,
+        (None, None) => Compare::Equal,
+    }
+}
+
+#[derive(Default)]
+struct NameComparison {
+    #[cfg(windows)]
+    left: Vec<u16>,
+    #[cfg(windows)]
+    right: Vec<u16>,
+}
+
+impl NameComparison {
+    fn compare(
+        &mut self,
+        left: &std::ffi::OsStr,
+        right: &std::ffi::OsStr,
+        descending: bool,
+    ) -> Compare {
+        #[cfg(windows)]
+        let order = {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::{Win32::UI::Shell::StrCmpLogicalW, core::PCWSTR};
+
+            self.left.clear();
+            self.left
+                .extend(left.encode_wide().chain(std::iter::once(0)));
+            self.right.clear();
+            self.right
+                .extend(right.encode_wide().chain(std::iter::once(0)));
+            // Both strings remain NUL-terminated and live across the comparison.
+            unsafe { StrCmpLogicalW(PCWSTR(self.left.as_ptr()), PCWSTR(self.right.as_ptr())) }
+                .cmp(&0)
+                .then_with(|| left.cmp(right))
+        };
+        #[cfg(not(windows))]
+        let order = left.cmp(right);
+
+        if descending { order.reverse() } else { order }
+    }
 }
 
 fn monitor_directories(shared: Arc<Shared>, sender: flume::Sender<Event>) {
@@ -558,14 +747,16 @@ mod tests {
             fs::create_dir(root.join("folder"))?;
             fs::write(root.join("alpha.txt"), b"a")?;
             let cancelled = AtomicBool::new(false);
-            let Listing { entries, warning } = read_entries(&root, &cancelled, |_| {})?.unwrap();
+            let options = ListingOptions::default();
+            let Listing { entries, warning } =
+                read_entries(&root, options, &cancelled, |_| {})?.unwrap();
             assert!(warning.is_none());
             let names: Vec<_> = entries.iter().map(|entry| entry.name.as_os_str()).collect();
             assert_eq!(names, ["folder", "alpha.txt", "zeta.txt"]);
             assert_eq!(entries[0].kind, EntryKind::Directory);
-            assert!(read_entries(&root.join("missing"), &cancelled, |_| {}).is_err());
+            assert!(read_entries(&root.join("missing"), options, &cancelled, |_| {}).is_err());
             cancelled.store(true, Ordering::Relaxed);
-            assert!(read_entries(&root, &cancelled, |_| {})?.is_none());
+            assert!(read_entries(&root, options, &cancelled, |_| {})?.is_none());
             Ok::<_, std::io::Error>(())
         })();
         fs::remove_file(root.join("zeta.txt")).unwrap();
@@ -573,6 +764,46 @@ mod tests {
         fs::remove_dir(root.join("folder")).unwrap();
         fs::remove_dir(root).unwrap();
         result.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn logical_sort_and_visibility_follow_listing_options() {
+        let mut larger_number = Entry::new("file10".into(), "file10".into(), EntryKind::File);
+        larger_number.metadata.size = Some(2);
+        let mut smaller_number = Entry::new("file2".into(), "file2".into(), EntryKind::File);
+        smaller_number.metadata.size = Some(12);
+        let mut entries = [larger_number, smaller_number];
+
+        let options = ListingOptions::default();
+        sort_entries(&mut entries, options);
+        assert_eq!(entries[0].name, "file2");
+        sort_entries(
+            &mut entries,
+            ListingOptions {
+                sort: Column::Size,
+                ..options
+            },
+        );
+        assert_eq!(entries[0].name, "file10");
+
+        let mut item = entries[0].clone();
+        item.metadata.attributes = HIDDEN;
+        assert!(!options.is_visible(&item));
+        let visible_hidden = ListingOptions {
+            show_hidden: true,
+            ..options
+        };
+        assert!(visible_hidden.is_visible(&item));
+        item.metadata.attributes |= SYSTEM;
+        assert!(!visible_hidden.is_visible(&item));
+        assert!(
+            ListingOptions {
+                show_system: true,
+                ..visible_hidden
+            }
+            .is_visible(&item)
+        );
     }
 
     #[cfg(windows)]

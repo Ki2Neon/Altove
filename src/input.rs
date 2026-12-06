@@ -5,9 +5,11 @@ use gpui::{
     EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, InspectorElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, Pixels, Point, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
-    point, prelude::*, px, relative, rgb,
+    point, prelude::*, px, relative,
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::theme::{Role, color};
 
 actions!(
     input,
@@ -361,11 +363,13 @@ impl Element for InputLine {
         } else {
             input.value.clone().into()
         };
+        let range = input.selection();
+        let focused = input.focus.is_focused(window);
         let run = TextRun {
             len: text.len(),
             font: style.font(),
             color: if empty {
-                rgb(0x69777f).into()
+                color(Role::Muted).into()
             } else {
                 style.color
             },
@@ -374,7 +378,27 @@ impl Element for InputLine {
             strikethrough: None,
         };
         let runs = input.marked.as_ref().map_or_else(
-            || vec![run.clone()],
+            || {
+                if focused && !range.is_empty() {
+                    vec![
+                        TextRun {
+                            len: range.start,
+                            ..run.clone()
+                        },
+                        TextRun {
+                            len: range.len(),
+                            color: color(Role::SelectionText).into(),
+                            ..run.clone()
+                        },
+                        TextRun {
+                            len: text.len() - range.end,
+                            ..run.clone()
+                        },
+                    ]
+                } else {
+                    vec![run.clone()]
+                }
+            },
             |mark| {
                 vec![
                     TextRun {
@@ -406,15 +430,13 @@ impl Element for InputLine {
         let caret_x = line.x_for_index(input.cursor);
         let scroll = (caret_x + px(2.) - bounds.size.width).max(px(0.));
         let x = |offset| bounds.left() + line.x_for_index(offset) - scroll;
-        let range = input.selection();
-        let focused = input.focus.is_focused(window);
         let overlay = (focused && !range.is_empty()).then(|| {
             fill(
                 Bounds::from_corners(
                     point(x(range.start), bounds.top()),
                     point(x(range.end), bounds.bottom()),
                 ),
-                rgb(0xbbdfdd),
+                color(Role::Selected),
             )
         });
         let caret = (focused && range.is_empty()).then(|| {
@@ -423,7 +445,7 @@ impl Element for InputLine {
                     point(x(input.cursor), bounds.top()),
                     point(x(input.cursor) + px(1.), bounds.bottom()),
                 ),
-                rgb(0x007b72),
+                color(Role::Accent),
             )
         });
         LineState {
@@ -470,9 +492,10 @@ impl Render for Input {
             .px_2()
             .py_1()
             .border_1()
-            .border_color(rgb(0xc5d0d3))
+            .border_color(color(Role::Border))
             .rounded_md()
-            .bg(rgb(0xffffff))
+            .bg(color(Role::Surface))
+            .text_color(color(Role::Ink))
             .cursor(CursorStyle::IBeam)
             .key_context("AltoveInput")
             .track_focus(&self.focus)

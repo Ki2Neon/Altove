@@ -68,10 +68,12 @@ version = "0.1.0"
 dependencies = [
  "flume",
  "gpui",
+ "image",
  "notify",
  "nucleo-matcher",
  "raw-window-handle",
- "redb",
+ "serde",
+ "serde_json",
  "unicode-segmentation",
  "windows 0.61.3",
  "windows-core 0.61.2",
@@ -4336,15 +4338,6 @@ dependencies = [
  "bytemuck",
  "font-types",
  "once_cell",
-]
-
-[[package]]
-name = "redb"
-version = "5.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
-dependencies = [
- "libc",
 ]
 
 [[package]]

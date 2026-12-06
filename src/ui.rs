@@ -1,32 +1,41 @@
+mod controls;
+mod model;
+mod tab_drop;
+mod tree;
+mod views;
+
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Action, App, ClickEvent, Context, Entity, FocusHandle, KeyBinding, PathPromptOptions,
-    ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+    Action, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, KeyBinding,
+    PathPromptOptions, ScrollHandle, ScrollStrategy, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBounds, WindowHandle, WindowOptions, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
-    browser::{self, Browser, Entry, EntryKind, RequestKey},
-    index::{self, IndexService, RootState, RootView},
+    browser::{self, Browser, Entry, ListingOptions, RequestKey},
     input::{Input, InputEvent},
-    search::{self, Search, SearchSource},
+    native_menu::{self, NativeMenu},
+    prefs::{Preferences, PrefsStore, Startup, StoredPath, ViewPrefs},
+    presentation::{self, KnownFolder, Presentation, ShellRow},
+    search::{self, Search},
     shell::{self, Shell},
 };
+use controls::{MenuFallback, Popup};
+use model::{Item, ItemId, Items, Location};
+use tree::FolderTree;
+use views::{AssetCache, Panes};
 
 const TAB_LIMIT: usize = 16;
-const BG: u32 = 0xf0f4f4;
-const INK: u32 = 0x182d35;
-const MUTED: u32 = 0x50636d;
-const BORDER: u32 = 0xd9e3e5;
-const ACCENT: u32 = 0x00665e;
-const SELECTED: u32 = 0xd5efea;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Command {
@@ -38,11 +47,11 @@ enum Command {
     FocusAddress,
     FocusSearch,
     NewTab,
+    NewWindow,
     CloseTab,
     NextTab,
     PreviousTab,
     Activate,
-    OpenParent,
     Down,
     Up,
     ExtendDown,
@@ -57,6 +66,14 @@ enum Command {
     Cut,
     Paste,
     Delete,
+    DeletePermanently,
+    ContextMenu,
+    Properties,
+    OpenParent,
+    Restore,
+    EmptyRecycleBin,
+    MapNetworkDrive,
+    DisconnectNetworkDrive,
 }
 
 #[derive(Action, Clone, Debug, PartialEq)]
@@ -78,6 +95,7 @@ pub fn bind_keys(app: &mut App) {
         KeyBinding::new("ctrl-f", Shortcut(FocusSearch), all),
         KeyBinding::new("ctrl-e", Shortcut(FocusSearch), all),
         KeyBinding::new("ctrl-t", Shortcut(NewTab), all),
+        KeyBinding::new("ctrl-n", Shortcut(NewWindow), all),
         KeyBinding::new("ctrl-w", Shortcut(CloseTab), all),
         KeyBinding::new("ctrl-tab", Shortcut(NextTab), all),
         KeyBinding::new("ctrl-shift-tab", Shortcut(PreviousTab), all),
@@ -96,7 +114,74 @@ pub fn bind_keys(app: &mut App) {
         KeyBinding::new("ctrl-x", Shortcut(Cut), rows),
         KeyBinding::new("ctrl-v", Shortcut(Paste), rows),
         KeyBinding::new("delete", Shortcut(Delete), rows),
+        KeyBinding::new("shift-delete", Shortcut(DeletePermanently), rows),
+        KeyBinding::new("shift-f10", Shortcut(ContextMenu), rows),
+        KeyBinding::new("alt-enter", Shortcut(Properties), rows),
     ]);
+}
+
+#[derive(Clone)]
+struct Settings(Rc<(RefCell<Preferences>, PrefsStore)>);
+
+impl Settings {
+    fn change(&self, patch: impl FnOnce(&mut Preferences)) {
+        let mut prefs = self.0.0.borrow_mut();
+        patch(&mut prefs);
+        self.0.1.save(&prefs);
+    }
+}
+
+pub fn start(initial: Option<PathBuf>, home: PathBuf, app: &mut App) -> gpui::Result<()> {
+    let (prefs, store) = PrefsStore::open();
+    let fallback_to_home = initial.is_none() && prefs.startup == Startup::Last;
+    let location = initial
+        .map(Location::Folder)
+        .unwrap_or_else(|| match prefs.startup {
+            Startup::Home => Location::Home,
+            Startup::ThisPc => Location::ThisPc,
+            Startup::Last => prefs
+                .last_folder
+                .as_ref()
+                .map(|path| Location::Folder(path.path()))
+                .unwrap_or(Location::Home),
+        });
+    let handle = open_window(
+        location,
+        home,
+        Settings(Rc::new((RefCell::new(prefs), store))),
+        None,
+        app,
+    )?;
+    if fallback_to_home {
+        let _ = handle.update(app, |this, _, _| this.fallback_to_home = true);
+    }
+    app.activate(true);
+    Ok(())
+}
+
+fn open_window(
+    location: Location,
+    home: PathBuf,
+    settings: Settings,
+    adopted: Option<Tab>,
+    app: &mut App,
+) -> gpui::Result<WindowHandle<Explorer>> {
+    let bounds = Bounds::centered(None, size(px(1160.), px(740.)), app);
+    let title = location.label().to_string_lossy().into_owned();
+    app.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(720.), px(420.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |window, app| {
+            app.new(|cx| Explorer::new(location, home, settings, adopted, window, cx))
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -106,29 +191,31 @@ enum Navigation {
     Refresh,
 }
 
+#[derive(Clone)]
 struct Pending {
-    path: PathBuf,
+    location: Location,
     navigation: Navigation,
     preview: Option<Arc<[Entry]>>,
     started: Instant,
     changed: bool,
 }
 
+#[derive(Clone)]
 struct Tab {
     id: u64,
     generation: u64,
     pending: Option<Pending>,
-    path: Option<PathBuf>,
-    history: Vec<PathBuf>,
+    location: Option<Location>,
+    history: Vec<Location>,
     position: usize,
     entries: Arc<[Entry]>,
+    virtual_entries: Arc<[ShellRow]>,
     query: String,
     query_generation: u64,
     search_started: Option<Instant>,
-    search_refresh: bool,
-    scope: Option<PathBuf>,
     results: Arc<[Entry]>,
-    selected: HashSet<PathBuf>,
+    recursive: bool,
+    selected: HashSet<ItemId>,
     cursor: Option<usize>,
     anchor: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -141,16 +228,16 @@ impl Tab {
             id,
             generation: 0,
             pending: None,
-            path: None,
+            location: None,
             history: Vec::new(),
             position: 0,
             entries: Arc::from([]),
+            virtual_entries: Arc::from([]),
             query: String::new(),
             query_generation: 0,
             search_started: None,
-            search_refresh: false,
-            scope: None,
             results: Arc::from([]),
+            recursive: false,
             selected: HashSet::new(),
             cursor: None,
             anchor: None,
@@ -166,6 +253,15 @@ impl Tab {
         }
     }
 
+    fn snapshot(&self) -> Self {
+        let mut tab = self.clone();
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        tab.scroll = UniformListScrollHandle::new();
+        tab.scroll.0.borrow().base_handle.set_offset(offset);
+        tab.pending = None;
+        tab
+    }
+
     fn accepts(&self, key: RequestKey) -> bool {
         self.key() == key
     }
@@ -174,20 +270,31 @@ impl Tab {
         self.accepts(key) && self.query_generation == query_generation
     }
 
-    fn displayed(&self) -> &[Entry] {
+    fn displayed(&self) -> Items<'_> {
         if let Some(preview) = self
             .pending
             .as_ref()
             .and_then(|pending| pending.preview.as_deref())
         {
-            preview
+            Items::Files(preview)
+        } else if self.path().is_none() {
+            Items::Shell(&self.virtual_entries)
         } else if !self.query.trim().is_empty() {
-            &self.results
-        } else if self.scope.is_some() {
-            &[]
+            Items::Files(&self.results)
         } else {
-            &self.entries
+            Items::Files(&self.entries)
         }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.location.as_ref().and_then(Location::path)
+    }
+
+    fn destination(&self) -> Option<&Location> {
+        self.pending
+            .as_ref()
+            .map(|pending| &pending.location)
+            .or(self.location.as_ref())
     }
 
     fn clear_selection(&mut self) {
@@ -196,16 +303,23 @@ impl Tab {
         self.anchor = None;
     }
 
-    fn select(&mut self, row: usize, extend: bool, toggle: bool) {
+    fn select(&mut self, row: usize, extend: bool, toggle: bool, range: Option<Vec<usize>>) {
         let Some(entry) = self.displayed().get(row) else {
             return;
         };
         if extend {
             let anchor = self.anchor.unwrap_or(row).min(self.displayed().len() - 1);
-            let selection: HashSet<_> = self.displayed()[row.min(anchor)..=row.max(anchor)]
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect();
+            let items = self.displayed();
+            let selection: HashSet<_> = if let Some(indices) = range {
+                indices
+                    .into_iter()
+                    .filter_map(|index| items.get(index).map(Item::id))
+                    .collect()
+            } else {
+                (row.min(anchor)..=row.max(anchor))
+                    .filter_map(|index| items.get(index).map(Item::id))
+                    .collect()
+            };
             if toggle {
                 self.selected.extend(selection);
             } else {
@@ -213,31 +327,31 @@ impl Tab {
             }
             self.anchor = Some(anchor);
         } else {
-            let path = entry.path.clone();
+            let id = entry.id();
             if toggle {
-                if !self.selected.remove(&path) {
-                    self.selected.insert(path);
+                if !self.selected.remove(&id) {
+                    self.selected.insert(id);
                 }
             } else {
                 self.selected.clear();
-                self.selected.insert(path);
+                self.selected.insert(id);
             }
             self.anchor = Some(row);
         }
         self.cursor = Some(row);
     }
 
-    fn selected_entry(&self) -> Option<&Entry> {
+    fn selected_entry(&self) -> Option<Item<'_>> {
         if self.pending.is_some() || self.selected.len() != 1 {
             return None;
         }
         self.cursor
             .and_then(|row| self.displayed().get(row))
-            .filter(|entry| self.selected.contains(&entry.path))
+            .filter(|entry| self.selected.contains(&entry.id()))
             .or_else(|| {
                 self.displayed()
                     .iter()
-                    .find(|entry| self.selected.contains(&entry.path))
+                    .find(|entry| self.selected.contains(&entry.id()))
             })
     }
 
@@ -245,14 +359,20 @@ impl Tab {
         if self.pending.is_some() {
             return Vec::new();
         }
-        self.selected.iter().cloned().collect()
+        self.selected
+            .iter()
+            .filter_map(|item| match item {
+                ItemId::File(path) => Some(path.clone()),
+                ItemId::Shell(_) => None,
+            })
+            .collect()
     }
 
     fn folder_for_operation(&self) -> Option<&Path> {
-        if self.pending.is_some() || self.scope.is_some() {
+        if self.pending.is_some() {
             return None;
         }
-        self.path.as_deref()
+        self.path()
     }
 }
 
@@ -261,40 +381,68 @@ enum NameEdit {
     Rename(PathBuf),
 }
 
+#[derive(Clone, Copy)]
+struct TabDrag {
+    window: AnyWindowHandle,
+    tab: u64,
+}
+
 pub struct Explorer {
     tabs: Vec<Tab>,
+    tab_strip: ScrollHandle,
     active: usize,
     next_view: u64,
     home: PathBuf,
+    settings: Settings,
     address: Entity<Input>,
     query: Entity<Input>,
     name: Entity<Input>,
     editor: Option<NameEdit>,
     list_focus: FocusHandle,
+    settings_focus: FocusHandle,
     browser: Browser,
     search: Search,
-    index: IndexService,
     shell: Shell,
-    roots: Vec<RootView>,
+    presentation: Presentation,
+    native: NativeMenu,
+    known_folders: Vec<KnownFolder>,
+    shell_lists: HashMap<u64, RequestKey>,
+    assets: AssetCache,
+    panes: Panes,
+    tree: FolderTree,
+    popup: Option<Popup>,
+    active_menu: Option<(u64, RequestKey, MenuFallback)>,
+    collapsed: HashSet<String>,
+    address_edit: bool,
+    modal_settings: bool,
+    caption: String,
+    next_request: u64,
     status: Option<String>,
     operation: Option<u64>,
+    operation_refreshes_places: bool,
+    recent_open: Option<(u64, PathBuf)>,
     next_operation: u64,
     perf: bool,
+    fallback_to_home: bool,
 }
 
 impl Explorer {
-    pub fn new(
-        initial: Option<PathBuf>,
+    fn new(
+        initial: Location,
         home: PathBuf,
+        settings: Settings,
+        adopted: Option<Tab>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let (browser, browse_events) = browser::start();
         let (search, search_events) = search::start();
-        let (index, index_events) = index::start();
         let (shell, shell_events) = shell::start();
+        let (presentation, presentation_events) = presentation::start();
+        let (native, native_events) = native_menu::start();
+        let (tree, tree_events) = FolderTree::new();
         let address = cx.new(|cx| Input::new("フォルダーのパス", cx));
-        let query = cx.new(|cx| Input::new("名前で検索", cx));
+        let query = cx.new(|cx| Input::new("フォルダー内を検索", cx));
         let name = cx.new(|cx| Input::new("名前", cx));
 
         cx.subscribe_in(&address, window, Self::address_event)
@@ -303,40 +451,69 @@ impl Explorer {
         cx.subscribe_in(&name, window, Self::name_event).detach();
         Self::receive(browse_events, Self::browse_event, window, cx);
         Self::receive(search_events, Self::search_event, window, cx);
-        Self::receive(index_events, Self::index_event, window, cx);
         Self::receive(shell_events, Self::shell_event, window, cx);
+        Self::receive(presentation_events, Self::presentation_event, window, cx);
+        Self::receive(native_events, Self::menu_event, window, cx);
+        Self::receive(tree_events, Self::tree_event, window, cx);
+        let _ = presentation.try_send(presentation::Request::KnownFolders);
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |_, app| {
             view.update(app, |this, cx| this.can_close(cx))
                 .unwrap_or(true)
         });
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
 
+        let mut tab = adopted.unwrap_or_else(|| Tab::new(1));
+        tab.id = 1;
+        tab.pending = None;
         let mut explorer = Self {
-            tabs: vec![Tab::new(1)],
+            tabs: vec![tab],
+            tab_strip: ScrollHandle::new(),
             active: 0,
             next_view: 2,
             home,
+            settings,
             address,
             query,
             name,
             editor: None,
             list_focus: cx.focus_handle(),
+            settings_focus: cx.focus_handle(),
             browser,
             search,
-            index,
             shell,
-            roots: Vec::new(),
+            presentation,
+            native,
+            known_folders: Vec::new(),
+            shell_lists: HashMap::new(),
+            assets: AssetCache::default(),
+            panes: Panes::default(),
+            tree,
+            popup: None,
+            active_menu: None,
+            collapsed: HashSet::new(),
+            address_edit: false,
+            modal_settings: false,
+            caption: String::new(),
+            next_request: 1,
             status: None,
             operation: None,
+            operation_refreshes_places: false,
+            recent_open: None,
             next_operation: 1,
             perf: std::env::var_os("ALTOVE_PERF").is_some(),
+            fallback_to_home: false,
         };
         window.focus(&explorer.list_focus);
-        let path = initial.unwrap_or_else(|| explorer.home.clone());
-        explorer.address.update(cx, |input, cx| {
-            input.set(path.to_string_lossy().into_owned(), cx)
-        });
-        explorer.navigate(0, path, Navigation::Visit, cx);
+        let direction = if explorer.current().location.is_some() {
+            Navigation::Refresh
+        } else {
+            Navigation::Visit
+        };
+        explorer.navigate_to(0, initial, direction, cx);
+        explorer.sync_address(cx);
+        explorer.sync_query(cx);
         explorer
     }
 
@@ -384,14 +561,10 @@ impl Explorer {
     }
 
     fn sync_address(&self, cx: &mut Context<Self>) {
-        let tab = self.current();
-        let path = tab
-            .pending
-            .as_ref()
-            .map(|pending| &pending.path)
-            .or(tab.path.as_ref());
-        let text = path
-            .map(|path| path.to_string_lossy().into_owned())
+        let text = self
+            .current()
+            .destination()
+            .map(Location::address)
             .unwrap_or_default();
         self.address.update(cx, |input, cx| input.set(text, cx));
     }
@@ -401,46 +574,157 @@ impl Explorer {
         self.query.update(cx, |input, cx| input.set(text, cx));
     }
 
-    fn navigate(
+    fn sync_caption(&mut self, window: &mut Window) {
+        let label = self
+            .current()
+            .destination()
+            .map(Location::label)
+            .unwrap_or_default()
+            .to_string_lossy();
+        if label != self.caption {
+            self.caption = label.into_owned();
+            window.set_window_title(&self.caption);
+        }
+    }
+
+    fn request_id(&mut self) -> u64 {
+        let token = self.next_request;
+        self.next_request += 1;
+        token
+    }
+
+    fn view(&self, tab: &Tab) -> ViewPrefs {
+        let prefs = self.settings.0.0.borrow();
+        tab.path()
+            .map_or(&prefs.default_view, |path| prefs.view(path))
+            .clone()
+    }
+
+    fn listing_options(&self, path: &Path) -> ListingOptions {
+        let prefs = self.settings.0.0.borrow();
+        let view = prefs.view(path);
+        ListingOptions {
+            sort: view.sort,
+            descending: view.descending,
+            show_hidden: prefs.show_hidden,
+            show_system: prefs.show_system,
+        }
+    }
+
+    fn navigate_to(
         &mut self,
-        tab_index: usize,
-        path: PathBuf,
+        index: usize,
+        location: Location,
         navigation: Navigation,
         cx: &mut Context<Self>,
     ) {
-        let previous = self.tabs[tab_index].id;
-        self.search.cancel(previous);
-        let tab = &mut self.tabs[tab_index];
+        let view = self.tabs[index].id;
+        self.search.cancel(view);
+        self.shell_lists.retain(|token, key| {
+            if key.view == view {
+                self.presentation.cancel(*token);
+                false
+            } else {
+                true
+            }
+        });
+        if index == self.active {
+            self.dismiss_menu();
+            self.popup = None;
+        }
+        let tab = &mut self.tabs[index];
         tab.generation += 1;
         tab.search_started = None;
-        tab.search_refresh = false;
         tab.warning = None;
         tab.pending = Some(Pending {
-            path: path.clone(),
+            location: location.clone(),
             navigation,
             preview: None,
             started: Instant::now(),
             changed: false,
         });
-        self.browser.request(tab.key(), path);
+        let key = tab.key();
+        if let Some(path) = location.path() {
+            self.browser
+                .request_ordered(key, path.to_path_buf(), self.listing_options(path));
+        } else if let Some(place) = location.place() {
+            let token = self.request_id();
+            match self
+                .presentation
+                .try_send(presentation::Request::List { token, place })
+            {
+                Ok(()) => {
+                    self.shell_lists.insert(token, key);
+                }
+                Err(message) => self.failed_listing(index, message, cx),
+            }
+        } else {
+            let entries = self.home_items();
+            self.finish_listing(index, location, Arc::from([]), entries, None, cx);
+        }
         cx.notify();
     }
 
-    fn visit(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn home_items(&self) -> Arc<[ShellRow]> {
+        let prefs = self.settings.0.0.borrow();
+        let mut seen = HashSet::new();
+        let pins = prefs.pins.iter().map(|path| (path, true));
+        let recent = prefs
+            .recents
+            .iter()
+            .filter(|_| prefs.show_recents)
+            .map(|path| (path, false));
+        pins.chain(recent)
+            .filter_map(|(path, directory)| {
+                let path = path.path();
+                if !seen.insert(path.clone()) {
+                    return None;
+                }
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_os_string();
+                Some(ShellRow {
+                    pidl: Vec::new(),
+                    path: Some(path),
+                    name,
+                    directory,
+                    size: None,
+                    modified: None,
+                    original: None,
+                })
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn visit_location(&mut self, location: Location, cx: &mut Context<Self>) {
         self.status = None;
         self.editor = None;
-        self.navigate(self.active, path, Navigation::Visit, cx);
+        self.address_edit = false;
+        self.navigate_to(self.active, location, Navigation::Visit, cx);
         self.sync_address(cx);
     }
 
-    fn refresh(&mut self, tab_index: usize, path: PathBuf, cx: &mut Context<Self>) {
-        let tab = &mut self.tabs[tab_index];
+    fn visit(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.visit_location(Location::Folder(path), cx);
+    }
+
+    fn refresh(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
+        let tab = &mut self.tabs[index];
         if let Some(pending) = &mut tab.pending {
-            if pending.path == path {
+            if pending.location.path() == Some(&path) {
                 pending.changed = true;
             }
-        } else if tab.path.as_ref() == Some(&path) {
-            self.navigate(tab_index, path, Navigation::Refresh, cx);
+        } else if tab.path() == Some(&path) {
+            self.navigate_to(index, Location::Folder(path), Navigation::Refresh, cx);
+        }
+    }
+
+    fn refresh_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(location) = self.current().destination().cloned() {
+            if let Location::Folder(path) = location {
+                self.refresh(self.active, path, cx);
+            } else {
+                self.navigate_to(self.active, location, Navigation::Refresh, cx);
+            }
         }
     }
 
@@ -457,17 +741,16 @@ impl Explorer {
             | browser::Event::Failed { key, .. } => *key,
             browser::Event::Changed { .. } => unreachable!(),
         };
-        let Some(i) = self.find_tab(key.view) else {
+        let Some(index) = self.find_tab(key.view) else {
             return;
         };
-        if !self.tabs[i].accepts(key) || self.tabs[i].pending.is_none() {
+        if !self.tabs[index].accepts(key) || self.tabs[index].pending.is_none() {
             return;
         }
-        let tab = &mut self.tabs[i];
         match event {
             browser::Event::Preview { path, entries, .. } => {
-                if let Some(pending) = &mut tab.pending
-                    && pending.path == path
+                if let Some(pending) = &mut self.tabs[index].pending
+                    && pending.location.path() == Some(&path)
                     && !matches!(pending.navigation, Navigation::Refresh)
                 {
                     if self.perf {
@@ -475,6 +758,7 @@ impl Explorer {
                     }
                     pending.preview = Some(entries);
                 }
+                cx.notify();
             }
             browser::Event::Finished {
                 path,
@@ -482,97 +766,161 @@ impl Explorer {
                 warning,
                 ..
             } => {
-                let pending = tab.pending.take().expect("checked above");
-                let moved = tab.path.as_ref() != Some(&path);
-                if self.perf {
-                    perf_sample("browse_sorted", pending.started, entries.len());
-                }
-                match pending.navigation {
-                    Navigation::Visit if moved => {
-                        tab.history.truncate(tab.position + 1);
-                        tab.history.push(path.clone());
-                        tab.position = tab.history.len() - 1;
-                    }
-                    Navigation::History(position) => tab.position = position,
-                    _ => {}
-                }
-                if moved {
-                    tab.clear_selection();
-                    tab.scroll = UniformListScrollHandle::new();
-                    tab.query.clear();
-                    tab.scope = None;
-                    tab.results = Arc::from([]);
-                } else if tab.query.trim().is_empty() && tab.scope.is_none() {
-                    let cursor_path = tab
-                        .cursor
-                        .and_then(|row| tab.entries.get(row))
-                        .map(|entry| &entry.path);
-                    tab.cursor = cursor_path
-                        .and_then(|path| entries.iter().position(|entry| &entry.path == path));
-                    tab.anchor = tab.cursor;
-                    if !tab.selected.is_empty() {
-                        let mut existing = HashSet::with_capacity(tab.selected.len());
-                        for entry in entries.iter() {
-                            if tab.selected.remove(&entry.path) {
-                                existing.insert(entry.path.clone());
-                            }
-                        }
-                        tab.selected = existing;
-                    }
-                }
-                tab.path = Some(path.clone());
-                tab.entries = entries;
-                tab.warning = warning;
-                if moved {
-                    self.browser.watch(key.view, path.clone());
-                }
-                if i == self.active {
-                    if !matches!(pending.navigation, Navigation::Refresh) {
-                        self.sync_address(cx);
-                        self.sync_query(cx);
-                    }
-                    if pending.changed {
-                        self.refresh(i, path, cx);
-                    } else {
-                        self.schedule_search(cx);
-                    }
-                } else if pending.changed {
-                    self.refresh(i, path, cx);
-                }
+                self.finish_listing(
+                    index,
+                    Location::Folder(path),
+                    entries,
+                    Arc::from([]),
+                    warning,
+                    cx,
+                );
             }
             browser::Event::Failed { path, message, .. } => {
-                tab.pending = None;
-                tab.warning = Some(format!("{} を開けません · {message}", path.display()));
-                if i == self.active && self.current().path.is_some() {
-                    self.sync_address(cx);
-                    self.schedule_search(cx);
-                }
+                self.failed_listing(
+                    index,
+                    format!("{} を開けません · {message}", path.display()),
+                    cx,
+                );
             }
             browser::Event::Changed { .. } => unreachable!(),
+        }
+    }
+
+    fn finish_listing(
+        &mut self,
+        index: usize,
+        location: Location,
+        entries: Arc<[Entry]>,
+        virtual_entries: Arc<[ShellRow]>,
+        warning: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &mut self.tabs[index];
+        let Some(pending) = tab.pending.take() else {
+            return;
+        };
+        let moved = tab.location.as_ref() != Some(&location);
+        let old_cursor = tab
+            .cursor
+            .and_then(|row| tab.displayed().get(row))
+            .map(Item::id);
+        if self.perf && location.path().is_some() {
+            perf_sample("browse_sorted", pending.started, entries.len());
+        }
+        match pending.navigation {
+            Navigation::Visit if moved => {
+                tab.history.truncate(tab.position + 1);
+                tab.history.push(location.clone());
+                tab.position = tab.history.len() - 1;
+            }
+            Navigation::History(position) => tab.position = position,
+            _ => {}
+        }
+        if moved {
+            tab.clear_selection();
+            tab.scroll = UniformListScrollHandle::new();
+            tab.query.clear();
+            tab.results = Arc::from([]);
+        }
+        tab.location = Some(location.clone());
+        tab.entries = entries;
+        tab.virtual_entries = virtual_entries;
+        tab.warning = warning;
+        if !moved && tab.query.trim().is_empty() {
+            let items = if location.path().is_some() {
+                Items::Files(&tab.entries)
+            } else {
+                Items::Shell(&tab.virtual_entries)
+            };
+            let mut cursor = None;
+            let mut selected = HashSet::with_capacity(tab.selected.len());
+            if old_cursor.is_some() || !tab.selected.is_empty() {
+                for (index, item) in items.iter().enumerate() {
+                    let id = item.id();
+                    if old_cursor.as_ref() == Some(&id) {
+                        cursor = Some(index);
+                    }
+                    if tab.selected.remove(&id) {
+                        selected.insert(id);
+                    }
+                }
+            }
+            tab.cursor = cursor;
+            tab.anchor = cursor;
+            tab.selected = selected;
+        }
+        let view = tab.id;
+        if let Some(path) = location.path() {
+            self.browser.watch(view, path.to_path_buf());
+            if moved && index == self.active {
+                self.settings
+                    .change(|prefs| prefs.last_folder = Some(StoredPath::from_path(path)));
+            }
+        } else if moved {
+            self.browser.close(view);
+        }
+        if index == self.active {
+            self.fallback_to_home = false;
+            self.sync_tree();
+            self.reset_selection_panes(cx);
+            if !matches!(pending.navigation, Navigation::Refresh) {
+                self.sync_address(cx);
+                self.sync_query(cx);
+            }
+            self.schedule_search(cx);
+        }
+        if pending.changed {
+            self.navigate_to(index, location, Navigation::Refresh, cx);
+        }
+        cx.notify();
+    }
+
+    fn failed_listing(&mut self, index: usize, message: String, cx: &mut Context<Self>) {
+        if index == self.active && self.fallback_to_home && self.current().location.is_none() {
+            self.fallback_to_home = false;
+            self.navigate_to(index, Location::Home, Navigation::Visit, cx);
+            self.status = Some(message);
+            return;
+        }
+        let tab = &mut self.tabs[index];
+        tab.pending = None;
+        tab.warning = Some(message);
+        if index == self.active {
+            self.sync_address(cx);
+            self.schedule_search(cx);
         }
         cx.notify();
     }
 
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
-        let source = if let Some(path) = &self.current().scope {
-            self.roots
-                .iter()
-                .find(|root| &root.path == path)
-                .map(|root| SearchSource::Index(root.snapshot.clone()))
-        } else {
-            Some(SearchSource::Folder(self.current().entries.clone()))
-        };
+        let options = self.current().path().map(|path| self.listing_options(path));
         let tab = &mut self.tabs[self.active];
         tab.query_generation += 1;
         tab.search_started = None;
-        tab.search_refresh = false;
-        if let Some(source) = source
-            && tab.pending.is_none()
+        if tab.pending.is_none()
             && !tab.query.trim().is_empty()
+            && let Some(path) = tab.path()
         {
+            let root = path.to_path_buf();
             tab.search_started = Some(Instant::now());
-            self.search
-                .request(tab.key(), tab.query_generation, tab.query.clone(), source);
+            if tab.recursive
+                && let Some(options) = options
+            {
+                self.search.request_recursive_filtered(
+                    tab.key(),
+                    tab.query_generation,
+                    tab.query.clone(),
+                    root,
+                    options,
+                );
+            } else {
+                self.search.request(
+                    tab.key(),
+                    tab.query_generation,
+                    tab.query.clone(),
+                    tab.entries.clone(),
+                );
+            }
         } else {
             self.search.cancel(tab.id);
         }
@@ -580,10 +928,10 @@ impl Explorer {
     }
 
     fn search_event(&mut self, event: search::Event, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.find_tab(event.key.view) else {
+        let Some(index) = self.find_tab(event.key.view) else {
             return;
         };
-        let tab = &mut self.tabs[i];
+        let tab = &mut self.tabs[index];
         if !tab.accepts_search(event.key, event.query_generation) {
             return;
         }
@@ -594,114 +942,173 @@ impl Explorer {
         tab.cursor =
             cursor_path.and_then(|path| event.entries.iter().position(|entry| &entry.path == path));
         tab.anchor = tab.cursor;
-        tab.selected
-            .retain(|path| event.entries.iter().any(|entry| &entry.path == path));
+        tab.selected.retain(|id| matches!(id, ItemId::File(path) if event.entries.iter().any(|entry| &entry.path == path)));
         tab.results = event.entries;
+        if event.warning.is_some() {
+            tab.warning = event.warning;
+        }
         if let Some(started) = tab.search_started.take()
             && self.perf
         {
             perf_sample("search_results", started, tab.results.len());
         }
-        if tab.search_refresh && i == self.active {
-            self.schedule_search(cx);
+        if index == self.active {
+            self.reset_selection_panes(cx);
         }
         cx.notify();
     }
 
-    fn index_event(&mut self, event: index::Event, _: &mut Window, cx: &mut Context<Self>) {
+    fn presentation_event(
+        &mut self,
+        event: presentation::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
-            index::Event::Roots(roots) => {
-                let current_root = |roots: &[RootView]| {
-                    self.current()
-                        .scope
-                        .as_ref()
-                        .and_then(|path| roots.iter().find(|root| &root.path == path))
-                        .map(|root| root.snapshot.clone())
+            presentation::Event::List { token, result } => {
+                let Some(key) = self.shell_lists.remove(&token) else {
+                    return;
                 };
-                let previous = current_root(&self.roots);
-                let next = current_root(&roots);
-                self.roots = roots;
-                for tab in &mut self.tabs {
-                    if let Some(path) = &tab.scope
-                        && !self.roots.iter().any(|root| &root.path == path)
-                    {
-                        tab.scope = None;
-                        tab.results = Arc::from([]);
-                        tab.clear_selection();
-                    }
+                let Some(index) = self.find_tab(key.view) else {
+                    return;
+                };
+                if !self.tabs[index].accepts(key) {
+                    return;
                 }
-                match (previous, next) {
-                    (Some(previous), Some(next)) if Arc::ptr_eq(&previous, &next) => {}
-                    (None, None) => {}
-                    (_, Some(next)) if next.is_empty() => {
-                        let tab = self.current_mut();
-                        tab.results = Arc::from([]);
-                        tab.clear_selection();
-                        self.schedule_search(cx);
+                let Some(location) = self.tabs[index]
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.location.clone())
+                else {
+                    return;
+                };
+                match result {
+                    Ok(items) => {
+                        self.finish_listing(index, location, Arc::from([]), items.into(), None, cx)
                     }
-                    (_, Some(_)) if self.current().search_started.is_some() => {
-                        self.current_mut().search_refresh = true;
-                    }
-                    _ => self.schedule_search(cx),
+                    Err(message) => self.failed_listing(index, message, cx),
                 }
             }
-            index::Event::Error(message) => self.status = Some(message),
+            presentation::Event::KnownFolders { result } => {
+                if let Ok(folders) = result {
+                    self.known_folders = folders;
+                }
+                cx.notify();
+            }
+            event => self.presentation_asset(event, window, cx),
         }
-        cx.notify();
-    }
-
-    fn index_command(&mut self, command: index::Command, cx: &mut Context<Self>) {
-        if let Err(error) = self.index.try_send(command) {
-            self.status = Some(error);
-        }
-        cx.notify();
     }
 
     fn shell_event(&mut self, event: shell::Outcome, _: &mut Window, cx: &mut Context<Self>) {
+        let mut refresh_places = false;
         if self.operation == Some(event.key) {
             self.operation = None;
+            refresh_places = std::mem::take(&mut self.operation_refreshes_places)
+                && matches!(
+                    event.status,
+                    shell::Status::Success | shell::Status::Partial
+                );
             self.status = Some(event.message);
         }
-        if !event.changed.is_empty() {
-            let refresh: Vec<_> = self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, tab)| {
-                    let path = tab
-                        .pending
-                        .as_ref()
-                        .map(|pending| &pending.path)
-                        .or(tab.path.as_ref())?;
-                    event.changed.contains(path).then(|| (i, path.clone()))
-                })
-                .collect();
-            for (i, path) in refresh {
-                self.refresh(i, path, cx);
-            }
-            self.index_command(index::Command::Changed(event.changed), cx);
+        if self
+            .recent_open
+            .as_ref()
+            .is_some_and(|(key, _)| *key == event.key)
+            && let Some((_, path)) = self.recent_open.take()
+            && event.status == shell::Status::Success
+        {
+            self.change_preferences(|prefs| prefs.remember(&path), cx);
         }
+        self.refresh_shell_views(
+            &event.changed,
+            refresh_places || !event.changed.is_empty(),
+            cx,
+        );
         cx.notify();
     }
 
+    fn refresh_shell_views(
+        &mut self,
+        changed: &[PathBuf],
+        virtual_places: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if changed.is_empty() && !virtual_places {
+            return;
+        }
+        self.reload_shell_views(changed, virtual_places, cx);
+        let origin = cx.entity_id();
+        let changed = changed.to_vec();
+        cx.defer(move |app| {
+            for handle in app.windows() {
+                if let Some(handle) = handle.downcast::<Self>() {
+                    let _ = handle.update(app, |this, _, cx| {
+                        if cx.entity_id() != origin {
+                            this.reload_shell_views(&changed, virtual_places, cx);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn reload_shell_views(
+        &mut self,
+        changed: &[PathBuf],
+        virtual_places: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let locations: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                let location = tab.destination()?;
+                let affected = match location {
+                    Location::Folder(path) => changed.contains(path),
+                    Location::ThisPc | Location::Network | Location::RecycleBin => virtual_places,
+                    _ => false,
+                };
+                affected.then(|| (index, location.clone()))
+            })
+            .collect();
+        for (index, location) in locations {
+            if let Location::Folder(path) = location {
+                self.refresh(index, path, cx);
+            } else if let Some(pending) = &mut self.tabs[index].pending {
+                pending.changed = true;
+            } else {
+                self.navigate_to(index, location, Navigation::Refresh, cx);
+            }
+        }
+    }
+
     fn submit(&mut self, action: shell::Action, window: &Window, cx: &mut Context<Self>) {
-        if self.operation.is_some() {
+        if self.operation.is_some() || self.native_command_running() {
             self.status = Some("実行中の操作が完了してから再試行してください".into());
             cx.notify();
             return;
         }
-        let owner = HasWindowHandle::window_handle(window)
-            .ok()
-            .and_then(|handle| match handle.as_raw() {
-                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let owner = owner_hwnd(window);
+        let recent = match &action {
+            shell::Action::Open(path) => Some(path.clone()),
+            _ => None,
+        };
+        let refresh_places = matches!(
+            action,
+            shell::Action::Restore(_)
+                | shell::Action::DeletePermanently(_)
+                | shell::Action::EmptyRecycleBin
+                | shell::Action::MapNetworkDrive
+                | shell::Action::DisconnectNetworkDrive
+        );
         let key = self.next_operation;
         self.next_operation += 1;
         match self.shell.try_submit(key, owner, action) {
             Ok(()) => {
                 self.operation = Some(key);
+                self.operation_refreshes_places = refresh_places;
+                self.recent_open = recent.map(|path| (key, path));
                 self.status = Some("ファイル操作を実行中…".into());
             }
             Err(error) => self.status = Some(error),
@@ -722,24 +1129,32 @@ impl Explorer {
                 if text.is_empty() {
                     return;
                 }
-                let current = self.current().path.as_deref();
+                let current = self.current().path();
+                if self
+                    .current()
+                    .destination()
+                    .is_some_and(|location| location.address() == text)
+                {
+                    self.address_edit = false;
+                    window.focus(&self.list_focus);
+                    cx.notify();
+                    return;
+                }
                 let path = current
                     .filter(|path| path.to_string_lossy() == text)
                     .map_or_else(|| PathBuf::from(text), Path::to_path_buf);
                 let path = if path.is_absolute() {
                     path
                 } else {
-                    self.current()
-                        .path
-                        .as_deref()
-                        .unwrap_or(&self.home)
-                        .join(path)
+                    self.current().path().unwrap_or(&self.home).join(path)
                 };
                 window.focus(&self.list_focus);
                 self.visit(path, cx);
             }
             InputEvent::Revert => {
+                self.address_edit = false;
                 self.sync_address(cx);
+                cx.notify();
                 window.focus(&self.list_focus);
             }
             InputEvent::Changed => {}
@@ -765,6 +1180,7 @@ impl Explorer {
                     tab.results = Arc::from([]);
                     tab.clear_selection();
                     tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    self.reset_selection_panes(cx);
                     self.schedule_search(cx);
                 }
             }
@@ -774,6 +1190,7 @@ impl Explorer {
                 tab.results = Arc::from([]);
                 tab.clear_selection();
                 self.sync_query(cx);
+                self.reset_selection_panes(cx);
                 self.schedule_search(cx);
                 window.focus(&self.list_focus);
             }
@@ -811,32 +1228,23 @@ impl Explorer {
         }
     }
 
-    fn choose(&mut self, indexing: bool, window: &Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, window: &Window, cx: &mut Context<Self>) {
         let view_id = self.current().id;
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(
-                if indexing {
-                    "索引ルートを選択"
-                } else {
-                    "フォルダーを選択"
-                }
-                .into(),
-            ),
+            prompt: Some("フォルダーを選択".into()),
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = prompt.await;
             let _ = view.update_in(cx, |this, window, cx| match result {
                 Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        if indexing {
-                            this.index_command(index::Command::Add(path), cx);
-                        } else if this.current().id == view_id {
-                            window.focus(&this.list_focus);
-                            this.visit(path, cx);
-                        }
+                    if this.current().id == view_id
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        window.focus(&this.list_focus);
+                        this.visit(path, cx);
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -850,109 +1258,474 @@ impl Explorer {
         .detach();
     }
 
-    fn set_scope(&mut self, scope: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = self.current_mut();
-        if tab.scope != scope {
-            tab.scope = scope;
-            tab.clear_selection();
-            tab.results = Arc::from([]);
-            tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
-            self.schedule_search(cx);
-        }
-        if self.current().scope.is_some() {
-            window.focus(&self.query.read(cx).focus);
-        } else {
-            window.focus(&self.list_focus);
-        }
-        cx.notify();
-    }
-
     fn switch_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
         if index != self.active {
+            self.dismiss_menu();
+            self.popup = None;
             self.search.cancel(self.current().id);
             self.current_mut().search_started = None;
             self.active = index;
             self.editor = None;
+            self.address_edit = false;
+            self.sync_tree();
+            self.reset_selection_panes(cx);
             self.sync_address(cx);
             self.sync_query(cx);
             self.schedule_search(cx);
         }
+        self.tab_strip.scroll_to_item(index);
         window.focus(&self.list_focus);
         cx.notify();
     }
 
+    fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.address_edit = true;
+        self.sync_address(cx);
+        window.focus(&self.address.read(cx).focus);
+        self.address.update(cx, Input::select_all);
+        cx.notify();
+    }
+
+    fn set_recursive(&mut self, recursive: bool, cx: &mut Context<Self>) {
+        let tab = self.current_mut();
+        if tab.recursive != recursive {
+            tab.recursive = recursive;
+            tab.results = Arc::from([]);
+            tab.clear_selection();
+            tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.reset_selection_panes(cx);
+            self.schedule_search(cx);
+        }
+    }
+
     fn open_entry(&mut self, row: usize, window: &Window, cx: &mut Context<Self>) {
+        let tab = self.current();
+        if tab.pending.is_some()
+            || tab.location == Some(Location::RecycleBin)
+            || !self.is_visible_row(row)
+        {
+            return;
+        }
+        let Some(entry) = tab.displayed().get(row) else {
+            return;
+        };
+        if let Some(location) = entry.location() {
+            self.visit_location(location, cx);
+        } else if let Some(path) = entry.path() {
+            self.submit(shell::Action::Open(path.to_path_buf()), window, cx);
+        } else if let ItemId::Shell(pidl) = entry.id() {
+            self.submit(shell::Action::OpenShell(pidl), window, cx);
+        }
+    }
+
+    fn select_row(&mut self, row: usize, extend: bool, toggle: bool, cx: &mut Context<Self>) {
         if self.current().pending.is_some() {
             return;
         }
-        let Some(entry) = self.current().displayed().get(row) else {
-            return;
-        };
-        let path = entry.path.clone();
-        if entry.kind == EntryKind::Directory {
+        let range = extend
+            .then(|| self.grouped_range(self.current().anchor.unwrap_or(row), row))
+            .flatten();
+        self.current_mut().select(row, extend, toggle, range);
+        self.reset_selection_panes(cx);
+        cx.notify();
+    }
+
+    fn open_selection_parent(&mut self, _: &Window, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .current()
+            .selected_entry()
+            .and_then(Item::path)
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+        {
             self.visit(path, cx);
+        }
+    }
+
+    fn properties(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let action = self
+            .current()
+            .selected_entry()
+            .map(|entry| match entry.id() {
+                ItemId::File(path) => shell::Action::Properties(path),
+                ItemId::Shell(pidl) => shell::Action::ShellProperties(pidl),
+            })
+            .or_else(|| {
+                self.current()
+                    .selected
+                    .is_empty()
+                    .then(|| self.current().path())
+                    .flatten()
+                    .map(|path| shell::Action::Properties(path.to_path_buf()))
+            });
+        if let Some(action) = action {
+            self.submit(action, window, cx);
+        }
+    }
+
+    fn selected_shell(&self) -> Vec<Vec<u8>> {
+        let tab = self.current();
+        if tab.pending.is_some() {
+            return Vec::new();
+        }
+        tab.selected
+            .iter()
+            .filter_map(|item| match item {
+                ItemId::Shell(pidl) => Some(pidl.clone()),
+                ItemId::File(_) => None,
+            })
+            .collect()
+    }
+
+    fn restore(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.current().location == Some(Location::RecycleBin) {
+            let items = self.selected_shell();
+            if !items.is_empty() {
+                self.submit(shell::Action::Restore(items), window, cx);
+            }
+        }
+    }
+
+    fn drop_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target: Option<PathBuf>,
+        cut: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let destination =
+            target.or_else(|| self.current().folder_for_operation().map(Path::to_path_buf));
+        if let Some(destination) = destination {
+            let paths: Vec<_> = paths
+                .into_iter()
+                .filter(|path| {
+                    path != &destination
+                        && !destination.starts_with(path)
+                        && !(cut && path.parent() == Some(destination.as_path()))
+                })
+                .collect();
+            if !paths.is_empty() {
+                self.submit(
+                    shell::Action::Transfer {
+                        paths,
+                        destination,
+                        cut,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn native_drag(&mut self, paths: Vec<PathBuf>, window: &Window, cx: &mut Context<Self>) {
+        if paths.is_empty() || self.operation.is_some() || self.current().pending.is_some() {
+            return;
+        }
+        let owner = owner_hwnd(window);
+        cx.spawn(async move |view, app| {
+            if let Err(error) = shell::drag_files(&paths, owner) {
+                let _ = view.update(app, |this, cx| {
+                    this.status = Some(error);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn current_location(&self) -> Location {
+        self.current().location.clone().unwrap_or(Location::Home)
+    }
+
+    fn spawn_window(
+        &mut self,
+        location: Location,
+        tab: Option<Tab>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match open_window(location, self.home.clone(), self.settings.clone(), tab, cx) {
+            Ok(_) => true,
+            Err(error) => {
+                self.status = Some(format!("新しいウィンドウを開けません · {error}"));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn add_tab(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() < TAB_LIMIT {
+            self.tabs.push(Tab::new(self.next_view));
+            self.next_view += 1;
+            self.switch_to(self.tabs.len() - 1, window, cx);
+            self.visit_location(location, cx);
+        }
+    }
+
+    fn duplicate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() < TAB_LIMIT
+            && let Some(tab) = self.tabs.get(index).map(Tab::snapshot)
+        {
+            self.adopt_tab(tab, None, window, cx);
+        }
+    }
+
+    fn move_tab_to_window(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.operation.is_some() || self.native_command_running() {
+            return;
+        }
+        if let Some(tab) = self.tabs.get(index).map(Tab::snapshot) {
+            let location = tab.location.clone().unwrap_or(Location::Home);
+            if self.spawn_window(location, Some(tab), cx) {
+                self.close_tab(index, window, cx);
+            }
+        }
+    }
+
+    fn adopt_tab(
+        &mut self,
+        mut tab: Tab,
+        target: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let location = tab.location.clone().unwrap_or(Location::Home);
+        let direction = if tab.location.is_some() {
+            Navigation::Refresh
         } else {
-            self.submit(shell::Action::Open(path), window, cx);
+            Navigation::Visit
+        };
+        tab.id = self.next_view;
+        self.next_view += 1;
+        tab.pending = None;
+        let index = target
+            .and_then(|id| self.find_tab(id))
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(index, tab);
+        self.active += usize::from(index <= self.active);
+        self.switch_to(index, window, cx);
+        self.navigate_to(index, location, direction, cx);
+    }
+
+    fn receive_tab(
+        &mut self,
+        drag: TabDrag,
+        target: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        tab_drop::forget_tab_drag(drag, cx);
+        if drag.window == Window::window_handle(window) {
+            let Some(from) = self.find_tab(drag.tab) else {
+                return;
+            };
+            let to = target
+                .and_then(|id| self.find_tab(id))
+                .unwrap_or(self.tabs.len() - 1);
+            if from != to {
+                let selected = self.current().id;
+                let tab = self.tabs.remove(from);
+                self.tabs.insert(to, tab);
+                self.active = self.find_tab(selected).unwrap_or(0);
+                self.tab_strip.scroll_to_item(self.active);
+                cx.notify();
+            }
+        } else if self.tabs.len() < TAB_LIMIT
+            && let Some(source) = drag.window.downcast::<Self>()
+            && let Ok(Some(tab)) = source.update(cx, |this, source_window, cx| {
+                let index = this.find_tab(drag.tab)?;
+                if this.operation.is_some() || this.native_command_running() {
+                    return None;
+                }
+                let tab = this.tabs[index].snapshot();
+                this.close_tab(index, source_window, cx);
+                Some(tab)
+            })
+        {
+            self.adopt_tab(tab, target, window, cx);
+        }
+    }
+
+    fn apply_view(&mut self, patch: impl FnOnce(&mut ViewPrefs), cx: &mut Context<Self>) {
+        let path = self.current().path().map(Path::to_path_buf);
+        let before = self.view(self.current());
+        let mut view = before.clone();
+        patch(&mut view);
+        if view == before {
+            return;
+        }
+        self.change_preferences(
+            |prefs| {
+                if let Some(path) = &path {
+                    prefs.set_view(path, view);
+                } else {
+                    prefs.default_view = view;
+                }
+            },
+            cx,
+        );
+    }
+
+    fn column_sort(&mut self, column: crate::prefs::Column, cx: &mut Context<Self>) {
+        self.apply_view(
+            |view| {
+                if view.sort == column {
+                    view.descending = !view.descending;
+                } else {
+                    view.sort = column;
+                    view.descending = false;
+                }
+            },
+            cx,
+        );
+    }
+
+    fn use_group(&mut self, group: &str, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(group) {
+            self.collapsed.insert(group.to_owned());
+            self.current_mut().clear_selection();
+            self.reset_selection_panes(cx);
+        }
+        cx.notify();
+    }
+
+    fn pin_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.current().path().map(Path::to_path_buf) {
+            self.change_preferences(|prefs| prefs.pin(&path), cx);
+        }
+    }
+
+    fn unpin(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.change_preferences(|prefs| prefs.unpin(&path), cx);
+    }
+
+    fn change_preferences(&mut self, patch: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
+        let before = self.settings.0.0.borrow().clone();
+        self.settings.change(patch);
+        self.reload_settings_views(&before, cx);
+        let current = cx.entity_id();
+        cx.defer(move |app| {
+            for handle in app.windows() {
+                if let Some(handle) = handle.downcast::<Self>() {
+                    let _ = handle.update(app, |this, _, cx| {
+                        if cx.entity_id() != current {
+                            this.reload_settings_views(&before, cx);
+                        }
+                    });
+                }
+            }
+        });
+        cx.refresh_windows();
+    }
+
+    fn reload_settings_views(&mut self, before: &Preferences, cx: &mut Context<Self>) {
+        let after = self.settings.0.0.borrow();
+        let visibility =
+            before.show_hidden != after.show_hidden || before.show_system != after.show_system;
+        let home = before.pins != after.pins
+            || before.recents != after.recents
+            || before.show_recents != after.show_recents;
+        let current_path = self.current().path();
+        let old_group = current_path
+            .map_or(&before.default_view, |path| before.view(path))
+            .group;
+        let new_group = current_path
+            .map_or(&after.default_view, |path| after.view(path))
+            .group;
+        let sidebar = before.sidebar != after.sidebar;
+        let locations: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                let location = tab.destination()?;
+                let folder = location.path().is_some_and(|path| {
+                    let old = before.view(path);
+                    let new = after.view(path);
+                    visibility || old.sort != new.sort || old.descending != new.descending
+                });
+                (folder || home && location == &Location::Home).then(|| (index, location.clone()))
+            })
+            .collect();
+        drop(after);
+        if old_group != new_group {
+            self.collapsed.clear();
+        }
+        if visibility {
+            self.clear_tree_branches();
+        }
+        if visibility || sidebar {
+            self.sync_tree();
+        }
+        self.reset_selection_panes(cx);
+        for (index, location) in locations {
+            if let Location::Folder(path) = location {
+                self.refresh(index, path, cx);
+            } else {
+                self.navigate_to(index, location, Navigation::Refresh, cx);
+            }
         }
     }
 
     fn dispatch(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_popup_command(command, window, cx) {
+            return;
+        }
         use Command::*;
         match command {
             Back | Forward => {
                 let tab = self.current();
-                let position = if matches!(command, Back) {
+                let position = if command == Back {
                     tab.position.checked_sub(1)
                 } else {
                     Some(tab.position + 1)
                 };
                 if let Some(position) = position
-                    && let Some(path) = tab.history.get(position).cloned()
+                    && let Some(location) = tab.history.get(position).cloned()
                 {
                     self.editor = None;
-                    self.navigate(self.active, path, Navigation::History(position), cx);
+                    self.address_edit = false;
+                    self.navigate_to(self.active, location, Navigation::History(position), cx);
                     self.sync_address(cx);
                 }
             }
             Parent => {
-                if let Some(path) = self
-                    .current()
-                    .path
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf)
-                {
-                    self.visit(path, cx);
-                }
-            }
-            Refresh => {
-                if let Some(path) = self.current().path.clone() {
-                    self.refresh(self.active, path, cx);
-                }
-            }
-            ChooseFolder => self.choose(false, window, cx),
-            FocusAddress | FocusSearch => {
-                let input = if matches!(command, FocusAddress) {
-                    &self.address
-                } else {
-                    &self.query
+                let parent = match self.current().location.as_ref() {
+                    Some(Location::Folder(path)) => {
+                        Some(path.parent().map_or(Location::ThisPc, |parent| {
+                            Location::Folder(parent.to_path_buf())
+                        }))
+                    }
+                    Some(Location::Shell { .. }) => self
+                        .current()
+                        .position
+                        .checked_sub(1)
+                        .and_then(|previous| self.current().history.get(previous))
+                        .cloned(),
+                    Some(Location::ThisPc | Location::Network | Location::RecycleBin) => {
+                        Some(Location::Home)
+                    }
+                    _ => None,
                 };
-                window.focus(&input.read(cx).focus);
-                input.update(cx, Input::select_all);
-            }
-            NewTab => {
-                if self.tabs.len() == TAB_LIMIT {
-                    return;
+                if let Some(parent) = parent {
+                    self.visit_location(parent, cx);
                 }
-                let path = self
-                    .current()
-                    .path
-                    .clone()
-                    .unwrap_or_else(|| self.home.clone());
-                self.tabs.push(Tab::new(self.next_view));
-                self.next_view += 1;
-                self.switch_to(self.tabs.len() - 1, window, cx);
-                self.visit(path, cx);
+            }
+            Refresh => self.refresh_current(cx),
+            ChooseFolder => self.choose(window, cx),
+            FocusAddress => self.edit_address(window, cx),
+            FocusSearch => {
+                window.focus(&self.query.read(cx).focus);
+                self.query.update(cx, Input::select_all);
+            }
+            NewTab => self.add_tab(self.current_location(), window, cx),
+            NewWindow => {
+                self.spawn_window(self.current_location(), None, cx);
             }
             CloseTab => self.close_tab(self.active, window, cx),
             NextTab => self.switch_to((self.active + 1) % self.tabs.len(), window, cx),
@@ -962,59 +1735,66 @@ impl Explorer {
                 cx,
             ),
             Activate => {
-                let tab = self.current();
-                if let Some(row) = tab
+                if let Some(row) = self
+                    .current()
                     .cursor
-                    .or_else(|| (!tab.displayed().is_empty()).then_some(0))
+                    .or_else(|| self.navigation_row(None, false))
                 {
                     self.open_entry(row, window, cx);
                 }
             }
-            OpenParent => {
-                let parent = self
-                    .current()
-                    .selected_entry()
-                    .and_then(|entry| entry.path.parent())
-                    .map(Path::to_path_buf);
-                if let Some(parent) = parent {
-                    self.visit(parent, cx);
-                }
-            }
             Down | Up | ExtendDown | ExtendUp | First | Last => {
-                let tab = self.current_mut();
+                let tab = self.current();
                 if tab.pending.is_some() || tab.displayed().is_empty() {
                     return;
                 }
-                let last = tab.displayed().len() - 1;
                 let row = match command {
-                    First => 0,
-                    Last => last,
-                    Up | ExtendUp => tab.cursor.map_or(0, |row| row.saturating_sub(1)),
-                    _ => tab.cursor.map_or(0, |row| (row + 1).min(last)),
+                    First => self.navigation_row(None, false),
+                    Last => self.navigation_row(None, true),
+                    _ => self.navigation_row(tab.cursor, matches!(command, Up | ExtendUp)),
                 };
-                tab.select(row, matches!(command, ExtendDown | ExtendUp), false);
-                tab.scroll.scroll_to_item(row, ScrollStrategy::Top);
-            }
-            SelectAll => {
-                let tab = self.current_mut();
-                if tab.pending.is_none() {
-                    tab.selected = tab
-                        .displayed()
-                        .iter()
-                        .map(|entry| entry.path.clone())
-                        .collect();
-                    if !tab.selected.is_empty() && tab.cursor.is_none() {
-                        tab.cursor = Some(0);
-                        tab.anchor = Some(0);
-                    }
+                if let Some(row) = row {
+                    self.select_row(row, matches!(command, ExtendDown | ExtendUp), false, cx);
+                    self.current()
+                        .scroll
+                        .scroll_to_item(self.list_row(row), ScrollStrategy::Top);
                 }
             }
-            ClearSelection => self.current_mut().clear_selection(),
+            SelectAll => {
+                if self.current().pending.is_none() {
+                    let rows = self.visible_selection_rows();
+                    let tab = self.current_mut();
+                    tab.selected = rows
+                        .iter()
+                        .filter_map(|row| tab.displayed().get(*row).map(Item::id))
+                        .collect();
+                    if !tab.selected.is_empty() && tab.cursor.is_none() {
+                        tab.cursor = rows.first().copied();
+                        tab.anchor = tab.cursor;
+                    }
+                    self.reset_selection_panes(cx);
+                }
+            }
+            ClearSelection => {
+                if self.modal_settings {
+                    self.modal_settings = false;
+                    cx.notify();
+                    return;
+                }
+                if self.popup.is_some() || self.active_menu.is_some() {
+                    self.dismiss_menu();
+                    self.popup = None;
+                    cx.notify();
+                    return;
+                }
+                self.current_mut().clear_selection();
+                self.reset_selection_panes(cx);
+            }
             NewFolder | Rename => {
                 if self.operation.is_some() {
                     return;
                 }
-                let (editor, value) = if matches!(command, NewFolder) {
+                let (editor, value) = if command == NewFolder {
                     let Some(parent) = self.current().folder_for_operation() else {
                         return;
                     };
@@ -1026,9 +1806,10 @@ impl Explorer {
                     let Some(entry) = self.current().selected_entry() else {
                         return;
                     };
+                    let Some(path) = entry.path() else { return };
                     (
-                        NameEdit::Rename(entry.path.clone()),
-                        entry.name.to_string_lossy().into_owned(),
+                        NameEdit::Rename(path.to_path_buf()),
+                        entry.name().to_string_lossy().into_owned(),
                     )
                 };
                 self.editor = Some(editor);
@@ -1044,7 +1825,7 @@ impl Explorer {
                     self.submit(
                         shell::Action::Clipboard {
                             paths,
-                            cut: matches!(command, Cut),
+                            cut: command == Cut,
                         },
                         window,
                         cx,
@@ -1063,19 +1844,44 @@ impl Explorer {
                     );
                 }
             }
-            Delete => {
-                let paths = self.current().selected_paths();
-                if !paths.is_empty() {
-                    self.submit(shell::Action::Delete(paths), window, cx);
+            Delete | DeletePermanently => {
+                if self.current().location == Some(Location::RecycleBin) {
+                    let items = self.selected_shell();
+                    if !items.is_empty() {
+                        self.submit(shell::Action::DeletePermanently(items), window, cx);
+                    }
+                } else {
+                    let paths = self.current().selected_paths();
+                    if !paths.is_empty() {
+                        let action = if command == DeletePermanently {
+                            shell::Action::DeleteFilesPermanently(paths)
+                        } else {
+                            shell::Action::Delete(paths)
+                        };
+                        self.submit(action, window, cx);
+                    }
                 }
+            }
+            ContextMenu => self.context_menu(self.current().cursor, None, window, cx),
+            Properties => self.properties(window, cx),
+            OpenParent => self.open_selection_parent(window, cx),
+            Restore => self.restore(window, cx),
+            EmptyRecycleBin => self.submit(shell::Action::EmptyRecycleBin, window, cx),
+            MapNetworkDrive => self.submit(shell::Action::MapNetworkDrive, window, cx),
+            DisconnectNetworkDrive => {
+                self.submit(shell::Action::DisconnectNetworkDrive, window, cx)
             }
         }
         cx.notify();
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
         if self.tabs.len() == 1 {
             if self.can_close(cx) {
+                self.dismiss_menu();
                 window.remove_window();
             }
             return;
@@ -1084,498 +1890,50 @@ impl Explorer {
         let tab = self.tabs.remove(index);
         self.browser.close(tab.id);
         self.search.cancel(tab.id);
-        if index < self.active {
-            self.active -= 1;
-        }
+        self.shell_lists.retain(|token, key| {
+            if key.view == tab.id {
+                self.presentation.cancel(*token);
+                false
+            } else {
+                true
+            }
+        });
+        self.active -= usize::from(index < self.active);
         if closing_current {
+            self.dismiss_menu();
+            self.popup = None;
             self.active = self.active.min(self.tabs.len() - 1);
             self.editor = None;
+            self.address_edit = false;
+            self.sync_tree();
+            self.reset_selection_panes(cx);
             self.sync_address(cx);
             self.sync_query(cx);
             self.schedule_search(cx);
         }
+        self.tab_strip.scroll_to_item(self.active);
         window.focus(&self.list_focus);
         cx.notify();
     }
 
     fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.operation.is_none() {
+        if self.operation.is_none() && !self.native_command_running() {
             return true;
         }
         self.status = Some("実行中のファイル操作が完了するまで待ってください".into());
         cx.notify();
         false
     }
-
-    fn control(
-        &self,
-        label: &'static str,
-        cmd: Command,
-        enabled: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        button(label, label, enabled).on_click(cx.listener(move |this, _, window, cx| {
-            if enabled {
-                this.dispatch(cmd, window, cx);
-            }
-        }))
-    }
-
-    fn tabs(&self, cx: &Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .text_color(rgb(ACCENT))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .pr_3()
-                    .child("Altove"),
-            )
-            .child(
-                div()
-                    .id("tabs")
-                    .flex()
-                    .flex_1()
-                    .gap_1()
-                    .overflow_x_scroll()
-                    .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                        let label = tab
-                            .path
-                            .as_ref()
-                            .map(|path| {
-                                path.file_name()
-                                    .unwrap_or(path.as_os_str())
-                                    .to_string_lossy()
-                                    .into_owned()
-                            })
-                            .unwrap_or_else(|| "フォルダー".into());
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .rounded_md()
-                            .bg(rgb(if i == self.active { SELECTED } else { 0xf9fbfb }))
-                            .child(
-                                button(("tab", tab.id), label, true)
-                                    .max_w(px(180.))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch_to(i, window, cx)
-                                    })),
-                            )
-                            .child(button(("close", tab.id), "×", true).on_click(cx.listener(
-                                move |this, _, window, cx| this.close_tab(i, window, cx),
-                            )))
-                    })),
-            )
-            .child(self.control("＋ タブ", Command::NewTab, self.tabs.len() < TAB_LIMIT, cx))
-    }
-
-    fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let selected = self.current().scope.as_ref();
-        div()
-            .w(px(245.))
-            .flex_shrink_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(0xf8fafa))
-            .px_3()
-            .py_3()
-            .gap_2()
-            .child(
-                button("folder-scope", "現在のフォルダー", true)
-                    .bg(rgb(if selected.is_none() {
-                        SELECTED
-                    } else {
-                        0xf8fafa
-                    }))
-                    .on_click(cx.listener(|this, _, window, cx| this.set_scope(None, window, cx))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("索引ルート"),
-                    )
-                    .child(button("add-root", "＋ 追加", true).on_click(
-                        cx.listener(|this, _, window, cx| this.choose(true, window, cx)),
-                    )),
-            )
-            .when_some(
-                self.current().folder_for_operation().map(Path::to_path_buf),
-                |style, path| {
-                    style.child(button("add-current-root", "現在地を登録", true).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.index_command(index::Command::Add(path.clone()), cx);
-                        }),
-                    ))
-                },
-            )
-            .child(
-                div()
-                    .id("roots")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(self.roots.iter().enumerate().map(|(i, root)| {
-                        let caption = root
-                            .path
-                            .file_name()
-                            .unwrap_or(root.path.as_os_str())
-                            .to_string_lossy()
-                            .into_owned();
-                        let path = root.path.clone();
-                        let status = match &root.state {
-                            RootState::Indexing if root.snapshot.is_empty() => "照合中".into(),
-                            RootState::Indexing => {
-                                format!("照合中 · {} 件確認済み", root.snapshot.len())
-                            }
-                            RootState::Ready => format!("利用可能 · {} 項目", root.snapshot.len()),
-                            RootState::Incomplete(message) => format!("一部利用可能 · {message}"),
-                            RootState::Unavailable(message) => format!("利用不可 · {message}"),
-                        };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .p_1()
-                            .gap_1()
-                            .child(
-                                button(("root", i), caption, true)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .bg(rgb(if selected == Some(&root.path) {
-                                        SELECTED
-                                    } else {
-                                        0xf8fafa
-                                    }))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_scope(Some(path.clone()), window, cx)
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(status),
-                            )
-                    })),
-            )
-            .when_some(selected.cloned(), |style, path| {
-                let remove_path = path.clone();
-                style.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(button("rescan-root", "再照合", true).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.index_command(index::Command::Rescan(path.clone()), cx)
-                            },
-                        )))
-                        .child(button("remove-root", "解除", true).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.index_command(index::Command::Remove(remove_path.clone()), cx)
-                            },
-                        ))),
-                )
-            })
-    }
-
-    fn row(&self, row: usize, cx: &Context<Self>) -> impl IntoElement {
-        let tab = self.current();
-        let entry = &tab.displayed()[row];
-        let selected = tab.selected.contains(&entry.path) && tab.pending.is_none();
-        let kind = match entry.kind {
-            EntryKind::Directory => "フォルダー",
-            EntryKind::File => "ファイル",
-            EntryKind::Other => "その他",
-        };
-        let name = entry.name.to_string_lossy().into_owned();
-        let location = if tab.scope.is_some() {
-            entry
-                .path
-                .parent()
-                .map(|path| path.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-        div()
-            .id(row)
-            .flex()
-            .items_center()
-            .h(px(30.))
-            .px_3()
-            .gap_3()
-            .w_full()
-            .border_b_1()
-            .border_color(rgb(0xf0f4f4))
-            .bg(rgb(if selected { SELECTED } else { 0xffffff }))
-            .hover(|style| style.bg(rgb(if selected { SELECTED } else { 0xf2f8f7 })))
-            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(
-                if entry.kind == EntryKind::Directory {
-                    0xcf8f37
-                } else {
-                    0x6c929d
-                },
-            )))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(name),
-            )
-            .when_some(location, |style, location| {
-                style.child(
-                    div()
-                        .w_1_3()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_color(rgb(MUTED))
-                        .child(location),
-                )
-            })
-            .child(div().w(px(96.)).text_color(rgb(MUTED)).child(kind))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if this.current().pending.is_some() {
-                    return;
-                }
-                window.focus(&this.list_focus);
-                let modifiers = event.modifiers();
-                this.current_mut()
-                    .select(row, modifiers.shift, modifiers.control);
-                if event.click_count() == 2 {
-                    this.open_entry(row, window, cx);
-                }
-                cx.notify();
-            }))
-    }
 }
 
-impl Render for Explorer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use Command::*;
-        let tab = self.current();
-        let viewing = tab.pending.is_none();
-        let folder = tab.folder_for_operation().is_some();
-        let selected = viewing && !tab.selected.is_empty();
-        let available = self.operation.is_none();
-        let rows = tab.displayed().len();
-        let status = if let Some(pending) = &tab.pending {
-            format!("読み込み中 · {}", pending.path.display())
-        } else if tab.search_started.is_some() {
-            "検索中…".into()
-        } else if let Some(warning) = &tab.warning {
-            warning.clone()
-        } else if tab.scope.is_some() && tab.query.trim().is_empty() {
-            "索引ルートを検索するには名前を入力".into()
-        } else {
-            format!("{rows} 件 · {} 件選択", tab.selected.len())
-        };
-        div()
-            .key_context("Altove")
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(INK))
-            .text_sm()
-            .on_action(cx.listener(|this, shortcut: &Shortcut, window, cx| {
-                this.dispatch(shortcut.0, window, cx)
-            }))
-            .child(self.tabs(cx))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .child(self.control("戻る", Back, tab.position > 0, cx))
-                    .child(self.control("進む", Forward, tab.position + 1 < tab.history.len(), cx))
-                    .child(self.control(
-                        "親へ",
-                        Parent,
-                        tab.path.as_deref().and_then(Path::parent).is_some(),
-                        cx,
-                    ))
-                    .child(self.control("更新", Refresh, tab.path.is_some(), cx))
-                    .child(div().flex_1().min_w_0().child(self.address.clone()))
-                    .child(self.control("参照…", ChooseFolder, true, cx))
-                    .child(div().w(px(215.)).flex_shrink_0().child(self.query.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .pb_2()
-                    .child(self.control("新規フォルダー", NewFolder, folder && available, cx))
-                    .child(self.control(
-                        "名前変更",
-                        Rename,
-                        selected && tab.selected.len() == 1 && available,
-                        cx,
-                    ))
-                    .child(self.control("コピー", Copy, selected && available, cx))
-                    .child(self.control("切り取り", Cut, selected && available, cx))
-                    .child(self.control("貼り付け", Paste, folder && available, cx))
-                    .child(self.control("ごみ箱へ", Delete, selected && available, cx))
-                    .when(tab.scope.is_some() || !tab.query.is_empty(), |style| {
-                        style.child(self.control(
-                            "親フォルダーを開く",
-                            OpenParent,
-                            selected && tab.selected.len() == 1,
-                            cx,
-                        ))
-                    }),
-            )
-            .when(self.editor.is_some(), |style| {
-                style.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .pb_2()
-                        .child(if matches!(self.editor, Some(NameEdit::Rename(_))) {
-                            "新しい名前"
-                        } else {
-                            "フォルダー名"
-                        })
-                        .child(div().w(px(320.)).child(self.name.clone()))
-                        .child(button("commit-name", "確定", true).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                let name = this.name.clone();
-                                this.name_event(&name, &InputEvent::Commit, window, cx);
-                            },
-                        )))
-                        .child(button("cancel-name", "取消", true).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                let name = this.name.clone();
-                                this.name_event(&name, &InputEvent::Revert, window, cx);
-                            },
-                        ))),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .child(self.sidebar(cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .bg(rgb(0xffffff))
-                            .key_context("AltoveRows")
-                            .track_focus(&self.list_focus)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .h(px(30.))
-                                    .px_3()
-                                    .gap_3()
-                                    .bg(rgb(0xe9f0f1))
-                                    .text_color(rgb(MUTED))
-                                    .child(div().flex_1().pl_5().child("名前"))
-                                    .when(tab.scope.is_some(), |style| {
-                                        style.child(div().w_1_3().child("場所"))
-                                    })
-                                    .child(div().w(px(96.)).child("種類")),
-                            )
-                            .child(
-                                uniform_list(
-                                    ("files", tab.id),
-                                    rows,
-                                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                                        range
-                                            .map(|row| this.row(row, cx).into_any_element())
-                                            .collect()
-                                    }),
-                                )
-                                .track_scroll(tab.scroll.clone())
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_hidden(),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .px_3()
-                    .h(px(32.))
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(status),
-                    )
-                    .when_some(self.status.clone(), |style, status| {
-                        style.child(
-                            div()
-                                .max_w(px(550.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(status),
-                        )
-                    }),
-            )
-    }
-}
-
-fn button(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<gpui::SharedString>,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .text_color(rgb(if enabled { INK } else { 0x869297 }))
-        .when(enabled, |style| {
-            style
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(SELECTED)))
+fn owner_hwnd(window: &Window) -> isize {
+    HasWindowHandle::window_handle(window)
+        .ok()
+        .and_then(|handle| match handle.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+            _ => None,
         })
-        .child(label.into())
+        .unwrap_or_default()
 }
 
 fn valid_name(value: &str) -> bool {

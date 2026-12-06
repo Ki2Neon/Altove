@@ -1,15 +1,19 @@
 mod browser;
-mod index;
 mod input;
+mod native_menu;
+mod prefs;
+mod presentation;
 mod search;
 mod shell;
+mod theme;
 mod ui;
 
-use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
+use gpui::{App, Application};
 
 fn main() {
+    if native_menu::try_worker() {
+        return;
+    }
     let initial_path = std::env::args_os().nth(1).map(|argument| {
         let path = std::path::PathBuf::from(argument);
         std::path::absolute(&path).unwrap_or(path)
@@ -27,24 +31,9 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1100.), px(700.)), app);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(720.), px(420.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Altove".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        match app.open_window(options, move |window, app| {
-            app.new(|cx| ui::Explorer::new(initial_path, home, window, cx))
-        }) {
-            Ok(_) => app.activate(true),
-            Err(error) => {
-                eprintln!("Altove を起動できません: {error}");
-                app.quit();
-            }
+        if let Err(error) = ui::start(initial_path, home, app) {
+            eprintln!("Altove を起動できません: {error}");
+            app.quit();
         }
     });
 }

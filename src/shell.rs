@@ -22,9 +22,10 @@ use flume::{Receiver, Sender, TryRecvError, TrySendError};
 use windows::{
     Win32::{
         Foundation::{
-            DV_E_FORMATETC, E_NOTIMPL, ERROR_CANCELLED, GlobalFree, HANDLE, HGLOBAL, HWND, S_OK,
-            WAIT_FAILED,
+            DRAGDROP_S_DROP, DV_E_FORMATETC, E_NOTIMPL, ERROR_CANCELLED, GlobalFree, HANDLE,
+            HGLOBAL, HWND, NO_ERROR, S_OK, WAIT_FAILED, WIN32_ERROR,
         },
+        NetworkManagement::WNet::{RESOURCETYPE_DISK, WNetConnectionDialog, WNetDisconnectDialog},
         Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY,
         System::{
             Com::{
@@ -37,22 +38,26 @@ use windows::{
             },
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{
-                CF_HDROP, DROPEFFECT_MOVE, OleGetClipboard, OleInitialize, OleUninitialize,
-                ReleaseStgMedium,
+                CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+                OleFlushClipboard, OleGetClipboard, OleInitialize, OleSetClipboard,
+                OleUninitialize, ReleaseStgMedium,
             },
             Threading::{CreateEventW, INFINITE, SetEvent},
         },
         UI::{
             Shell::{
-                CMINVOKECOMMANDINFO, COPYENGINE_E_CANCELLED, COPYENGINE_E_USER_CANCELLED,
-                COPYENGINE_S_ALREADY_DONE, COPYENGINE_S_COLLISIONRESOLVED,
-                COPYENGINE_S_DONT_PROCESS_CHILDREN, COPYENGINE_S_KEEP_BOTH, COPYENGINE_S_MERGE,
-                Common::ITEMIDLIST, DROPFILES, FILEOPERATION_FLAGS, FOF_NORECURSEREPARSE,
-                FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation,
-                IContextMenu, IFileOperation, IFileOperationProgressSink,
-                IFileOperationProgressSink_Impl, IShellFolder, IShellItem, SEE_MASK_FLAG_NO_UI,
-                SEE_MASK_NOASYNC, SHBindToParent, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
-                SHGetIDListFromObject, ShellExecuteExW,
+                CIDLData_CreateFromIDArray, CMINVOKECOMMANDINFO, COPYENGINE_E_CANCELLED,
+                COPYENGINE_E_USER_CANCELLED, COPYENGINE_S_ALREADY_DONE,
+                COPYENGINE_S_COLLISIONRESOLVED, COPYENGINE_S_DONT_PROCESS_CHILDREN,
+                COPYENGINE_S_KEEP_BOTH, COPYENGINE_S_MERGE, Common::ITEMIDLIST, DROPFILES,
+                FILEOPERATION_FLAGS, FOF_NORECURSEREPARSE, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD,
+                FOFX_RECYCLEONDELETE, FileOperation, IContextMenu, IFileOperation,
+                IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILClone, ILFree,
+                ILIsParent, ILRemoveLastID, IShellFolder, IShellItem, SEE_MASK_FLAG_NO_UI,
+                SEE_MASK_IDLIST, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHBindToParent,
+                SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
+                SHEmptyRecycleBinW, SHGetIDListFromObject, SHOpenFolderAndSelectItems,
+                ShellExecuteExW,
             },
             WindowsAndMessaging::{
                 DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
@@ -60,18 +65,45 @@ use windows::{
             },
         },
     },
-    core::{Error, HRESULT, PCWSTR, Ref, implement, s, w},
+    core::{Error, HRESULT, Interface, PCSTR, PCWSTR, Ref, implement, s, w},
 };
 
 const CAPACITY: usize = 16;
 
 pub enum Action {
     Open(PathBuf),
-    NewFolder { parent: PathBuf, name: OsString },
-    Rename { path: PathBuf, name: OsString },
+    OpenShell(Vec<u8>),
+    Reveal(PathBuf),
+    NewFolder {
+        parent: PathBuf,
+        name: OsString,
+    },
+    Rename {
+        path: PathBuf,
+        name: OsString,
+    },
     Delete(Vec<PathBuf>),
-    Clipboard { paths: Vec<PathBuf>, cut: bool },
-    Paste { destination: PathBuf, sequence: u32 },
+    DeleteFilesPermanently(Vec<PathBuf>),
+    Transfer {
+        paths: Vec<PathBuf>,
+        destination: PathBuf,
+        cut: bool,
+    },
+    Clipboard {
+        paths: Vec<PathBuf>,
+        cut: bool,
+    },
+    Paste {
+        destination: PathBuf,
+        sequence: u32,
+    },
+    Properties(PathBuf),
+    ShellProperties(Vec<u8>),
+    Restore(Vec<Vec<u8>>),
+    DeletePermanently(Vec<Vec<u8>>),
+    EmptyRecycleBin,
+    MapNetworkDrive,
+    DisconnectNetworkDrive,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,7 +116,6 @@ pub enum Status {
 
 pub struct Outcome {
     pub key: u64,
-    #[cfg(test)]
     pub status: Status,
     pub message: String,
     pub changed: Vec<PathBuf>,
@@ -216,7 +247,6 @@ fn run(wake: &OwnedHandle, requests: Receiver<Request>, results: Sender<Outcome>
                 };
                 let outcome = Outcome {
                     key: request.key,
-                    #[cfg(test)]
                     status: report.status,
                     message: report.message,
                     changed,
@@ -286,6 +316,8 @@ enum FileAction {
         name: OsString,
     },
     Recycle(Vec<PathBuf>),
+    DeleteFilesPermanently(Vec<PathBuf>),
+    DeletePermanently(Vec<Vec<u8>>),
     Transfer {
         paths: Vec<PathBuf>,
         destination: PathBuf,
@@ -299,6 +331,7 @@ impl FileAction {
             Self::Create { .. } => "フォルダー作成",
             Self::Rename { .. } => "名前変更",
             Self::Recycle(_) => "削除",
+            Self::DeleteFilesPermanently(_) | Self::DeletePermanently(_) => "完全削除",
             Self::Transfer { cut: true, .. } => "移動",
             Self::Transfer { cut: false, .. } => "コピー",
         }
@@ -312,7 +345,8 @@ impl FileAction {
                 &[][..]
             }
             Self::Rename { path, .. } => std::slice::from_ref(path),
-            Self::Recycle(paths) => paths.as_slice(),
+            Self::Recycle(paths) | Self::DeleteFilesPermanently(paths) => paths.as_slice(),
+            Self::DeletePermanently(_) => &[][..],
             Self::Transfer {
                 paths, destination, ..
             } => {
@@ -338,6 +372,24 @@ fn execute(owner: HWND, action: Action) -> (Report, Vec<PathBuf>) {
             );
             return (report, Vec::new());
         }
+        Action::OpenShell(bytes) => {
+            let result = NativePidl::from_bytes(&bytes)
+                .and_then(|id| execute_pidl(owner, &id, PCWSTR::null()));
+            return (
+                report_at("Shell 項目を開く", "Shell 項目を開いた", result),
+                Vec::new(),
+            );
+        }
+        Action::Reveal(path) => {
+            let result = NativePidl::from_path(&path).and_then(|id| {
+                unsafe { SHOpenFolderAndSelectItems(id.as_ptr(), None, 0) }
+                    .map_err(|error| error.to_string())
+            });
+            return (
+                report_at("Explorer で表示", "Explorer で項目を選択した", result),
+                Vec::new(),
+            );
+        }
         Action::Clipboard { paths, cut } => {
             let report = publish_clipboard(owner, &paths, cut).map_or_else(
                 |error| Report::failure("クリップボードへの登録", error),
@@ -355,9 +407,69 @@ fn execute(owner: HWND, action: Action) -> (Report, Vec<PathBuf>) {
             destination,
             sequence,
         } => return paste(owner, destination, sequence),
+        Action::Properties(path) => {
+            let report = NativePidl::from_path(&path)
+                .and_then(|id| execute_pidl(owner, &id, w!("properties")));
+            return (
+                report_at("プロパティ", "プロパティを開いた", report),
+                Vec::new(),
+            );
+        }
+        Action::ShellProperties(bytes) => {
+            let report = NativePidl::from_bytes(&bytes)
+                .and_then(|id| execute_pidl(owner, &id, w!("properties")));
+            return (
+                report_at("プロパティ", "プロパティを開いた", report),
+                Vec::new(),
+            );
+        }
+        Action::Restore(bytes) => {
+            let report = (|| {
+                let ids = bytes
+                    .iter()
+                    .map(|id| NativePidl::from_bytes(id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let menu = item_context_menu(owner, &ids)?;
+                invoke_verb(owner, &menu, s!("undelete"))
+            })();
+            return (
+                report_at("ごみ箱から復元", "Windows に復元を要求した", report),
+                Vec::new(),
+            );
+        }
+        Action::EmptyRecycleBin => {
+            let result = unsafe { SHEmptyRecycleBinW(Some(owner), PCWSTR::null(), 0) };
+            let report = windows_report("ごみ箱を空にする", "ごみ箱を空にした", result);
+            return (report, Vec::new());
+        }
+        Action::MapNetworkDrive => {
+            let result = unsafe { WNetConnectionDialog(owner, RESOURCETYPE_DISK.0) };
+            return (
+                network_report("ネットワーク ドライブの割り当て", result),
+                Vec::new(),
+            );
+        }
+        Action::DisconnectNetworkDrive => {
+            let result = unsafe { WNetDisconnectDialog(Some(owner), RESOURCETYPE_DISK.0) };
+            return (
+                network_report("ネットワーク ドライブの切断", result),
+                Vec::new(),
+            );
+        }
         Action::NewFolder { parent, name } => FileAction::Create { parent, name },
         Action::Rename { path, name } => FileAction::Rename { path, name },
         Action::Delete(paths) => FileAction::Recycle(paths),
+        Action::DeleteFilesPermanently(paths) => FileAction::DeleteFilesPermanently(paths),
+        Action::DeletePermanently(ids) => FileAction::DeletePermanently(ids),
+        Action::Transfer {
+            paths,
+            destination,
+            cut,
+        } => FileAction::Transfer {
+            paths,
+            destination,
+            cut,
+        },
     };
     run_file_operation(owner, action)
 }
@@ -369,6 +481,36 @@ fn wide_nul(text: &OsStr) -> Result<Vec<u16>, String> {
     }
     wide.push(0);
     Ok(wide)
+}
+
+fn report_at(label: &str, success: &str, result: Result<(), String>) -> Report {
+    result.map_or_else(
+        |error| Report::failure(label, error),
+        |_| Report::success(success),
+    )
+}
+
+fn windows_report(label: &str, success: &str, result: windows::core::Result<()>) -> Report {
+    match result {
+        Err(error) if is_cancellation(error.code()) => Report {
+            status: Status::Canceled,
+            message: format!("{label}を中断した"),
+        },
+        result => report_at(label, success, result.map_err(|error| error.to_string())),
+    }
+}
+
+fn network_report(label: &str, result: WIN32_ERROR) -> Report {
+    if result.0 == u32::MAX || result == ERROR_CANCELLED {
+        return Report {
+            status: Status::Canceled,
+            message: format!("{label}を中断した"),
+        };
+    }
+    if result == NO_ERROR {
+        return Report::success(&format!("{label}が完了した"));
+    }
+    Report::failure(label, Error::from_hresult(result.to_hresult()))
 }
 
 fn file_name(name: &OsStr) -> Result<Vec<u16>, String> {
@@ -420,38 +562,192 @@ impl Drop for Pidl {
     }
 }
 
-fn publish_clipboard(owner: HWND, paths: &[PathBuf], cut: bool) -> Result<(), String> {
-    let first = paths.first().ok_or("項目を選択")?;
-    if first.parent().is_none() || paths.iter().any(|path| path.parent() != first.parent()) {
-        return Err("クリップボードに載せる項目は同じフォルダーで選択".into());
+pub(crate) struct NativePidl(PidlData);
+
+enum PidlData {
+    Shell(Pidl),
+    Copied(Vec<u16>),
+}
+
+impl NativePidl {
+    pub(crate) fn from_path(path: &Path) -> Result<Self, String> {
+        let item = shell_item(path)?;
+        unsafe { SHGetIDListFromObject(&item) }
+            .map(|id| Self(PidlData::Shell(Pidl(id))))
+            .map_err(|error| error.to_string())
     }
-    let ids = paths
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if !valid_pidl_bytes(bytes) {
+            return Err("Shell 項目の識別子が無効".into());
+        }
+        let mut aligned = vec![0_u16; bytes.len().div_ceil(2)];
+        // Each PIDL fragment starts with a native-endian 16-bit byte count.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), aligned.as_mut_ptr().cast(), bytes.len())
+        };
+        Ok(Self(PidlData::Copied(aligned)))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const ITEMIDLIST {
+        match &self.0 {
+            PidlData::Shell(id) => id.0.cast_const(),
+            PidlData::Copied(id) => id.as_ptr().cast(),
+        }
+    }
+}
+
+fn valid_pidl_bytes(mut bytes: &[u8]) -> bool {
+    loop {
+        let Some(header) = bytes.get(..2) else {
+            return false;
+        };
+        let size = usize::from(u16::from_le_bytes([header[0], header[1]]));
+        if size == 0 {
+            return bytes.len() == 2;
+        }
+        if size < 2 || size > bytes.len() {
+            return false;
+        }
+        bytes = &bytes[size..];
+    }
+}
+
+struct ClonedPidl(*mut ITEMIDLIST);
+
+impl Drop for ClonedPidl {
+    fn drop(&mut self) {
+        unsafe { ILFree(Some(self.0)) };
+    }
+}
+
+pub(crate) fn item_context_menu(owner: HWND, ids: &[NativePidl]) -> Result<IContextMenu, String> {
+    shell_ui_object(owner, ids)
+}
+
+fn shell_ui_object<T: Interface>(owner: HWND, ids: &[NativePidl]) -> Result<T, String> {
+    let first = ids.first().ok_or("項目を選択")?;
+    let parent_id = ClonedPidl(unsafe { ILClone(first.as_ptr()) });
+    if parent_id.0.is_null() || !unsafe { ILRemoveLastID(Some(parent_id.0)) }.as_bool() {
+        return Err("親フォルダーを取得できない".into());
+    }
+    if ids
         .iter()
-        .map(|path| {
-            let item = shell_item(path)?;
-            unsafe { SHGetIDListFromObject(&item) }
-                .map(Pidl)
-                .map_err(|error| error.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        .any(|id| !unsafe { ILIsParent(parent_id.0, id.as_ptr(), true) }.as_bool())
+    {
+        return Err("同じフォルダー内の項目を選択".into());
+    }
     let mut children = Vec::with_capacity(ids.len());
     let mut parent = None;
-    for id in &ids {
+    for id in ids {
         let mut child = ptr::null_mut();
-        // The returned child points into id and is valid until InvokeCommand returns.
-        let folder: IShellFolder =
-            unsafe { SHBindToParent(id.0, Some(&mut child)) }.map_err(|error| error.to_string())?;
+        // Each returned child points inside its live absolute PIDL.
+        let folder: IShellFolder = unsafe { SHBindToParent(id.as_ptr(), Some(&mut child)) }
+            .map_err(|error| error.to_string())?;
         parent.get_or_insert(folder);
         children.push(child.cast_const());
     }
     let parent = parent.ok_or("項目を選択")?;
-    let menu: IContextMenu = unsafe { parent.GetUIObjectOf(owner, &children, None) }
+    unsafe { parent.GetUIObjectOf(owner, &children, None) }.map_err(|error| error.to_string())
+}
+
+fn execute_pidl(owner: HWND, id: &NativePidl, verb: PCWSTR) -> Result<(), String> {
+    let item_mask = if verb.is_null() {
+        SEE_MASK_IDLIST
+    } else {
+        SEE_MASK_INVOKEIDLIST
+    };
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | item_mask,
+        hwnd: owner,
+        lpVerb: verb,
+        lpIDList: id.as_ptr().cast_mut().cast(),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|error| error.to_string())
+}
+
+/// Runs the Shell drag loop on the UI thread. Returns false if the drag was canceled.
+pub fn drag_files(paths: &[PathBuf], owner: isize) -> Result<bool, String> {
+    let owner = HWND(owner as *mut _);
+    let ids = paths
+        .iter()
+        .map(|path| NativePidl::from_path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let data: IDataObject = shell_ui_object(owner, &ids)?;
+    let mut effect = DROPEFFECT_NONE;
+    // The generated wrapper discards the success HRESULT. DRAGDROP_S_DROP also
+    // covers optimized Shell moves that return DROPEFFECT_NONE to the source.
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        #[link_name = "SHDoDragDrop"]
+        fn shell_drag(
+            owner: HWND,
+            data: *mut std::ffi::c_void,
+            source: *mut std::ffi::c_void,
+            allowed: DROPEFFECT,
+            effect: *mut DROPEFFECT,
+        ) -> HRESULT;
+    }
+    let result = unsafe {
+        shell_drag(
+            owner,
+            data.as_raw(),
+            ptr::null_mut(),
+            DROPEFFECT_COPY | DROPEFFECT_MOVE,
+            &mut effect,
+        )
+    };
+    result.ok().map_err(|error| error.to_string())?;
+    Ok(result == DRAGDROP_S_DROP)
+}
+
+fn publish_clipboard(owner: HWND, paths: &[PathBuf], cut: bool) -> Result<(), String> {
+    let first = paths.first().ok_or("項目を選択")?;
+    let ids = paths
+        .iter()
+        .map(|path| NativePidl::from_path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    if paths.iter().any(|path| path.parent() != first.parent()) {
+        return publish_mixed_clipboard(paths, &ids, cut);
+    }
+    let menu = item_context_menu(owner, &ids)?;
+    invoke_verb(owner, &menu, if cut { s!("cut") } else { s!("copy") })
+}
+
+fn publish_mixed_clipboard(paths: &[PathBuf], ids: &[NativePidl], cut: bool) -> Result<(), String> {
+    let hdrop = serialize_hdrop(paths)?;
+    let preferred_format = clipboard_format(shell_format(w!("Preferred DropEffect"))?);
+    let preferred = if cut {
+        DROPEFFECT_MOVE
+    } else {
+        DROPEFFECT_COPY
+    };
+    let absolute: Vec<_> = ids.iter().map(NativePidl::as_ptr).collect();
+    // A null parent identifies Desktop and permits fully qualified PIDLs.
+    let data = unsafe { CIDLData_CreateFromIDArray(ptr::null(), Some(&absolute)) }
         .map_err(|error| error.to_string())?;
+    let result = (|| {
+        set_global_medium(&data, &clipboard_format(CF_HDROP.0), &hdrop)?;
+        set_global_medium(&data, &preferred_format, &preferred.0.to_le_bytes())?;
+        // The complete object replaces the previous clipboard in one OLE call.
+        unsafe { OleSetClipboard(&data) }
+    })();
+    result.map_err(|error| error.to_string())?;
+    // Persist the formats if this window closes before a paste. On failure OLE
+    // still owns the complete live object previously published by OleSetClipboard.
+    let _ = unsafe { OleFlushClipboard() };
+    Ok(())
+}
+
+fn invoke_verb(owner: HWND, menu: &IContextMenu, verb: PCSTR) -> Result<(), String> {
     let command = CMINVOKECOMMANDINFO {
         cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
         fMask: SEE_MASK_NOASYNC,
         hwnd: owner,
-        lpVerb: if cut { s!("cut") } else { s!("copy") },
+        lpVerb: verb,
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
@@ -607,6 +903,23 @@ fn parse_hdrop(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
     Err(malformed.into())
 }
 
+fn serialize_hdrop(paths: &[PathBuf]) -> Result<Vec<u8>, String> {
+    if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
+        return Err("クリップボードには完全修飾されたパスが必要".into());
+    }
+    let header_size = size_of::<DROPFILES>();
+    let mut bytes = vec![0; header_size];
+    bytes[..4].copy_from_slice(&(header_size as u32).to_le_bytes());
+    bytes[16..20].copy_from_slice(&1_u32.to_le_bytes());
+    for path in paths {
+        for unit in wide_nul(path.as_os_str())? {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    Ok(bytes)
+}
+
 fn complete_cut(data: &IDataObject, owner: HWND, sequence: u32) -> windows::core::Result<()> {
     if sequence == 0 || clipboard_sequence() != sequence {
         return Ok(());
@@ -650,21 +963,33 @@ fn acknowledge_move(data: &IDataObject) -> windows::core::Result<()> {
     if id == 0 {
         return Err(Error::from_win32());
     }
-    let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>())? };
-    let pointer = unsafe { GlobalLock(handle) }.cast::<u32>();
+    set_global_medium(
+        data,
+        &clipboard_format(id as u16),
+        &DROPEFFECT_MOVE.0.to_le_bytes(),
+    )
+}
+
+fn set_global_medium(
+    data: &IDataObject,
+    format: &FORMATETC,
+    bytes: &[u8],
+) -> windows::core::Result<()> {
+    let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len())? };
+    let pointer = unsafe { GlobalLock(handle) }.cast::<u8>();
     if pointer.is_null() {
         let error = Error::from_win32();
         let _ = unsafe { GlobalFree(Some(handle)) };
         return Err(error);
     }
-    unsafe { pointer.write(DROPEFFECT_MOVE.0) };
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
     let _ = unsafe { GlobalUnlock(handle) };
     let medium = ClipboardMedium(STGMEDIUM {
         tymed: TYMED_HGLOBAL.0 as u32,
         u: STGMEDIUM_0 { hGlobal: handle },
         ..Default::default()
     });
-    unsafe { data.SetData(&clipboard_format(id as u16), &medium.0, true)? };
+    unsafe { data.SetData(format, &medium.0, true)? };
     // SetData takes ownership exactly when it succeeds with fRelease set.
     std::mem::forget(medium);
     Ok(())
@@ -681,10 +1006,15 @@ fn perform_file_operation(owner: HWND, action: &FileAction) -> Result<Report, St
     let operation: IFileOperation =
         unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }
             .map_err(|error| error.to_string())?;
-    let mut flags = FOFX_ADDUNDORECORD | FOF_NORECURSEREPARSE;
-    if matches!(action, FileAction::Recycle(_)) {
-        flags |= FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING;
-    }
+    let flags = match action {
+        FileAction::Recycle(_) => {
+            FOFX_ADDUNDORECORD | FOF_NORECURSEREPARSE | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
+        }
+        FileAction::DeleteFilesPermanently(_) | FileAction::DeletePermanently(_) => {
+            FOF_NORECURSEREPARSE | FOF_WANTNUKEWARNING
+        }
+        _ => FOFX_ADDUNDORECORD | FOF_NORECURSEREPARSE,
+    };
     setup_operation(&operation, owner, flags)?;
     let mut items = Vec::new();
     let mut skipped = Vec::new();
@@ -713,11 +1043,28 @@ fn perform_file_operation(owner: HWND, action: &FileAction) -> Result<Report, St
                 .map_err(|error| error.to_string())?;
             items.push((result, None));
         }
-        FileAction::Recycle(paths) => {
+        FileAction::Recycle(paths) | FileAction::DeleteFilesPermanently(paths) => {
             for path in paths {
                 let queued = queue_item(path, |item, sink| unsafe {
                     operation.DeleteItem(item, sink)
                 });
+                match queued {
+                    Ok(result) => items.push((result, None)),
+                    Err(error) => skipped.push(error),
+                }
+            }
+        }
+        FileAction::DeletePermanently(ids) => {
+            for bytes in ids {
+                let queued = (|| {
+                    let id = NativePidl::from_bytes(bytes)?;
+                    let item: IShellItem = unsafe { SHCreateItemFromIDList(id.as_ptr()) }
+                        .map_err(|error| error.to_string())?;
+                    let (sink, result) = item_sink();
+                    unsafe { operation.DeleteItem(&item, &sink) }
+                        .map_err(|error| error.to_string())?;
+                    Ok(result)
+                })();
                 match queued {
                     Ok(result) => items.push((result, None)),
                     Err(error) => skipped.push(error),
@@ -1036,6 +1383,30 @@ impl IFileOperationProgressSink_Impl for ItemSink_Impl {
 mod tests {
     use super::*;
     use windows::Win32::UI::Shell::COPYENGINE_S_USER_IGNORED;
+
+    #[test]
+    fn shell_hdrop_roundtrips_unicode_paths_from_different_parents() {
+        let first = OsString::from_wide(&[67, 58, 92, 0xd800, 46, 116, 120, 116]);
+        let paths = vec![
+            PathBuf::from(first),
+            PathBuf::from(r"\\server\share\日本語.txt"),
+        ];
+        let bytes = serialize_hdrop(&paths).unwrap();
+        assert_eq!(parse_hdrop(&bytes).unwrap(), paths);
+        assert!(serialize_hdrop(&[]).is_err());
+        assert!(serialize_hdrop(&[PathBuf::from("child.txt")]).is_err());
+    }
+
+    #[test]
+    fn copied_pidl_requires_a_complete_child_sequence() {
+        assert!(valid_pidl_bytes(&[0, 0]));
+        assert!(valid_pidl_bytes(&[3, 0, 0x42, 0, 0]));
+        assert!(!valid_pidl_bytes(&[0]));
+        assert!(!valid_pidl_bytes(&[0, 0, 0]));
+        assert!(!valid_pidl_bytes(&[1, 0, 0]));
+        assert!(!valid_pidl_bytes(&[4, 0, 1, 2]));
+        assert!(!valid_pidl_bytes(&[4, 0, 1]));
+    }
 
     #[test]
     fn hdrop_preserves_windows_names_and_requires_a_complete_list() {
