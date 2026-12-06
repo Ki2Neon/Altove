@@ -44,6 +44,9 @@ namespace Altove.UiTests
                 case "ContextMenu":
                     ContextMenu(executable, artifactDirectory);
                     break;
+                case "ContextMenuLayout":
+                    ContextMenuLayout(executable, artifactDirectory);
+                    break;
                 case "ThemeGroups":
                     ThemeGroups(executable, artifactDirectory);
                     break;
@@ -80,9 +83,160 @@ namespace Altove.UiTests
                 case "ItemDisplayModes":
                     ItemDisplayModes(executable, artifactDirectory);
                     break;
+                case "JapaneseInput":
+                    JapaneseInput(executable, artifactDirectory);
+                    break;
+                case "ExplorerMouse":
+                    ExplorerMouse(executable, artifactDirectory);
+                    break;
                 default:
                     throw new ArgumentException("Unknown UI scenario: " + name, nameof(name));
             }
+        }
+
+        private static void JapaneseInput(string executable, string artifacts)
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(artifacts, "japanese-input")).FullName;
+            const string name = "日本語🚲";
+            Directory.CreateDirectory(Path.Combine(folder, name));
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, DraculaSettings);
+            IntPtr window = desktop.WaitForWindow("japanese-input");
+            var client = desktop.Client(window);
+            var scale = new Scale(client.Dpi);
+            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
+                "Fixture folder listing was not ready.");
+            desktop.Click(window, client.Width - scale.Pixels(343), scale.Pixels(70));
+            var editField = new Region(scale.Pixels(265), scale.Pixels(55), scale.Pixels(435), scale.Pixels(30));
+            var selected = WaitForFrame(window, artifacts, "ime-address-selected", frame =>
+                editField.Count(frame, DraculaSelected) >= scale.Pixels(80)
+                    ? null : "The address editor did not select the current path.");
+            desktop.BeginComposition(window);
+            desktop.Key(window, Escape);
+            desktop.CancelComposition(window);
+            Thread.Sleep(150);
+            WaitForFrame(window, artifacts, "ime-cancelled", frame =>
+                editField.Count(frame, DraculaSelected, 5) >= editField.Count(selected, DraculaSelected, 5) * 9 / 10
+                    ? null : "IME Escape or a zero-length update removed the address selection.");
+            desktop.TypeText(window, name);
+            desktop.Key(window, 0x0d);
+            if (desktop.WaitForWindow(name) != window)
+                throw new InvalidOperationException("The UTF-16 address did not open in the original window.");
+            RequireCleanExit(desktop);
+        }
+
+        private static void ExplorerMouse(string executable, string artifacts)
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(artifacts, "mouse-root")).FullName;
+            Directory.CreateDirectory(Path.Combine(folder, "mouse-child"));
+            string settings = DraculaSettings.Insert(1, "\"file_open_click\":\"double\",\"folder_open_click\":\"single\",");
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, settings);
+            IntPtr window = desktop.WaitForWindow("mouse-root");
+            var scale = new Scale(desktop.Client(window).Dpi);
+            int tabY = scale.Pixels(TabCenterY);
+            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
+                "Fixture folder listing was not ready.");
+
+            WindowBounds start = desktop.Bounds(window);
+            int dx = scale.Pixels(70);
+            int dy = scale.Pixels(45);
+            desktop.Drag(window, scale.Pixels(55), tabY, scale.Pixels(55) + dx, tabY + dy);
+            WaitForState(() => desktop.Bounds(window) == (start with { X = start.X + dx, Y = start.Y + dy })
+                && desktop.ExplorerWindows().Count == 1,
+                "Dragging a sole tab did not move its original window by the cursor delta.");
+
+            desktop.ControlWheel(window, scale.Pixels(330), scale.Pixels(325), 120);
+            WaitForState(() => Regex.IsMatch(ReadShared(desktop.PreferencesPath), "\"layout\"\\s*:\\s*\"list\""),
+                "Ctrl+wheel up did not switch Details to List.");
+            desktop.ControlWheel(window, scale.Pixels(330), scale.Pixels(325), -120);
+            WaitForState(() => Regex.Matches(ReadShared(desktop.PreferencesPath), "\"layout\"\\s*:\\s*\"details\"").Count >= 2,
+                "Ctrl+wheel down did not restore Details in the folder preferences.");
+
+            int rowX = scale.Pixels(120);
+            int rowY = scale.Pixels(180);
+            var firstRow = new Region(scale.Pixels(26), scale.Pixels(167), scale.Pixels(120), scale.Pixels(27));
+            WaitForFrame(window, artifacts, "mouse-details", frame =>
+                firstRow.Count(frame, DraculaInk, 24) > 16 ? null : "The folder row was not ready.");
+            desktop.MiddleClick(window, rowX, rowY);
+            var secondTab = new Region(scale.Pixels(165), scale.Pixels(7), scale.Pixels(105), scale.Pixels(5));
+            WaitForFrame(window, artifacts, "mouse-background-tab", frame =>
+                secondTab.Count(frame, DraculaBorder, 12) >= scale.Pixels(55)
+                    ? null : "Middle-click did not open a background tab.");
+            if (desktop.Title(window) != "mouse-root")
+                throw new InvalidOperationException("Opening the background tab changed the active folder.");
+            desktop.MiddleClick(window, scale.Pixels(220), tabY);
+            WaitForFrame(window, artifacts, "mouse-tab-closed", frame =>
+                secondTab.Count(frame, DraculaBorder, 12) < scale.Pixels(25)
+                    ? null : "Middle-click did not close the folder tab.");
+            desktop.Click(window, rowX, rowY);
+            if (desktop.WaitForWindow("mouse-child") != window)
+                throw new InvalidOperationException("A single folder click did not open it in the original tab.");
+            RequireCleanExit(desktop);
+
+            VerifyTabDrag(executable, Directory.CreateDirectory(Path.Combine(artifacts, "tab-drag")).FullName);
+        }
+
+        private static void VerifyTabDrag(string executable, string artifacts)
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(artifacts, "drag-root")).FullName;
+            string shortcut = Directory.CreateDirectory(Path.Combine(artifacts, "drag-target")).FullName;
+            string storedPath = string.Join(",", shortcut.Select(unit => (int)unit));
+            string settings = WorkspaceSettings[..^1]
+                + ",\"quick_access\":{\"entries\":[{\"id\":8,\"kind\":\"group\",\"name\":\"Fixture group\","
+                + "\"children\":[{\"id\":9,\"kind\":\"folder\",\"path\":[" + storedPath + "]}]}],\"next_id\":10}}";
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, settings);
+            IntPtr source = desktop.WaitForWindow("drag-root");
+            var scale = new Scale(desktop.Client(source).Dpi);
+            var shortcutRows = new Region(scale.Pixels(41), scale.Pixels(296), scale.Pixels(139), scale.Pixels(73));
+            var childRow = new Region(scale.Pixels(41), scale.Pixels(332), scale.Pixels(127), scale.Pixels(38));
+            VisualFrame ready = WaitForFrame(source, artifacts, "shortcut-ready", frame =>
+                childRow.FindFirstRow(frame, DraculaInk) >= 0 ? null : "The nested shortcut did not render.");
+            desktop.MiddleClick(source, scale.Pixels(88), childRow.FindFirstRow(ready, DraculaInk) + scale.Pixels(4));
+            int tabX = scale.Pixels(190);
+            int tabY = scale.Pixels(TabCenterY);
+            desktop.MovePointer(source, tabX, tabY);
+            var secondTab = new Region(scale.Pixels(165), scale.Pixels(7), scale.Pixels(105), scale.Pixels(5));
+            VisualFrame before = WaitForFrame(source, artifacts, "tab-drag-before", frame =>
+            {
+                if (secondTab.Count(frame, DraculaBorder, 12) < scale.Pixels(55))
+                    return "The shortcut did not open a second tab.";
+                return childRow.Count(frame, DraculaHover) < childRow.Area / 8
+                    ? null : "The pointer still highlights the shortcut row.";
+            });
+
+            int previewX = scale.Pixels(540);
+            int previewY = scale.Pixels(230);
+            var preview = new Region(previewX - scale.Pixels(55), previewY - scale.Pixels(40),
+                scale.Pixels(170), scale.Pixels(70));
+            desktop.Drag(source, tabX, tabY, previewX, previewY, beforeRelease: () =>
+                WaitForFrame(source, artifacts, "tab-drag-held", frame =>
+                {
+                    if (preview.CountDifferent(frame, before, 12) < scale.Pixels(80))
+                        return "The held tab drag preview did not render.";
+                    return shortcutRows.CountDifferent(frame, before, 12) <= 4
+                        ? null : "The tab drag changed the height or position of the Quick Access rows.";
+                }));
+
+            WindowBounds sourceBounds = desktop.Bounds(source);
+            int dropX = scale.Pixels(515);
+            int dropY = -scale.Pixels(54);
+            var drop = desktop.ScreenCoordinates(source, dropX, dropY);
+            WindowBounds work = desktop.WorkAreaAt(drop.X, drop.Y);
+            desktop.Drag(source, tabX, tabY, dropX, dropY);
+            IntPtr detached = desktop.WaitForWindow("drag-target");
+            WindowBounds placed = desktop.Bounds(detached);
+            WindowClient targetClient = desktop.Client(detached);
+            var targetScale = new Scale(targetClient.Dpi);
+            int expectedX = Math.Clamp(drop.X - targetScale.Pixels(24), work.X,
+                Math.Max(work.X, work.X + work.Width - placed.Width));
+            int expectedY = Math.Clamp(drop.Y - targetScale.Pixels(18), work.Y,
+                Math.Max(work.Y, work.Y + work.Height - placed.Height));
+            if (desktop.ExplorerWindows().Count != 2 || desktop.Bounds(source) != sourceBounds
+                || Math.Abs(placed.X - expectedX) > 1 || Math.Abs(placed.Y - expectedY) > 1)
+                throw new InvalidOperationException($"Detached tab was at {placed}, expected origin ({expectedX}, {expectedY}) with the source unchanged.");
+            desktop.ClickNonClient(detached, targetClient.Width - targetScale.Pixels(CaptionButtonWidth / 2),
+                targetScale.Pixels(TabCenterY), WindowHit.Close);
+            WaitForState(() => desktop.ExplorerWindows().Count == 1, "The detached window did not close.");
+            RequireCleanExit(desktop);
         }
 
         private static void ItemDisplayModes(string executable, string artifacts)
@@ -97,11 +251,12 @@ namespace Altove.UiTests
             int dialogRight = (client.Width + dialogWidth) / 2;
             int dialogTop = bodyTop + Math.Max(scale.Pixels(16), (bodyHeight - scale.Pixels(650)) / 2);
             int iconX = dialogRight - scale.Pixels(202);
+            int bothX = dialogRight - scale.Pixels(314);
             int textX = dialogRight - scale.Pixels(127);
             int hiddenX = dialogRight - scale.Pixels(53);
             int pitch = scale.Pixels(30);
             int firstY = -1;
-            var selectedColumn = new Region(dialogRight - scale.Pixels(362),
+            var selectedColumn = new Region(dialogRight - scale.Pixels(250),
                 dialogTop + scale.Pixels(124), scale.Pixels(92), scale.Pixels(122));
 
             desktop.Click(window, client.Width - scale.Pixels(30), scale.Pixels(108));
@@ -128,26 +283,26 @@ namespace Altove.UiTests
                 if (top < 0)
                     return "Toolbar item display choices did not render.";
                 firstY = top + scale.Pixels(12);
-                int bothX = dialogRight - scale.Pixels(314);
-                return Enumerable.Range(0, 5).All(row => Selected(frame, bothX, firstY + row * pitch))
-                    ? null : "The first five toolbar rows did not show their default display method.";
+                return Enumerable.Range(0, 4).All(row => Selected(frame, iconX, firstY + row * pitch))
+                    && Selected(frame, hiddenX, firstY + 4 * pitch)
+                    ? null : "Toolbar defaults did not show icon-only actions and a hidden Browse button.";
             });
 
-            desktop.Drag(window, iconX, firstY, textX, firstY + 2 * pitch, () =>
+            desktop.Drag(window, bothX, firstY, textX, firstY + 2 * pitch, () =>
                 WaitForFrame(window, artifacts, "item-display-during-drag", frame =>
-                    Enumerable.Range(0, 3).All(row => Selected(frame, iconX, firstY + row * pitch))
+                    Enumerable.Range(0, 3).All(row => Selected(frame, bothX, firstY + row * pitch))
                         ? null : "The drag did not keep using its starting display method."));
             WaitForState(() =>
             {
                 string text = ReadShared(desktop.PreferencesPath);
-                return HasMode(text, "back", "icon_only") && HasMode(text, "forward", "icon_only")
-                    && HasMode(text, "parent", "icon_only");
-            }, "Dragging did not persist the first three icon-only settings.");
+                return HasMode(text, "back", "both") && HasMode(text, "forward", "both")
+                    && HasMode(text, "parent", "both");
+            }, "Dragging did not persist the first three explicit icon-and-label settings.");
 
             int refreshY = firstY + 3 * pitch;
             int chooseFolderY = firstY + 4 * pitch;
-            desktop.MovePointer(window, hiddenX, chooseFolderY);
-            var releasedCell = Cell(hiddenX, chooseFolderY);
+            desktop.MovePointer(window, textX, chooseFolderY);
+            var releasedCell = Cell(textX, chooseFolderY);
             WaitForFrame(window, artifacts, "item-display-released", frame =>
                 releasedCell.Count(frame, DraculaHover) > releasedCell.Area / 3
                     ? null : "Moving after release still applied the display method.");
@@ -181,34 +336,40 @@ namespace Altove.UiTests
         {
             string folder = Directory.CreateDirectory(Path.Combine(artifacts, "themed-folder")).FullName;
             File.WriteAllText(Path.Combine(folder, "sample.txt"), "Altove test");
-            using var desktop = new PrivateDesktop(executable, folder, artifacts, ThemedWindowsSettings);
-            IntPtr window = desktop.WaitForWindow("themed-folder");
-            var scale = new Scale(desktop.Client(window).Dpi);
-            int x = scale.Pixels(320);
-            int y = scale.Pixels(220);
-            var popup = new Region(x, y, scale.Pixels(200), scale.Pixels(180));
-            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
-                "Fixture folder listing was not ready.");
-            VisualFrame before = WaitForFrame(window, artifacts, "combined-before",
-                frame => popup.Count(frame, DraculaSurface) > popup.Area / 2
-                    ? null : "The themed file pane was not visible.");
-
-            desktop.Click(window, x, y, right: true);
-            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf context_menu_frame "),
-                "The Altove part of the menu did not render.");
-            WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf themed_menu_rows [1-9]\d*"),
-                "The helper supplied no Windows menu items to the themed popup.");
-            WaitForFrame(window, artifacts, "combined-menu", frame =>
-                popup.Count(frame, DraculaBorder) > popup.Count(before, DraculaBorder) + 40
-                    && popup.Count(frame, DraculaInk, 24) > 55
-                    ? null : "The combined menu was not drawn in Dracula.");
-            if (desktop.FindNativeMenu() != IntPtr.Zero)
-                throw new InvalidOperationException("A native popup opened instead of the themed popup.");
-            desktop.Key(window, Escape);
-            WaitForFrame(window, artifacts, "combined-dismissed", frame =>
-                popup.Count(frame, DraculaBorder) <= popup.Count(before, DraculaBorder) + 10
-                    ? null : "The combined menu did not close.");
-            RequireCleanExit(desktop);
+            foreach (string mode in new[] { "altove_windows", "windows_themed" })
+            {
+                string caseDirectory = Directory.CreateDirectory(Path.Combine(artifacts, mode)).FullName;
+                string settings = ThemedWindowsSettings.Replace("altove_windows", mode, StringComparison.Ordinal);
+                using var desktop = new PrivateDesktop(executable, folder, caseDirectory, settings);
+                IntPtr window = desktop.WaitForWindow("themed-folder");
+                var client = desktop.Client(window);
+                var scale = new Scale(client.Dpi);
+                WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
+                    "Fixture folder listing was not ready.");
+                desktop.Click(window, client.Width - scale.Pixels(25), client.Height - scale.Pixels(36), right: true);
+                IntPtr menu = WaitForThemedMenu(desktop, window);
+                WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf themed_menu_rows [1-9]\d*"),
+                    "The helper supplied no Windows menu items to the themed popup.");
+                WaitForFrame(menu, caseDirectory, "themed-menu", frame =>
+                {
+                    var full = new Region(1, 1, frame.Width - 2, frame.Height - 2);
+                    var labels = new Region(scale.Pixels(36), scale.Pixels(5), scale.Pixels(125),
+                        frame.Height - scale.Pixels(10));
+                    return full.Count(frame, DraculaSurface) > full.Area / 2 && labels.Count(frame, DraculaInk, 24) > 55
+                        ? null : "The Windows menu was not drawn in Dracula.";
+                });
+                WindowBounds windowBounds = desktop.Bounds(window);
+                WindowBounds menuBounds = desktop.Bounds(menu);
+                if (menuBounds.X >= windowBounds.X && menuBounds.Y >= windowBounds.Y
+                    && menuBounds.X + menuBounds.Width <= windowBounds.X + windowBounds.Width
+                    && menuBounds.Y + menuBounds.Height <= windowBounds.Y + windowBounds.Height)
+                    throw new InvalidOperationException("The owned context menu did not extend past its Explorer window.");
+                if (desktop.FindNativeMenu() != IntPtr.Zero)
+                    throw new InvalidOperationException("A classic popup opened instead of the themed popup.");
+                desktop.Key(window, Escape);
+                WaitForState(() => desktop.FindThemedMenu(window) == IntPtr.Zero, "Escape did not close the Windows menu.");
+                RequireCleanExit(desktop);
+            }
         }
 
         private static void WorkspaceLayout(string executable, string artifacts)
@@ -268,16 +429,19 @@ namespace Altove.UiTests
             using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
             IntPtr window = desktop.WaitForWindow("quick-access-root");
             var scale = new Scale(desktop.Client(window).Dpi);
-            var label = new Region(scale.Pixels(47), scale.Pixels(349), scale.Pixels(121), scale.Pixels(20));
-            WaitForFrame(window, artifacts, "quick-expanded", frame =>
-                label.Count(frame, DraculaInk, 30) > 25 ? null : "The nested shortcut did not render.");
-            desktop.Click(window, scale.Pixels(69), scale.Pixels(327));
+            var group = new Region(scale.Pixels(30), scale.Pixels(294), scale.Pixels(110), scale.Pixels(31));
+            var label = new Region(scale.Pixels(40), scale.Pixels(331), scale.Pixels(140), scale.Pixels(37));
+            VisualFrame expanded = WaitForFrame(window, artifacts, "quick-expanded", frame =>
+                group.FindFirstRow(frame, DraculaInk) >= 0 && label.FindFirstRow(frame, DraculaInk) >= 0
+                    ? null : "The nested shortcut did not render.");
+            int groupY = group.FindFirstRow(expanded, DraculaInk) + scale.Pixels(4);
+            desktop.Click(window, scale.Pixels(69), groupY);
             WaitForFrame(window, artifacts, "quick-collapsed", frame =>
-                label.Count(frame, DraculaInk, 30) <= 8 ? null : "Collapsing the group left the nested shortcut visible.");
-            desktop.Click(window, scale.Pixels(69), scale.Pixels(327));
-            WaitForFrame(window, artifacts, "quick-reopened", frame =>
-                label.Count(frame, DraculaInk, 30) > 25 ? null : "Expanding the group did not restore its shortcut.");
-            desktop.Click(window, scale.Pixels(90), scale.Pixels(361));
+                label.FindFirstRow(frame, DraculaInk) < 0 ? null : "Collapsing the group left the nested shortcut visible.");
+            desktop.Click(window, scale.Pixels(69), groupY);
+            VisualFrame reopened = WaitForFrame(window, artifacts, "quick-reopened", frame =>
+                label.FindFirstRow(frame, DraculaInk) >= 0 ? null : "Expanding the group did not restore its shortcut.");
+            desktop.Click(window, scale.Pixels(90), label.FindFirstRow(reopened, DraculaInk) + scale.Pixels(4));
             desktop.WaitForWindow("quick-access-target");
             RequireCleanExit(desktop);
         }
@@ -327,9 +491,11 @@ namespace Altove.UiTests
                 editField.Count(frame, 0x44475a) >= scale.Pixels(80)
                     ? null : "The address editor did not select the current path.");
             desktop.TypeText(window, "mdp");
-            var candidates = new Region(scale.Pixels(270), scale.Pixels(91), scale.Pixels(280), scale.Pixels(40));
+            var candidateBorder = new Region(scale.Pixels(142), scale.Pixels(94), scale.Pixels(6), scale.Pixels(25));
+            var candidates = new Region(scale.Pixels(178), scale.Pixels(99), scale.Pixels(205), scale.Pixels(21));
             WaitForFrame(window, artifacts, "address-candidate", frame =>
-                candidates.Count(frame, DraculaBorder) >= scale.Pixels(65)
+                candidateBorder.Count(frame, DraculaBorder, 5) >= scale.Pixels(15)
+                    && candidates.Count(frame, DraculaInk, 24) >= scale.Pixels(45)
                     && candidates.Count(frame, DraculaSurface) >= candidates.Area / 2
                     ? null : "Fuzzy path completion was not drawn.");
             desktop.Key(window, 0x28); // Down
@@ -412,23 +578,22 @@ namespace Altove.UiTests
             int x = scale.Pixels(320);
             int y = scale.Pixels(220);
             var popup = new Region(x, y, scale.Pixels(208), scale.Pixels(200));
-            var leading = new Region(x + scale.Pixels(12), y + scale.Pixels(5),
-                scale.Pixels(17), scale.Pixels(164));
-            var labels = new Region(x + scale.Pixels(36), y + scale.Pixels(5),
-                scale.Pixels(128), scale.Pixels(164));
-
             WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
                 "Fixture folder listing was not ready.");
-            VisualFrame before = WaitForFrame(window, artifacts, "before",
+            WaitForFrame(window, artifacts, "before",
                 frame => popup.Count(frame, DraculaSurface) > popup.Area / 2
                     ? null : "The empty file pane did not render in Dracula.");
 
             desktop.Click(window, x, y, right: true);
-            WaitForFrame(window, artifacts, "menu-dracula", frame =>
+            IntPtr menu = WaitForThemedMenu(desktop, window);
+            WaitForFrame(menu, artifacts, "menu-dracula", frame =>
             {
-                if (popup.Count(frame, DraculaBorder) < popup.Count(before, DraculaBorder) + 40)
+                var area = new Region(0, 0, frame.Width, frame.Height);
+                var leading = new Region(scale.Pixels(12), scale.Pixels(5), scale.Pixels(17), frame.Height - scale.Pixels(10));
+                var labels = new Region(scale.Pixels(36), scale.Pixels(5), scale.Pixels(128), frame.Height - scale.Pixels(10));
+                if (area.Count(frame, DraculaBorder) < 40)
                     return "The popup's Dracula border was missing.";
-                if (popup.Count(frame, DraculaSurface) < popup.Area / 2)
+                if (area.Count(frame, DraculaSurface) < area.Area / 2)
                     return "The popup did not use the Dracula surface.";
                 if (leading.Count(frame, DraculaInk, 24) < 20)
                     return "The left column did not render the menu icons.";
@@ -438,10 +603,83 @@ namespace Altove.UiTests
             });
 
             desktop.Key(window, Escape);
-            WaitForFrame(window, artifacts, "menu-dismissed",
-                frame => popup.Count(frame, DraculaBorder) <= popup.Count(before, DraculaBorder) + 10
-                    ? null : "Escape did not remove the rendered popup.");
+            WaitForState(() => desktop.FindThemedMenu(window) == IntPtr.Zero, "Escape did not close the Altove menu.");
             RequireCleanExit(desktop);
+        }
+
+        private static IntPtr WaitForThemedMenu(PrivateDesktop desktop, IntPtr owner)
+        {
+            IntPtr menu = IntPtr.Zero;
+            WaitForState(() => (menu = desktop.FindThemedMenu(owner)) != IntPtr.Zero,
+                "The themed popup did not open as an owned window.");
+            return menu;
+        }
+
+        private static void ContextMenuLayout(string executable, string artifacts)
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(artifacts, "menu-layout-folder")).FullName;
+            const string layout =
+                ",\"context_layouts\":{\"altove_background\":["
+                + "{\"key\":{\"altove\":\"menu:new-folder\"},\"visible\":true},"
+                + "{\"key\":{\"altove\":\"menu:settings\"},\"visible\":false},"
+                + "{\"key\":{\"separator\":1},\"visible\":false},"
+                + "{\"key\":{\"altove\":\"menu:refresh\"},\"visible\":true}]}";
+            string settings = DraculaSettings.Insert(DraculaSettings.Length - 1, layout);
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, settings);
+            IntPtr window = desktop.WaitForWindow("menu-layout-folder");
+            var client = desktop.Client(window);
+            var scale = new Scale(client.Dpi);
+            int menuX = client.Width - scale.Pixels(30);
+            int menuY = scale.Pixels(230);
+            const string Listing = "altove_perf browse_sorted ";
+            WaitForState(() => Regex.Matches(desktop.ReadStandardError(), Listing).Count >= 2,
+                "Fixture folder initial and watched listings were not ready.");
+            int listings = Regex.Matches(desktop.ReadStandardError(), Listing).Count;
+            desktop.Click(window, menuX, menuY, right: true);
+            IntPtr menu = WaitForThemedMenu(desktop, window);
+            WaitForFrame(menu, artifacts, "hidden-rows", frame =>
+                new Region(0, 0, frame.Width, frame.Height).Count(frame, DraculaBorder) > 40
+                    ? null : "The custom menu did not open.");
+            // Hidden Settings and the hidden separator do not consume space before Refresh.
+            desktop.Click(menu, scale.Pixels(90), scale.Pixels(44));
+            WaitForState(() => Regex.Matches(desktop.ReadStandardError(), Listing).Count > listings,
+                "The hidden menu entries displaced Refresh from the second row.");
+
+            desktop.Click(window, menuX, menuY, right: true);
+            menu = WaitForThemedMenu(desktop, window);
+            WaitForFrame(menu, artifacts, "custom-order", frame =>
+                new Region(0, 0, frame.Width, frame.Height).Count(frame, DraculaBorder) > 40
+                    ? null : "The custom menu did not reopen.");
+
+            // The first configured row is New Folder and is clickable outside the Explorer window.
+            WindowBounds ownerBounds = desktop.Bounds(window);
+            WindowBounds menuBounds = desktop.Bounds(menu);
+            int firstActionX = desktop.Client(menu).Width - scale.Pixels(15);
+            int firstActionY = scale.Pixels(18);
+            if (menuBounds.X + firstActionX < ownerBounds.X + ownerBounds.Width)
+                throw new InvalidOperationException("The menu action did not extend beyond the Explorer client.");
+            desktop.Click(menu, firstActionX, firstActionY);
+            WaitForState(() => desktop.FindThemedMenu(window) == IntPtr.Zero,
+                "Clicking the first configured row did not close the menu.");
+            desktop.TypeText(window, "from-context-menu");
+            desktop.Key(window, 0x0d);
+            WaitForState(() => Directory.Exists(Path.Combine(folder, "from-context-menu")),
+                "The reordered first menu item did not create the folder.");
+            int exit = -1;
+            WaitForState(() =>
+            {
+                try
+                {
+                    exit = desktop.Close(timeoutMs: 200);
+                    return true;
+                }
+                catch (TimeoutException)
+                {
+                    return false; // The owner rejects closing while the Shell still reports a busy operation.
+                }
+            }, "Altove did not exit after the new-folder operation.");
+            if (exit != 0)
+                throw new InvalidOperationException($"Altove exited with code {exit}. See {desktop.StandardErrorPath}");
         }
 
         private static void FolderSizes(string executable, string artifacts)
@@ -513,19 +751,22 @@ namespace Altove.UiTests
                 pcRow.Count(frame, DraculaInk, 24) > 6 ? null : "The PC navigation row was not ready.");
 
             desktop.Click(window, sidebarX, pcY, right: true);
-            var pcMenu = new Region(sidebarX, pcY, scale.Pixels(208), scale.Pixels(61));
-            WaitForFrame(window, artifacts, "sidebar-pc-menu", frame =>
-                pcMenu.Count(frame, DraculaSurface) > pcMenu.Area * 3 / 4
-                    ? null : "Right-click did not open the PC menu.");
-            int actionX = sidebarX + scale.Pixels(48);
-            int actionY = pcY + scale.Pixels(44);
+            IntPtr pcMenu = WaitForThemedMenu(desktop, window);
+            WaitForFrame(pcMenu, artifacts, "sidebar-pc-menu", frame =>
+            {
+                var area = new Region(0, 0, frame.Width, frame.Height);
+                return area.Count(frame, DraculaSurface) > area.Area * 3 / 4
+                    ? null : "Right-click did not open the PC menu.";
+            });
+            int actionX = scale.Pixels(48);
+            int actionY = scale.Pixels(44);
             var hoveredAction = new Region(actionX - scale.Pixels(16), actionY - scale.Pixels(8),
                 scale.Pixels(32), scale.Pixels(16));
-            desktop.MovePointer(window, actionX, actionY);
-            WaitForFrame(window, artifacts, "sidebar-pc-menu-hover", frame =>
+            desktop.MovePointer(pcMenu, actionX, actionY);
+            WaitForFrame(pcMenu, artifacts, "sidebar-pc-menu-hover", frame =>
                 hoveredAction.Count(frame, DraculaHover) > hoveredAction.Area / 2
                     ? null : "The new-tab action did not receive a pointer hover.");
-            desktop.Click(window, actionX, actionY);
+            desktop.Click(pcMenu, actionX, actionY);
             var secondTab = new Region(scale.Pixels(164), scale.Pixels(7), scale.Pixels(70), scale.Pixels(5));
             WaitForFrame(window, artifacts, "sidebar-pc-new-tab", frame =>
                 secondTab.Count(frame, DraculaAccent, 12) >= scale.Pixels(40)
@@ -540,10 +781,12 @@ namespace Altove.UiTests
             WaitForFrame(window, artifacts, "home-pin", frame =>
                 pinnedRow.Count(frame, DraculaInk, 24) > 16 ? null : "The pinned folder was not displayed in Home.");
             desktop.Click(window, pinnedX, pinnedY, right: true);
-            var pinMenu = new Region(pinnedX, pinnedY, scale.Pixels(208), scale.Pixels(220));
-            WaitForFrame(window, artifacts, "home-pin-menu", frame =>
-                pinMenu.Count(frame, DraculaBorder) > 80 ? null : "Right-click did not open the pinned folder menu.");
-            desktop.Click(window, pinnedX + scale.Pixels(48), pinnedY + scale.Pixels(122));
+            IntPtr pinMenu = WaitForThemedMenu(desktop, window);
+            WaitForFrame(pinMenu, artifacts, "home-pin-menu", frame =>
+                new Region(0, 0, frame.Width, frame.Height).Count(frame, DraculaBorder) > 80
+                    ? null : "Right-click did not open the pinned folder menu.");
+            // Four navigation rows, four transfer rows, and rename precede Unpin.
+            desktop.Click(pinMenu, scale.Pixels(48), scale.Pixels(5 + 9 * 26 + 2 * 9 + 13));
             WaitForState(() => Regex.IsMatch(ReadShared(desktop.PreferencesPath),
                 "\"quick_access\"\\s*:\\s*\\{\\s*\"entries\"\\s*:\\s*\\[\\s*\\]"),
                 "The saved quick access still contained the removed folder.");
@@ -570,6 +813,9 @@ namespace Altove.UiTests
                 dialogWidth - scale.Pixels(184), dialogHeight - scale.Pixels(80));
 
             desktop.Click(window, client.Width - scale.Pixels(30), scale.Pixels(108));
+            WaitForFrame(window, artifacts, "interaction-settings", frame =>
+                header.Count(frame, DraculaPanel) >= header.Area / 5 ? null : "Settings did not open.");
+            desktop.Click(window, dialogLeft + scale.Pixels(55), dialogTop + scale.Pixels(151));
             WaitForFrame(window, artifacts, "theme-groups", frame =>
             {
                 if (header.Count(frame, DraculaPanel) < header.Area / 5)
@@ -589,6 +835,7 @@ namespace Altove.UiTests
             RequireHit(desktop, window, client.Width - scale.Pixels(CaptionButtonWidth / 2),
                 scale.Pixels(TabCenterY), WindowHit.Close);
 
+            desktop.Click(window, dialogLeft + scale.Pixels(210), dialogTop + scale.Pixels(27));
             desktop.TypeText(window, "GitHub Light");
             VisualFrame search = WaitForFrame(window, artifacts, "theme-search", frame =>
             {
@@ -613,6 +860,77 @@ namespace Altove.UiTests
             WaitForState(() => File.Exists(desktop.PreferencesPath)
                 && Regex.IsMatch(ReadShared(desktop.PreferencesPath), "\"theme\"\\s*:\\s*\"github_light\""),
                 "GitHub Light was rendered but was not saved.");
+
+            // Reopen the category to clear the filtered view, then draft from the active preset.
+            desktop.Click(window, dialogLeft + scale.Pixels(55), dialogTop + scale.Pixels(151));
+            WaitForFrame(window, artifacts, "theme-category-after-filter", frame =>
+                body.FindFirstRow(frame, DarkAccent) >= 0 ? null : "The theme category did not reopen.");
+            desktop.Click(window, dialogLeft + scale.Pixels(220), dialogTop + scale.Pixels(165));
+            var preview = new Region(dialogLeft + scale.Pixels(434), dialogTop + scale.Pixels(170),
+                dialogWidth - scale.Pixels(464), scale.Pixels(191));
+            WaitForFrame(window, artifacts, "theme-editor-open", frame =>
+                preview.Count(frame, 0xeef1f4) >= scale.Pixels(500)
+                    ? null : "The custom theme editor did not show the active preset preview.");
+            desktop.TypeText(window, "検証テーマ");
+            void ReplaceSurface(string value)
+            {
+                desktop.Click(window, dialogLeft + scale.Pixels(325), dialogTop + scale.Pixels(218));
+                desktop.Key(window, 0x24); // Home
+                for (int i = 0; i < 7; i++)
+                    desktop.Key(window, 0x2e); // Delete
+                desktop.TypeText(window, value);
+            }
+            void SaveCustomTheme() =>
+                desktop.Click(window, dialogLeft + scale.Pixels(212), dialogTop + scale.Pixels(571));
+
+            const int customSurface = 0xfbeae1;
+            ReplaceSurface("#FBEAE1");
+            WaitForFrame(window, artifacts, "theme-custom-preview", frame =>
+                preview.Count(frame, customSurface) >= scale.Pixels(100)
+                    && body.Count(frame, GitHubLightSurface) > body.Area / 2
+                    ? null : "The custom surface did not repaint the draft preview only.");
+            if (ReadShared(desktop.PreferencesPath).Contains("検証テーマ"))
+                throw new InvalidOperationException("The unsaved theme was persisted.");
+
+            SaveCustomTheme();
+            WaitForFrame(window, artifacts, "theme-custom-applied", frame =>
+                body.Count(frame, customSurface) > body.Area / 2
+                    ? null : "Saving the custom theme did not repaint settings.");
+            WaitForState(() => Regex.IsMatch(ReadShared(desktop.PreferencesPath),
+                "\"theme\"\\s*:\\s*\\{\\s*\"custom\"\\s*:\\s*1\\s*\\}"),
+                "Saving did not persist the custom theme selection.");
+
+            desktop.Click(window, dialogLeft + dialogWidth - scale.Pixels(126), dialogTop + scale.Pixels(201));
+            WaitForFrame(window, artifacts, "theme-edit-open", frame =>
+                preview.Count(frame, 0xeef1f4) >= scale.Pixels(500)
+                    ? null : "The saved custom theme did not reopen for editing.");
+            const int editedSurface = 0xf1ebfa;
+            ReplaceSurface("#F1EBFA");
+            WaitForFrame(window, artifacts, "theme-edit-preview", frame =>
+                preview.Count(frame, editedSurface) >= scale.Pixels(100)
+                    && body.Count(frame, customSurface) > body.Area / 2
+                    ? null : "The edited draft did not leave the active custom theme in use.");
+            SaveCustomTheme();
+            VisualFrame edited = WaitForFrame(window, artifacts, "theme-custom-edited", frame =>
+                body.Count(frame, editedSurface) > body.Area / 2
+                    ? null : "Saving the edited theme did not repaint settings.");
+            WaitForState(() => Regex.IsMatch(ReadShared(desktop.PreferencesPath),
+                "\"surface\"\\s*:\\s*" + editedSurface),
+                "Saving did not persist the edited color.");
+
+            desktop.Click(window, dialogLeft + dialogWidth - scale.Pixels(57), dialogTop + scale.Pixels(207));
+            var confirmation = new Region(dialogLeft + scale.Pixels(160), dialogTop + scale.Pixels(218),
+                dialogWidth - scale.Pixels(184), scale.Pixels(37));
+            WaitForFrame(window, artifacts, "theme-confirm-delete", frame =>
+                confirmation.CountDifferent(frame, edited, 12) >= scale.Pixels(200)
+                    ? null : "The custom theme removal confirmation did not render.");
+            desktop.Click(window, dialogLeft + scale.Pixels(363), dialogTop + scale.Pixels(230));
+            WaitForState(() =>
+            {
+                string saved = ReadShared(desktop.PreferencesPath);
+                return Regex.IsMatch(saved, "\"theme\"\\s*:\\s*\"system\"") && !saved.Contains("検証テーマ");
+            },
+                "Deleting the active custom theme did not restore the system theme.");
             RequireCleanExit(desktop);
         }
 
@@ -734,7 +1052,7 @@ namespace Altove.UiTests
 
                 WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
                     "Fixture folder listing was not ready.");
-                VisualFrame before = WaitForFrame(window, caseDirectory, "before",
+                WaitForFrame(window, caseDirectory, "before",
                     frame => popup.Count(frame, DraculaSurface) > popup.Area / 2
                         ? null : "The empty file pane did not render.");
                 WindowBounds start = desktop.Bounds(window);
@@ -753,13 +1071,13 @@ namespace Altove.UiTests
                         WindowHit.Caption, primeMouse: false);
                     RequireHit(desktop, window, client.Width - scale.Pixels(CaptionButtonWidth / 2), titleY,
                         WindowHit.Close, primeMouse: false);
-                    WaitForFrame(window, caseDirectory, "right-drag-moved", frame =>
-                        popup.Count(frame, DraculaBorder) <= popup.Count(before, DraculaBorder) + 10
-                            ? null : "The right-drag also opened a context menu.");
+                    if (desktop.FindThemedMenu(window) != IntPtr.Zero)
+                        throw new InvalidOperationException("The right-drag also opened a context menu.");
 
                     desktop.Click(window, x, y, right: true);
-                    WaitForFrame(window, caseDirectory, "short-right-click", frame =>
-                        popup.Count(frame, DraculaBorder) > popup.Count(before, DraculaBorder) + 40
+                    IntPtr menu = WaitForThemedMenu(desktop, window);
+                    WaitForFrame(menu, caseDirectory, "short-right-click", frame =>
+                        new Region(0, 0, frame.Width, frame.Height).Count(frame, DraculaBorder) > 40
                             ? null : "The short right-click did not open the file pane menu.");
                     if (desktop.Bounds(window) != expected)
                         throw new InvalidOperationException("The short right-click moved the window.");

@@ -11,6 +11,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::{Role, color};
 
+pub(crate) mod ime;
+
 actions!(
     input,
     [
@@ -45,6 +47,8 @@ pub struct Input {
     anchor: usize,
     cursor: usize,
     marked: Option<Range<usize>>,
+    preedit: Option<Preedit>,
+    ime: Option<flume::Sender<ime::Update>>,
     composition_events: bool,
     selecting: bool,
     layout: Option<(ShapedLine, Bounds<Pixels>, Pixels)>,
@@ -81,6 +85,8 @@ impl Input {
             anchor: 0,
             cursor: 0,
             marked: None,
+            preedit: None,
+            ime: None,
             composition_events: false,
             selecting: false,
             layout: None,
@@ -88,7 +94,9 @@ impl Input {
     }
 
     pub fn value(&self) -> &str {
-        &self.value
+        self.preedit
+            .as_ref()
+            .map_or(&self.value, |preedit| &preedit.value)
     }
 
     pub fn with_composition_events(mut self) -> Self {
@@ -97,7 +105,7 @@ impl Input {
     }
 
     pub fn is_composing(&self) -> bool {
-        self.marked.is_some()
+        self.preedit.is_some() || self.marked.is_some()
     }
 
     pub fn set(&mut self, text: String, cx: &mut Context<Self>) {
@@ -105,6 +113,7 @@ impl Input {
         self.anchor = self.value.len();
         self.cursor = self.anchor;
         self.marked = None;
+        self.preedit = None;
         self.layout = None;
         cx.notify();
     }
@@ -184,6 +193,110 @@ impl Input {
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection())
     }
+
+    fn connect_ime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime.is_some() {
+            return;
+        }
+        let (sender, receiver) = flume::unbounded();
+        self.ime = Some(sender);
+        let id = cx.entity_id();
+        let hwnd = ime::hwnd(window);
+        cx.on_release(move |_, _| ime::blur(hwnd, id)).detach();
+        cx.on_focus_out(&self.focus, window, move |input, _, window, cx| {
+            ime::blur(ime::hwnd(window), id);
+            input.cancel_preedit(cx);
+        })
+        .detach();
+        cx.spawn_in(window, async move |view, cx| {
+            while let Ok(update) = receiver.recv_async().await {
+                if view
+                    .update_in(cx, |input, window, cx| {
+                        if input.focus.is_focused(window)
+                            && ime::current(ime::hwnd(window), id, update.session)
+                        {
+                            input.ime_event(update.event, window, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn ime_event(&mut self, event: ime::Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ime::Event::Start => {
+                self.begin_preedit();
+                if self.composition_events {
+                    cx.emit(InputEvent::Changed);
+                }
+            }
+            ime::Event::Cancel => self.cancel_preedit(cx),
+            ime::Event::Composition {
+                result,
+                text,
+                cursor,
+            } => {
+                if let Some(result) = result.filter(|result| !result.is_empty()) {
+                    self.restore_preedit();
+                    self.replace_text_in_range(None, &result, window, cx);
+                }
+                if let Some(text) = text {
+                    if text.is_empty() {
+                        self.cancel_preedit(cx);
+                    } else {
+                        self.begin_preedit();
+                        let cursor = cursor.map(|cursor| cursor..cursor);
+                        self.replace_and_mark_text_in_range(None, &text, cursor, window, cx);
+                    }
+                } else if let (Some(mark), Some(cursor)) = (&self.marked, cursor) {
+                    let offset = byte_offset(&self.value[mark.clone()], cursor);
+                    self.move_to(mark.start + offset, false, cx);
+                }
+            }
+        }
+    }
+
+    fn begin_preedit(&mut self) {
+        if self.preedit.is_none() {
+            self.preedit = Some(Preedit {
+                value: self.value.clone(),
+                anchor: self.anchor,
+                cursor: self.cursor,
+            });
+        }
+    }
+
+    fn restore_preedit(&mut self) -> bool {
+        let Some(preedit) = self.preedit.take() else {
+            return false;
+        };
+        self.value = preedit.value;
+        self.anchor = preedit.anchor;
+        self.cursor = preedit.cursor;
+        self.marked = None;
+        self.layout = None;
+        true
+    }
+
+    fn cancel_preedit(&mut self, cx: &mut Context<Self>) {
+        if self.restore_preedit() {
+            if self.composition_events {
+                cx.emit(InputEvent::Changed);
+            }
+            cx.notify();
+        }
+    }
+}
+
+struct Preedit {
+    value: String,
+    anchor: usize,
+    cursor: usize,
 }
 
 fn byte_offset(text: &str, utf16: usize) -> usize {
@@ -238,6 +351,7 @@ impl EntityInputHandler for Input {
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.preedit = None;
         if self.marked.take().is_some() {
             cx.emit(InputEvent::Changed);
             cx.notify();
@@ -257,6 +371,7 @@ impl EntityInputHandler for Input {
         self.anchor = self.cursor;
         self.value.replace_range(range, &text);
         self.marked = None;
+        self.preedit = None;
         self.layout = None;
         cx.emit(InputEvent::Changed);
         cx.notify();
@@ -480,7 +595,17 @@ impl Element for InputLine {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus = self.0.read(cx).focus.clone();
+        let input = self.0.read(cx);
+        let focus = input.focus.clone();
+        if focus.is_focused(window)
+            && let Some(sender) = &input.ime
+        {
+            let caret = point(
+                bounds.left() + state.line.x_for_index(input.cursor) - state.scroll,
+                bounds.bottom(),
+            );
+            ime::focus(window, self.0.entity_id(), sender, caret);
+        }
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
         if let Some(overlay) = state.overlay.take() {
             window.paint_quad(overlay);
@@ -497,7 +622,8 @@ impl Element for InputLine {
 }
 
 impl Render for Input {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.connect_ime(window, cx);
         div()
             .id("input")
             .w_full()
@@ -541,11 +667,15 @@ impl Render for Input {
                 }
             }))
             .on_action(cx.listener(|this, _: &Commit, _, cx| {
-                if this.marked.is_none() {
+                if !this.is_composing() {
                     cx.emit(InputEvent::Commit);
                 }
             }))
-            .on_action(cx.listener(|_, _: &Revert, _, cx| cx.emit(InputEvent::Revert)))
+            .on_action(cx.listener(|this, _: &Revert, _, cx| {
+                if !this.is_composing() {
+                    cx.emit(InputEvent::Revert);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {

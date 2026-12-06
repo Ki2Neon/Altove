@@ -332,7 +332,7 @@ impl Explorer {
                     ),
             )
             .children(self.navigation_settings_rows(&prefs.quick_access().entries, 0, cx))
-            .children(drop_line("quick-editor-end", ShortcutDrop::End, 0, cx))
+            .child(drop_end("quick-editor-end", cx))
             .into_any_element()
     }
 
@@ -348,12 +348,6 @@ impl Explorer {
             let label = self.shortcut_label(item);
             let drag_label = label.clone();
             let group = matches!(item.kind, ShortcutKind::Group { .. });
-            rows.extend(drop_line(
-                ("quick-editor-before", id as usize),
-                ShortcutDrop::Before(id),
-                depth,
-                cx,
-            ));
             let row = div()
                 .id(("quick-editor-row", id as usize))
                 .flex()
@@ -391,17 +385,12 @@ impl Explorer {
                     app.new(|_| NavigationLabel(drag_label.clone()))
                 });
             if let ShortcutKind::Group { children, .. } = &item.kind {
-                rows.push(drop_target(row, ShortcutDrop::Into(id), cx).into_any_element());
+                let row = drop_target(row, ShortcutDrop::Into(id), cx);
+                rows.push(shortcut_drop_row(row, id, depth, px(5.), cx));
                 rows.extend(self.navigation_settings_rows(children, depth + 1, cx));
             } else {
-                rows.push(row.into_any_element());
+                rows.push(shortcut_drop_row(row, id, depth, px(5.), cx));
             }
-            rows.extend(drop_line(
-                ("quick-editor-after", id as usize),
-                ShortcutDrop::After(id),
-                depth,
-                cx,
-            ));
         }
         rows
     }
@@ -459,7 +448,7 @@ impl Explorer {
                     .child(edit),
             )
             .children(self.navigation_rows(&items, 0, cx))
-            .children(drop_line("quick-end", ShortcutDrop::End, 0, cx))
+            .child(drop_end("quick-end", cx))
             .child(section_label("デバイス"));
         for device in devices::snapshot().iter() {
             if let Some(location) = Item::Shell(device).location() {
@@ -512,12 +501,7 @@ impl Explorer {
             } else {
                 Icon::Folder
             };
-            rows.extend(drop_line(
-                ("shortcut-before", id as usize),
-                ShortcutDrop::Before(id),
-                depth,
-                cx,
-            ));
+            let separator = matches!(item.kind, ShortcutKind::Separator);
             let row = if let Some(path) = self.shortcut_path(item) {
                 self.destination_row(
                     ("shortcut", id as usize),
@@ -527,7 +511,7 @@ impl Explorer {
                     mode,
                     cx,
                 )
-            } else if matches!(item.kind, ShortcutKind::Separator) {
+            } else if separator {
                 div()
                     .id(("shortcut-separator", id as usize))
                     .h(px(5.))
@@ -566,19 +550,15 @@ impl Explorer {
                         }
                         cx.notify();
                     }));
-                rows.push(drop_target(row, ShortcutDrop::Into(id), cx).into_any_element());
+                let row = drop_target(row, ShortcutDrop::Into(id), cx);
+                rows.push(shortcut_drop_row(row, id, current_depth, px(5.), cx));
                 if expanded {
                     rows.extend(self.navigation_rows(children, depth + 1, cx));
                 }
             } else {
-                rows.push(row.into_any_element());
+                let edge = if separator { px(2.) } else { px(5.) };
+                rows.push(shortcut_drop_row(row, id, current_depth, edge, cx));
             }
-            rows.extend(drop_line(
-                ("shortcut-after", id as usize),
-                ShortcutDrop::After(id),
-                depth,
-                cx,
-            ));
         }
         rows
     }
@@ -607,8 +587,18 @@ impl Explorer {
             None
         };
         let menu_location = location.clone();
+        let background_location = location.clone();
         nav_row(id, label, fallback, image, mode, active)
             .on_click(cx.listener(move |this, _, _, cx| this.visit_location(location.clone(), cx)))
+            .when(background_location.path().is_some(), |row| {
+                row.on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.add_background_tab(background_location.clone(), cx);
+                    }),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -708,22 +698,41 @@ fn nav_action(id: impl Into<ElementId>, title: &'static str, symbol: Icon) -> St
         .tooltip(move |_, app| app.new(|_| NavigationLabel(title.into())).into())
 }
 
-fn drop_line(
-    id: impl Into<ElementId>,
-    drop: ShortcutDrop,
+fn shortcut_drop_row(
+    row: Stateful<Div>,
+    id: u64,
     depth: usize,
+    edge: gpui::Pixels,
     cx: &Context<Explorer>,
-) -> Option<AnyElement> {
-    if !cx.has_active_drag() {
-        return None;
-    }
-    Some(
+) -> AnyElement {
+    let insertion = |label, target, top| {
         drop_target(
-            div().id(id).ml(indent(depth)).h(px(4.)).flex_shrink_0(),
-            drop,
+            div()
+                .id((label, id as usize))
+                .absolute()
+                .left(indent(depth))
+                .right_0()
+                .h(edge)
+                .when(top, |line| line.top_0())
+                .when(!top, |line| line.bottom_0()),
+            target,
             cx,
         )
-        .into_any_element(),
+    };
+    div()
+        .relative()
+        .flex_shrink_0()
+        .child(row)
+        .child(insertion("shortcut-before", ShortcutDrop::Before(id), true))
+        .child(insertion("shortcut-after", ShortcutDrop::After(id), false))
+        .into_any_element()
+}
+
+fn drop_end(id: &'static str, cx: &Context<Explorer>) -> Stateful<Div> {
+    drop_target(
+        div().id(id).ml(indent(0)).h(px(4.)).flex_shrink_0(),
+        ShortcutDrop::End,
+        cx,
     )
 }
 

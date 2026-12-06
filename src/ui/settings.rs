@@ -8,10 +8,10 @@ use gpui::{
 use crate::{
     input::{Input, InputEvent},
     prefs::{
-        Column, ColumnPrefs, ContextMenuStyle, DisplayMode, NarrowMode, Preferences, Startup,
-        ViewPrefs,
+        Column, ColumnPrefs, ContextMenuStyle, DisplayMode, NarrowMode, OpenClick, Preferences,
+        Startup, ViewPrefs,
     },
-    theme::{Role, Theme, ThemeKind, color, scrim},
+    theme::{self, ColorTheme, Role, Theme, ThemeChoice, ThemeKind, color, scrim},
     ui::{
         icons::{Icon, icon},
         layout::{TOOLBAR_COMMANDS, TOOLBAR_EXTRA, installed_font_families},
@@ -20,6 +20,10 @@ use crate::{
 };
 
 use super::{Choice, Control, Explorer, LAYOUTS, Toggle, column_label, layout_label};
+
+#[path = "theme_editor.rs"]
+mod theme_editor;
+use theme_editor::ThemeEditor;
 
 pub(in crate::ui) struct SettingsPanel {
     query: Entity<Input>,
@@ -31,6 +35,9 @@ pub(in crate::ui) struct SettingsPanel {
     fonts: Option<Vec<String>>,
     item_mode_anchor: Option<String>,
     item_mode_paint: Option<ItemModePaint>,
+    advanced_display: bool,
+    theme_editor: Option<ThemeEditor>,
+    theme_delete: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -66,13 +73,16 @@ impl SettingsPanel {
         Self {
             query,
             focus: cx.focus_handle(),
-            category: Category::Appearance,
+            category: Category::Interaction,
             scroll: ScrollHandle::new(),
             wheel: WheelState::default(),
             font_picker: false,
             fonts: None,
             item_mode_anchor: None,
             item_mode_paint: None,
+            advanced_display: false,
+            theme_editor: None,
+            theme_delete: None,
         }
     }
 
@@ -90,51 +100,43 @@ impl SettingsPanel {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Category {
-    Appearance,
-    Typography,
-    ItemDisplay,
-    Files,
     Interaction,
-    Columns,
-    StartupHistory,
-    Navigation,
+    Display,
+    Theme,
+    Toolbar,
+    ContextMenu,
+    Places,
 }
 
 impl Category {
-    const ALL: [Self; 8] = [
-        Self::Appearance,
-        Self::Typography,
-        Self::ItemDisplay,
-        Self::Files,
+    const ALL: [Self; 6] = [
         Self::Interaction,
-        Self::Columns,
-        Self::StartupHistory,
-        Self::Navigation,
+        Self::Display,
+        Self::Theme,
+        Self::Toolbar,
+        Self::ContextMenu,
+        Self::Places,
     ];
 
     fn title(self) -> &'static str {
         match self {
-            Self::Appearance => "外観",
-            Self::Typography => "フォントと幅",
-            Self::ItemDisplay => "項目の表示",
-            Self::Files => "ファイル表示",
             Self::Interaction => "操作",
-            Self::Columns => "列",
-            Self::StartupHistory => "起動・履歴",
-            Self::Navigation => "ナビゲーション",
+            Self::Display => "表示",
+            Self::Theme => "テーマ",
+            Self::Toolbar => "ツールバー",
+            Self::ContextMenu => "右クリック",
+            Self::Places => "場所と履歴",
         }
     }
 
     fn search_terms(self) -> &'static str {
         match self {
-            Self::Appearance => "appearance style",
-            Self::Typography => "font typography sizing narrow panes フォント 文字 サイズ 境界",
-            Self::ItemDisplay => "display per item icon visibility toolbar menu アイコン 表示",
-            Self::Files => "view files display",
             Self::Interaction => "interaction behavior",
-            Self::Columns => "columns details",
-            Self::StartupHistory => "startup history",
-            Self::Navigation => "navigation sidebar quick access",
+            Self::Display => "view display ファイル表示",
+            Self::Theme => "appearance style 外観",
+            Self::Toolbar => "toolbar 項目の表示",
+            Self::ContextMenu => "context menu コンテキストメニュー right click",
+            Self::Places => "places history",
         }
     }
 }
@@ -181,7 +183,7 @@ impl Filter {
             .filter(move |(_, theme)| {
                 theme.kind() == kind
                     && self.includes(
-                        Category::Appearance,
+                        Category::Theme,
                         &[
                             theme.label(),
                             theme.search_terms(),
@@ -204,12 +206,17 @@ impl Filter {
                 "Altove＋Windows（テーマに連動）",
                 "themed windows combined shell 統合",
             ),
+            (
+                ContextMenuStyle::WindowsThemed,
+                "Windows（テーマに連動）",
+                "themed windows shell",
+            ),
         ]
         .into_iter()
         .enumerate()
         .filter(|(_, (_, title, terms))| {
             self.includes(
-                Category::Interaction,
+                Category::ContextMenu,
                 &[
                     title,
                     terms,
@@ -231,6 +238,34 @@ fn normalize(text: &str) -> String {
             character.to_lowercase()
         })
         .collect()
+}
+
+fn setting_section(title: &'static str) -> gpui::Div {
+    div()
+        .pt_3()
+        .pb_1()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(color(Role::Muted))
+        .child(title)
+}
+
+fn setting_row(title: &'static str, control: impl IntoElement) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .min_h(px(36.))
+        .child(div().flex_1().child(title))
+        .child(control)
+}
+
+fn choices(elements: impl IntoIterator<Item = AnyElement>) -> gpui::Div {
+    div().flex().flex_wrap().gap_1().children(elements)
+}
+
+fn toggle_value(on: bool) -> &'static str {
+    if on { "オン" } else { "オフ" }
 }
 
 const FILE_OPTIONS: [(Toggle, &str, &str); 6] = [
@@ -266,12 +301,7 @@ const FILE_OPTIONS: [(Toggle, &str, &str); 6] = [
     ),
 ];
 
-const INPUT_OPTIONS: [(Toggle, &str, &str); 3] = [
-    (
-        Toggle::SingleClick,
-        "シングルクリックで開く",
-        "クリック 開く mouse single click",
-    ),
+const INPUT_OPTIONS: [(Toggle, &str, &str); 2] = [
     (
         Toggle::Checkboxes,
         "項目選択のチェックボックスを表示",
@@ -285,6 +315,11 @@ const INPUT_OPTIONS: [(Toggle, &str, &str); 3] = [
 ];
 
 impl Explorer {
+    pub(in crate::ui) fn resolved_theme(&self, window: &Window) -> ColorTheme {
+        let prefs = self.settings.0.0.borrow();
+        theme::resolve(window, prefs.theme, &prefs.custom_themes)
+    }
+
     pub(super) fn toggle_font_picker(&mut self, cx: &mut Context<Self>) {
         let panel = &mut self.settings_panel;
         panel.font_picker = !panel.font_picker;
@@ -303,7 +338,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_panel.category = Category::Navigation;
+        self.settings_panel.category = Category::Places;
         self.settings_panel.clear_query(cx);
         self.set_settings(true, window, cx);
     }
@@ -319,6 +354,8 @@ impl Explorer {
         if show {
             self.focus_settings_search(window, cx);
         } else {
+            self.settings_panel.theme_editor = None;
+            self.settings_panel.theme_delete = None;
             self.settings_panel.clear_query(cx);
             window.focus(&self.list_focus);
         }
@@ -333,7 +370,11 @@ impl Explorer {
 
     pub(super) fn revert_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_panel.query.read(cx).value().is_empty() {
-            self.set_settings(false, window, cx);
+            if self.settings_panel.theme_editor.is_some() {
+                self.cancel_custom_theme(window, cx);
+            } else {
+                self.set_settings(false, window, cx);
+            }
         } else {
             self.reset_item_mode_selection();
             self.settings_panel.clear_query(cx);
@@ -420,7 +461,11 @@ impl Explorer {
                                 .pb_2()
                                 .text_size(px(base + 2.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(category.title()),
+                                .child(if filter.searching() {
+                                    format!("設定 › {}", category.title())
+                                } else {
+                                    category.title().to_owned()
+                                }),
                         )
                         .children(controls),
                 )
@@ -619,10 +664,17 @@ impl Explorer {
         view: &ViewPrefs,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
+        if !filter.searching() && filter.category != category {
+            return Vec::new();
+        }
         let includes = |fields: &[&str]| filter.includes(category, fields);
         let mut rows = Vec::new();
         match category {
-            Category::Appearance => {
+            Category::Theme => {
+                rows.extend(self.custom_theme_settings(filter, prefs, cx));
+                if self.settings_panel.theme_editor.is_some() && !filter.searching() {
+                    return rows;
+                }
                 for (kind, heading) in [
                     (ThemeKind::System, None),
                     (ThemeKind::Light, Some("ライトテーマ")),
@@ -631,10 +683,11 @@ impl Explorer {
                     let themes = filter
                         .themes(kind)
                         .map(|(index, theme)| {
+                            let choice = ThemeChoice::Preset(theme);
                             self.control_button(
                                 ("theme-setting", index),
-                                Choice::new(theme.label(), Control::Theme(theme))
-                                    .marked(theme == prefs.theme)
+                                Choice::new(theme.label(), Control::Theme(choice))
+                                    .marked(choice == prefs.theme)
                                     .swatches(theme.swatches()),
                                 cx,
                             )
@@ -644,14 +697,7 @@ impl Explorer {
                         continue;
                     }
                     if let Some(heading) = heading {
-                        rows.push(
-                            div()
-                                .pt_3()
-                                .text_color(color(Role::Muted))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(heading)
-                                .into_any_element(),
-                        );
+                        rows.push(setting_section(heading).into_any_element());
                     }
                     rows.push(
                         div()
@@ -671,14 +717,10 @@ impl Explorer {
                     );
                 }
             }
-            Category::Typography => {
-                self.typography_settings(filter, prefs, cx, &mut rows);
+            Category::Toolbar => {
+                self.display_settings(category, filter, prefs, cx, &mut rows);
             }
-            Category::ItemDisplay => {
-                self.display_settings(filter, prefs, cx, &mut rows);
-            }
-            Category::Files => {
-                rows.extend(self.setting_toggles("file-option", FILE_OPTIONS, includes, prefs, cx));
+            Category::Display => {
                 let layouts = LAYOUTS
                     .into_iter()
                     .enumerate()
@@ -698,20 +740,19 @@ impl Explorer {
                     })
                     .collect::<Vec<_>>();
                 if !layouts.is_empty() {
-                    rows.push(
-                        div()
-                            .text_color(color(Role::Muted))
-                            .child("表示形式")
-                            .into_any_element(),
-                    );
-                    rows.push(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(layouts)
-                            .into_any_element(),
-                    );
+                    rows.push(setting_row("表示形式", choices(layouts)).into_any_element());
+                }
+                let file_options =
+                    self.setting_toggles("file-option", &FILE_OPTIONS[..3], includes, prefs, cx);
+                if !file_options.is_empty() {
+                    rows.push(setting_section("ファイルとフォルダー").into_any_element());
+                    rows.extend(file_options);
+                }
+                let pane_options =
+                    self.setting_toggles("pane-option", &FILE_OPTIONS[3..], includes, prefs, cx);
+                if !pane_options.is_empty() {
+                    rows.push(setting_section("ペイン").into_any_element());
+                    rows.extend(pane_options);
                 }
                 for (id, title, terms, control, marked, enabled) in [
                     (
@@ -760,11 +801,102 @@ impl Explorer {
                         );
                     }
                 }
+                if !filter.searching() {
+                    let expanded = self.settings_panel.advanced_display;
+                    rows.push(
+                        div()
+                            .pt_3()
+                            .child(
+                                div()
+                                    .id("display-advanced")
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_h(px(36.))
+                                    .px_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .tab_index(0)
+                                    .hover(|row| row.bg(color(Role::Hover)))
+                                    .focus(|row| row.bg(color(Role::Hover)))
+                                    .child(icon(
+                                        if expanded {
+                                            Icon::ExpandMore
+                                        } else {
+                                            Icon::ChevronRight
+                                        },
+                                        px(16.),
+                                        color(Role::Ink),
+                                    ))
+                                    .child("詳細設定")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_panel.advanced_display =
+                                            !this.settings_panel.advanced_display;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                if filter.searching() || self.settings_panel.advanced_display {
+                    let mut typography = Vec::new();
+                    self.typography_settings(filter, prefs, cx, &mut typography);
+                    if !typography.is_empty() {
+                        rows.push(setting_section("フォントと幅").into_any_element());
+                        rows.extend(typography);
+                    }
+                    let columns = self.display_columns(includes, view, cx);
+                    if !columns.is_empty() {
+                        rows.push(setting_section("詳細表示の列").into_any_element());
+                        rows.extend(columns);
+                    }
+                }
             }
             Category::Interaction => {
+                for (directory, title, terms) in [
+                    (true, "フォルダーを開く", "folder directory"),
+                    (false, "ファイルを開く", "file"),
+                ] {
+                    if !includes(&[
+                        title,
+                        terms,
+                        "シングルクリック ダブルクリック 1クリック single double click open",
+                    ]) {
+                        continue;
+                    }
+                    rows.push(
+                        setting_row(
+                            title,
+                            choices(
+                                [
+                                    (OpenClick::Single, "1クリック"),
+                                    (OpenClick::Double, "ダブルクリック"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (mode, label))| {
+                                    self.control_button(
+                                        (
+                                            if directory {
+                                                "folder-click-mode"
+                                            } else {
+                                                "file-click-mode"
+                                            },
+                                            index,
+                                        ),
+                                        Choice::new(label, Control::OpenClick { directory, mode })
+                                            .marked(prefs.open_click(directory) == mode),
+                                        cx,
+                                    )
+                                }),
+                            ),
+                        )
+                        .into_any_element(),
+                    );
+                }
                 rows.extend(self.setting_toggles(
                     "input-option",
-                    INPUT_OPTIONS,
+                    &INPUT_OPTIONS,
                     includes,
                     prefs,
                     cx,
@@ -774,24 +906,26 @@ impl Explorer {
                     "scroll animation wheel ホイール アニメーション",
                 ]) {
                     rows.push(
-                        self.control_button(
-                            "smooth-scroll",
-                            Choice::new("スムーズスクロール", Control::SmoothWheel)
+                        setting_row(
+                            "スムーズスクロール",
+                            self.control_button(
+                                "smooth-scroll",
+                                Choice::new(
+                                    toggle_value(prefs.appearance.smooth_wheel),
+                                    Control::SmoothWheel,
+                                )
                                 .marked(prefs.appearance.smooth_wheel),
-                            cx,
-                        ),
+                                cx,
+                            ),
+                        )
+                        .into_any_element(),
                     );
                 }
+            }
+            Category::ContextMenu => {
                 let mut styles = filter.menu_styles().peekable();
                 if styles.peek().is_some() {
-                    rows.push(
-                        div()
-                            .pt_3()
-                            .text_color(color(Role::Muted))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("右クリックメニュー")
-                            .into_any_element(),
-                    );
+                    rows.push(setting_section("メニューの表示方法").into_any_element());
                     rows.extend(styles.map(|(index, style, title)| {
                         self.control_button(
                             ("context-menu-style", index),
@@ -802,63 +936,51 @@ impl Explorer {
                         .into_any_element()
                     }));
                 }
-            }
-            Category::Columns => {
-                for (index, setting) in view.columns.iter().enumerate() {
-                    let terms = match setting.column {
-                        Column::Name => "name filename",
-                        Column::Kind => "種類 type kind",
-                        Column::Modified => "更新日 modified changed time date",
-                        Column::Created => "作成日 created time date",
-                        Column::Size => "容量 size bytes",
-                    };
-                    if includes(&[
-                        column_label(setting.column),
-                        terms,
-                        "幅 順序 表示 width order visibility",
-                    ]) {
-                        rows.push(
-                            self.column_setting(index, setting, view.columns.len(), cx)
-                                .into_any_element(),
-                        );
-                    }
+                if includes(&[
+                    "Altove Windows メニュー 項目 並べ替え 表示 非表示 セパレーター 区切り線 追加 削除 menu layout reorder separator hidden",
+                ]) {
+                    rows.extend(self.menu_layout_settings(cx));
                 }
+                self.display_settings(category, filter, prefs, cx, &mut rows);
             }
-            Category::StartupHistory => {
+            Category::Places => {
                 let startups = [
                     (Startup::Home, "ホーム", "home"),
                     (Startup::ThisPc, "PC", "this pc computer"),
                     (Startup::Last, "最後のフォルダー", "last folder restore"),
                 ];
-                for (index, (startup, title, terms)) in startups.into_iter().enumerate() {
-                    if includes(&[title, terms, "起動時の場所 startup location"]) {
-                        if rows.is_empty() {
-                            rows.push(
-                                div()
-                                    .text_color(color(Role::Muted))
-                                    .child("起動時の場所")
-                                    .into_any_element(),
-                            );
-                        }
-                        rows.push(
-                            self.control_button(
-                                ("startup-setting", index),
-                                Choice::new(title, Control::Startup(startup))
-                                    .marked(startup == prefs.startup),
-                                cx,
-                            )
-                            .into_any_element(),
-                        );
-                    }
+                let startups = startups
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, (_, title, terms))| {
+                        includes(&[title, terms, "起動時の場所 startup location"])
+                    })
+                    .map(|(index, (startup, title, _))| {
+                        self.control_button(
+                            ("startup-setting", index),
+                            Choice::new(title, Control::Startup(startup))
+                                .marked(startup == prefs.startup),
+                            cx,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if !startups.is_empty() {
+                    rows.push(setting_row("起動時の場所", choices(startups)).into_any_element());
                 }
                 let recent_title = "最近使った項目を表示";
                 if includes(&[recent_title, "履歴 recents recent files"]) {
                     rows.push(
-                        self.control_button(
-                            "show-recents",
-                            Choice::new(recent_title, Control::Toggle(Toggle::Recents))
+                        setting_row(
+                            recent_title,
+                            self.control_button(
+                                "show-recents",
+                                Choice::new(
+                                    toggle_value(prefs.show_recents),
+                                    Control::Toggle(Toggle::Recents),
+                                )
                                 .marked(prefs.show_recents),
-                            cx,
+                                cx,
+                            ),
                         )
                         .into_any_element(),
                     );
@@ -875,13 +997,12 @@ impl Explorer {
                         .into_any_element(),
                     );
                 }
-            }
-            Category::Navigation => {
                 if includes(&[
-                    "クイックアクセス ショートカット フォルダー グループ 区切り線 並べ替え",
+                    "ナビゲーション クイックアクセス ショートカット フォルダー グループ 区切り線 並べ替え quick access sidebar",
                 ]) {
                     rows.push(self.navigation_settings(cx));
                 }
+                self.display_settings(category, filter, prefs, cx, &mut rows);
             }
         }
         rows
@@ -890,22 +1011,57 @@ impl Explorer {
     fn setting_toggles(
         &self,
         id: &'static str,
-        options: impl IntoIterator<Item = (Toggle, &'static str, &'static str)>,
+        options: &[(Toggle, &'static str, &'static str)],
         includes: impl Fn(&[&str]) -> bool,
         prefs: &Preferences,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         options
-            .into_iter()
+            .iter()
+            .copied()
             .enumerate()
             .filter(|(_, (_, title, terms))| includes(&[title, terms]))
             .map(|(index, (toggle, title, _))| {
-                self.control_button(
-                    (id, index),
-                    Choice::new(title, Control::Toggle(toggle)).marked(toggle.checked(prefs)),
-                    cx,
+                let on = toggle.checked(prefs);
+                setting_row(
+                    title,
+                    self.control_button(
+                        (id, index),
+                        Choice::new(toggle_value(on), Control::Toggle(toggle)).marked(on),
+                        cx,
+                    ),
                 )
                 .into_any_element()
+            })
+            .collect()
+    }
+
+    fn display_columns(
+        &self,
+        includes: impl Fn(&[&str]) -> bool,
+        view: &ViewPrefs,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        view.columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, setting)| {
+                let terms = match setting.column {
+                    Column::Name => "name filename",
+                    Column::Kind => "種類 type kind",
+                    Column::Modified => "更新日 modified changed time date",
+                    Column::Created => "作成日 created time date",
+                    Column::Size => "容量 size bytes",
+                };
+                includes(&[
+                    column_label(setting.column),
+                    terms,
+                    "詳細表示 列 幅 順序 表示 column details width order visibility",
+                ])
+                .then(|| {
+                    self.column_setting(index, setting, view.columns.len(), cx)
+                        .into_any_element()
+                })
             })
             .collect()
     }
@@ -920,7 +1076,7 @@ impl Explorer {
         const FAMILY: &str = "フォントファミリー";
         let appearance = &prefs.appearance;
         let panel = &self.settings_panel;
-        let visible = |fields: &[&str]| filter.includes(Category::Typography, fields);
+        let visible = |fields: &[&str]| filter.includes(Category::Display, fields);
         if visible(&[FAMILY, "font family system フォント システム"]) {
             let chosen = appearance.font_family.as_deref().unwrap_or("システム既定");
             rows.push(
@@ -1030,6 +1186,7 @@ impl Explorer {
 
     fn display_settings(
         &self,
+        category: Category,
         filter: &Filter,
         prefs: &Preferences,
         cx: &Context<Self>,
@@ -1041,24 +1198,19 @@ impl Explorer {
             .chain(TOOLBAR_EXTRA.iter().map(|(key, title, _)| (*key, *title)))
             .map(|(key, title)| (format!("toolbar:{key}"), title.to_owned()))
             .collect();
-        let groups = [
-            ("ツールバー", toolbar),
-            ("Altove メニュー", self.menu_display_items()),
-            ("ナビゲーション", self.navigation_display_items()),
-        ]
-        .map(|(heading, mut items)| {
-            items.retain(|(_, title)| {
-                filter.includes(
-                    Category::ItemDisplay,
-                    &[heading, title, "アイコン 文字 非表示"],
-                )
-            });
-            (heading, items)
+        let (heading, mut items) = match category {
+            Category::Toolbar => ("項目の表示", toolbar),
+            Category::ContextMenu => ("Altove メニューのアイコンと文字", self.menu_display_items()),
+            Category::Places => (
+                "ナビゲーションのアイコンと文字",
+                self.navigation_display_items(),
+            ),
+            _ => return,
+        };
+        items.retain(|(_, title)| {
+            filter.includes(category, &[heading, title, "アイコン 文字 非表示"])
         });
-        let keys: Rc<[String]> = groups
-            .iter()
-            .flat_map(|(_, items)| items.iter().map(|(key, _)| key.clone()))
-            .collect();
+        let keys: Rc<[String]> = items.iter().map(|(key, _)| key.clone()).collect();
         if keys.is_empty() {
             return;
         }
@@ -1069,57 +1221,44 @@ impl Explorer {
                 .child("表示方法を押したままなぞると連続適用。Shift＋クリックで範囲に適用。")
                 .into_any_element(),
         );
-        let mut index = 0;
-        for (heading, items) in groups {
-            if items.is_empty() {
-                continue;
-            }
-            rows.push(
-                div()
-                    .text_color(color(Role::Muted))
-                    .pt_2()
-                    .child(heading)
-                    .into_any_element(),
-            );
-            rows.extend(items.into_iter().map(|(key, title)| {
-                let selected = prefs.appearance.item_mode(&key);
-                let item = ItemModeRow {
-                    keys: keys.clone(),
-                    index,
-                };
-                index += 1;
-                let paint_item = item.clone();
-                div()
-                    .id(gpui::SharedString::from(key))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(2.))
-                    .on_mouse_move(cx.listener(move |this, event, _, cx| {
-                        this.paint_item_mode(&paint_item, event, cx);
-                    }))
-                    .child(div().min_w(px(146.)).flex_1().child(title))
-                    .children(
-                        [
-                            (DisplayMode::Both, "アイコン＋文字"),
-                            (DisplayMode::IconOnly, "アイコン"),
-                            (DisplayMode::TextOnly, "文字"),
-                            (DisplayMode::Hidden, "非表示"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (mode, title))| {
-                            self.control_button(
-                                ("display-mode", index),
-                                Choice::new(title, Control::ItemMode(item.clone(), mode))
-                                    .marked(selected == mode),
-                                cx,
-                            )
-                        }),
-                    )
-                    .into_any_element()
-            }));
-        }
+        rows.push(setting_section(heading).into_any_element());
+        rows.extend(items.into_iter().enumerate().map(|(index, (key, title))| {
+            let selected = prefs.appearance.item_mode(&key);
+            let item = ItemModeRow {
+                keys: keys.clone(),
+                index,
+            };
+            let paint_item = item.clone();
+            div()
+                .id(gpui::SharedString::from(key))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(2.))
+                .on_mouse_move(cx.listener(move |this, event, _, cx| {
+                    this.paint_item_mode(&paint_item, event, cx);
+                }))
+                .child(div().min_w(px(146.)).flex_1().child(title))
+                .children(
+                    [
+                        (DisplayMode::Both, "アイコン＋文字"),
+                        (DisplayMode::IconOnly, "アイコン"),
+                        (DisplayMode::TextOnly, "文字"),
+                        (DisplayMode::Hidden, "非表示"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (mode, title))| {
+                        self.control_button(
+                            ("display-mode", index),
+                            Choice::new(title, Control::ItemMode(item.clone(), mode))
+                                .marked(selected == mode),
+                            cx,
+                        )
+                    }),
+                )
+                .into_any_element()
+        }));
     }
 
     pub(super) fn begin_item_mode_paint(
@@ -1192,11 +1331,7 @@ impl Explorer {
         let mut changed = false;
         for key in keys {
             if prefs.appearance.item_mode(key) != mode {
-                if mode == DisplayMode::Both {
-                    prefs.appearance.items.remove(key);
-                } else {
-                    prefs.appearance.items.insert(key.clone(), mode);
-                }
+                prefs.appearance.set_item_mode(key, mode);
                 changed = true;
             }
         }
@@ -1309,30 +1444,34 @@ mod tests {
 
     #[test]
     fn whitespace_search_keeps_the_selected_category() {
-        let filter = Filter::new(Category::Columns, " \t　\n ");
+        let filter = Filter::new(Category::Display, " \t　\n ");
         assert!(!filter.searching());
-        assert!(filter.includes(Category::Columns, &["サイズ"]));
-        assert!(!filter.includes(Category::Files, &["隠しファイル"]));
+        assert!(filter.includes(Category::Display, &["サイズ"]));
+        assert!(!filter.includes(Category::Interaction, &["ファイルを開く"]));
     }
 
     #[test]
     fn search_matches_all_words_across_languages_categories_and_fields() {
-        let filter = Filter::new(Category::Columns, "　外観 ＧｉｔＨｕＢ　ｄＡＲＫ ");
-        assert!(filter.includes(Category::Appearance, &["GitHub Dark", "テーマ ダーク"]));
-        assert!(!filter.includes(Category::Appearance, &["GitHub Light", "テーマ ライト"]));
-        assert!(!filter.includes(Category::Files, &["GitHub Dark"]));
+        let filter = Filter::new(Category::Display, "　外観 ＧｉｔＨｕＢ　ｄＡＲＫ ");
+        assert!(filter.includes(Category::Theme, &["GitHub Dark", "テーマ ダーク"]));
+        assert!(!filter.includes(Category::Theme, &["GitHub Light", "テーマ ライト"]));
+        assert!(!filter.includes(Category::Display, &["GitHub Dark"]));
         assert!(
-            !Filter::new(Category::Files, "存在しない設定").includes(Category::Columns, &["名前"])
+            !Filter::new(Category::Interaction, "存在しない設定")
+                .includes(Category::Display, &["名前"])
         );
         assert!(
-            Filter::new(Category::Files, "幅 SIZE")
-                .includes(Category::Columns, &["サイズ", "幅 size"])
+            Filter::new(Category::Interaction, "幅 SIZE")
+                .includes(Category::Display, &["サイズ", "幅 size"])
+        );
+        assert!(
+            Filter::new(Category::Display, "項目の表示").includes(Category::Toolbar, &["戻る"])
         );
     }
 
     #[test]
     fn appearance_groups_include_system_and_all_presets_once() {
-        let filter = Filter::new(Category::Appearance, "");
+        let filter = Filter::new(Category::Theme, "");
         let themes = |kind| {
             filter
                 .themes(kind)
@@ -1360,7 +1499,7 @@ mod tests {
 
     #[test]
     fn theme_search_keeps_only_matching_groups() {
-        let filter = Filter::new(Category::Columns, "外観 ＧｉｔＨｕＢ ｄＡＲＫ");
+        let filter = Filter::new(Category::Display, "外観 ＧｉｔＨｕＢ ｄＡＲＫ");
         assert!(filter.themes(ThemeKind::System).next().is_none());
         assert!(filter.themes(ThemeKind::Light).next().is_none());
         let dark = filter.themes(ThemeKind::Dark).map(|(_, theme)| theme);
@@ -1372,17 +1511,18 @@ mod tests {
         fn styles(filter: &Filter) -> impl Iterator<Item = ContextMenuStyle> + '_ {
             filter.menu_styles().map(|(_, style, _)| style)
         }
-        let appearance = Filter::new(Category::Appearance, "");
+        let appearance = Filter::new(Category::Theme, "");
         assert_eq!(styles(&appearance).next(), None);
-        let all = Filter::new(Category::Appearance, "右クリック ＭＥＮＵ");
+        let all = Filter::new(Category::Theme, "右クリック ＭＥＮＵ");
         assert!(styles(&all).eq([
             ContextMenuStyle::Altove,
             ContextMenuStyle::WindowsClassic,
             ContextMenuStyle::AltoveWindows,
+            ContextMenuStyle::WindowsThemed,
         ]));
-        let windows = Filter::new(Category::Appearance, "コンテキストメニュー NATIVE");
+        let windows = Filter::new(Category::Theme, "コンテキストメニュー NATIVE");
         assert!(styles(&windows).eq([ContextMenuStyle::WindowsClassic]));
-        let combined = Filter::new(Category::Appearance, "右クリック 統合");
+        let combined = Filter::new(Category::Theme, "右クリック 統合");
         assert!(styles(&combined).eq([ContextMenuStyle::AltoveWindows]));
     }
 }

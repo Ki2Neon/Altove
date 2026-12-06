@@ -55,6 +55,7 @@ pub struct ThemedContent {
     pub branch: u64,
     pub title: Option<String>,
     pub rows: Vec<ThemedRow>,
+    pub omitted: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,6 +67,7 @@ pub struct ThemedRow {
     pub checked: bool,
     pub default_item: bool,
     pub equivalent: Option<MenuAction>,
+    pub canonical: Option<String>,
     pub bitmap: Option<MenuBitmap>,
 }
 
@@ -291,8 +293,15 @@ impl Session<'_> {
         let mut budget = BITMAP_BYTES;
         let mut rows = Vec::new();
         let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
+        let mut omitted = count > MAX_ITEMS;
+        let root = self.branches.is_empty();
+        let mut unrendered_keys = Vec::new();
         for position in 0..count.min(MAX_ITEMS) {
             let Some((row, node)) = self.row(menu, position, &mut budget) else {
+                omitted = true;
+                if root && let Some(key) = self.unrendered_command_key(menu, position) {
+                    unrendered_keys.push(key);
+                }
                 continue;
             };
             if row.kind == ThemedRowKind::Separator
@@ -309,6 +318,7 @@ impl Session<'_> {
             }
             rows.push(row);
         }
+        retain_root_keys(&mut rows, unrendered_keys, root && count <= MAX_ITEMS);
         if rows
             .last()
             .is_some_and(|row| row.kind == ThemedRowKind::Separator)
@@ -319,7 +329,18 @@ impl Session<'_> {
             branch: self.revision,
             title: self.branches.last().map(|branch| branch.title.clone()),
             rows,
+            omitted,
         }
+    }
+
+    fn unrendered_command_key(&self, menu: HMENU, position: u32) -> Option<String> {
+        let mut item = menu_item(MIIM_ID | MIIM_FTYPE | MIIM_SUBMENU);
+        unsafe { GetMenuItemInfoW(menu, position, true, &mut item) }.ok()?;
+        if (item.fType & MFT_SEPARATOR).0 != 0 || !item.hSubMenu.is_invalid() {
+            return None;
+        }
+        let ordinal = ordinal(item.wID, self.command_count)?;
+        normalize_key(command_verb(self.context, ordinal)?)
     }
 
     fn row(
@@ -353,12 +374,12 @@ impl Session<'_> {
             ThemedRowKind::Submenu(_) => Some(Node::Submenu(item.hSubMenu)),
             ThemedRowKind::Command(_) => ordinal(item.wID, self.command_count).map(Node::Command),
         };
-        let equivalent = match &node {
-            Some(Node::Command(ordinal)) => {
-                command_action(self.target, command_verb(self.context, *ordinal).as_deref())
-            }
+        let verb = match &node {
+            Some(Node::Command(ordinal)) => command_verb(self.context, *ordinal),
             _ => None,
         };
+        let equivalent = command_action(self.target, verb.as_deref());
+        let canonical = verb.and_then(normalize_key);
         let bitmap = copy_bitmap(item.hbmpItem, *budget);
         if let Some(bitmap) = &bitmap {
             *budget -= bitmap.bgra.len();
@@ -372,6 +393,7 @@ impl Session<'_> {
                 default_item: (item.fState & MFS_DEFAULT).0 != 0,
                 kind,
                 equivalent,
+                canonical,
                 bitmap,
             },
             node,
@@ -524,6 +546,32 @@ fn ordinal(id: u32, command_count: u32) -> Option<u32> {
         .filter(|ordinal| *ordinal < command_count)
 }
 
+fn normalize_key(verb: String) -> Option<String> {
+    (!verb.is_empty() && verb.trim() == verb && !verb.chars().any(char::is_control))
+        .then(|| verb.to_ascii_lowercase())
+}
+
+fn retain_root_keys(rows: &mut [ThemedRow], unrendered: Vec<String>, complete_root: bool) {
+    if !complete_root {
+        for row in rows {
+            row.canonical = None;
+        }
+        return;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for key in unrendered
+        .into_iter()
+        .chain(rows.iter().filter_map(|row| row.canonical.clone()))
+    {
+        *counts.entry(key).or_insert(0usize) += 1;
+    }
+    for row in rows {
+        if row.canonical.as_ref().is_some_and(|key| counts[key] != 1) {
+            row.canonical = None;
+        }
+    }
+}
+
 fn menu_item(mask: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_MASK) -> MENUITEMINFOW {
     MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
@@ -652,6 +700,33 @@ mod tests {
         },
         core::{HRESULT, implement},
     };
+
+    #[test]
+    fn canonical_keys_require_unambiguous_root_verbs() {
+        let mut rows = ["Copy", "COPY", "Open", "Properties", " "]
+            .into_iter()
+            .map(|verb| ThemedRow {
+                title: String::new(),
+                shortcut: None,
+                kind: ThemedRowKind::Command(0),
+                enabled: true,
+                checked: false,
+                default_item: false,
+                equivalent: None,
+                canonical: normalize_key(verb.to_owned()),
+                bitmap: None,
+            })
+            .collect::<Vec<_>>();
+        retain_root_keys(&mut rows, vec!["open".into()], true);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.canonical.as_deref())
+                .collect::<Vec<_>>(),
+            vec![None, None, None, Some("properties"), None]
+        );
+        retain_root_keys(&mut rows, Vec::new(), false);
+        assert!(rows.iter().all(|row| row.canonical.is_none()));
+    }
 
     #[test]
     fn themed_labels_keep_literal_ampersands_and_shortcut_text() {

@@ -1,11 +1,14 @@
 use gpui::{App, Context, Global, Pixels, Point, Window, point, px};
 use windows::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{ClientToScreen, ScreenToClient},
-    UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
+    UI::WindowsAndMessaging::{
+        GA_ROOT, GW_HWNDNEXT, GetAncestor, GetWindow, GetWindowRect, IsIconic, IsWindowVisible,
+        WindowFromPoint,
+    },
 };
 
-use super::{Explorer, TabDrag, owner_hwnd, views::CAPTION_BUTTONS_WIDTH};
+use super::{Explorer, TabDrag, owner_hwnd, window_chrome::TabRelease};
 
 struct TabDragState(Option<TabDrag>);
 
@@ -49,12 +52,11 @@ impl Explorer {
             y: (f32::from(position.y) * scale).round() as i32,
         };
         let owner = HWND(owner_hwnd(window) as *mut _);
-        if !unsafe { ClientToScreen(owner, &mut screen_position) }.as_bool() {
-            return;
-        }
+        let screen_position = unsafe { ClientToScreen(owner, &mut screen_position) }
+            .as_bool()
+            .then_some(screen_position);
         // GPUI captures the mouse, so the release reaches the source window.
-        let hit = unsafe { WindowFromPoint(screen_position) };
-        let target = unsafe { GetAncestor(hit, GA_ROOT) }.0 as isize;
+        let target = screen_position.map_or(0, |point| root_at(point).0 as isize);
         let viewport = window.viewport_size();
         if target == owner_hwnd(window)
             || (target == 0
@@ -68,31 +70,38 @@ impl Explorer {
         cx.stop_active_drag(window);
         // GPUI must return the source entity and window before the target can move a tab out of it.
         cx.defer(move |app| {
-            for candidate in app.windows() {
-                if candidate == source {
-                    continue;
-                }
-                let Some(candidate) = candidate.downcast::<Self>() else {
-                    continue;
-                };
-                let found = candidate.update(app, |this, window, cx| {
-                    if owner_hwnd(window) != target {
-                        return false;
-                    }
-                    this.complete_tab_drop(drag, screen_position, window, cx);
-                    true
-                });
-                if found.unwrap_or(false) {
-                    return;
-                }
+            if let Some(point) = screen_position
+                && drop_on_explorer(drag, target, point, app)
+            {
+                return;
             }
             if let Some(source) = source.downcast::<Self>() {
                 let _ = source.update(app, |this, window, cx| {
-                    if let Some(index) = this.find_tab(drag.tab) {
-                        this.move_tab_to_window(index, window, cx);
+                    if this.tabs.len() > 1
+                        && let Some(index) = this.find_tab(drag.tab)
+                    {
+                        this.detach_tab(index, screen_position, window, cx);
                     }
                 });
             }
+        });
+    }
+
+    pub(super) fn finish_sole_tab_move(
+        &mut self,
+        release: TabRelease,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.len() != 1 || self.current().id != release.tab || !self.can_transfer_tabs() {
+            return;
+        }
+        let drag = TabDrag {
+            window: window.window_handle(),
+            tab: release.tab,
+        };
+        cx.defer(move |app| {
+            drop_on_explorer(drag, release.target, release.position, app);
         });
     }
 
@@ -110,10 +119,10 @@ impl Explorer {
         let scale = window.scale_factor();
         let pointer = point(px(position.x as f32 / scale), px(position.y as f32 / scale));
         let strip = self.tab_strip.bounds();
-        if pointer.y < strip.top()
+        if pointer.x < strip.left()
+            || pointer.x >= strip.right()
+            || pointer.y < strip.top()
             || pointer.y >= strip.bottom()
-            || pointer.x < px(0.)
-            || pointer.x >= window.viewport_size().width - CAPTION_BUTTONS_WIDTH
         {
             return;
         }
@@ -148,5 +157,84 @@ impl Explorer {
         }
         forget_tab_drag(drag, cx);
         cx.stop_active_drag(window)
+    }
+}
+
+fn drop_on_explorer(drag: TabDrag, owner: isize, position: POINT, app: &mut App) -> bool {
+    if owner == 0 {
+        return false;
+    }
+    app.windows()
+        .into_iter()
+        .filter(|candidate| *candidate != drag.window)
+        .filter_map(|candidate| candidate.downcast::<Explorer>())
+        .any(|candidate| {
+            candidate
+                .update(app, |this, window, cx| {
+                    if owner_hwnd(window) != owner {
+                        return false;
+                    }
+                    this.complete_tab_drop(drag, position, window, cx);
+                    true
+                })
+                .unwrap_or(false)
+        })
+}
+
+fn root_at(position: POINT) -> HWND {
+    let hit = unsafe { WindowFromPoint(position) };
+    if hit.is_invalid() {
+        hit
+    } else {
+        unsafe { GetAncestor(hit, GA_ROOT) }
+    }
+}
+
+pub(super) fn window_at_tab_release(position: POINT, source: HWND) -> isize {
+    let hit = root_at(position);
+    if hit != source {
+        return hit.0 as isize;
+    }
+    // A moved window covers the pointer. Resolve the first visible window underneath it.
+    let mut candidate = source;
+    while let Ok(next) = unsafe { GetWindow(candidate, GW_HWNDNEXT) } {
+        if next.is_invalid() || next == candidate {
+            break;
+        }
+        candidate = next;
+        let mut bounds = RECT::default();
+        if unsafe { IsWindowVisible(candidate).as_bool() && !IsIconic(candidate).as_bool() }
+            && unsafe { GetWindowRect(candidate, &mut bounds) }.is_ok()
+            && contains(bounds, position)
+        {
+            return candidate.0 as isize;
+        }
+    }
+    0
+}
+
+fn contains(bounds: RECT, point: POINT) -> bool {
+    point.x >= bounds.left
+        && point.x < bounds.right
+        && point.y >= bounds.top
+        && point.y < bounds.bottom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_at_drop_uses_negative_coordinates_and_excludes_right_bottom_edges() {
+        let bounds = RECT {
+            left: -900,
+            top: -200,
+            right: -200,
+            bottom: 500,
+        };
+        assert!(contains(bounds, POINT { x: -900, y: -200 }));
+        assert!(contains(bounds, POINT { x: -201, y: 499 }));
+        assert!(!contains(bounds, POINT { x: -200, y: 499 }));
+        assert!(!contains(bounds, POINT { x: -201, y: 500 }));
     }
 }

@@ -30,7 +30,21 @@ const ASSET_LIMIT: usize = 16 * 1024 * 1024;
 pub(super) const TAB_ROW_HEIGHT: Pixels = px(45.);
 const TAB_HEIGHT: Pixels = px(36.);
 const CAPTION_BUTTON_WIDTH: f32 = 46.;
-pub(super) const CAPTION_BUTTONS_WIDTH: Pixels = px(CAPTION_BUTTON_WIDTH * 3.);
+const CAPTION_BUTTONS_WIDTH: Pixels = px(CAPTION_BUTTON_WIDTH * 3.);
+
+fn wheel_layout(layout: Layout, up: bool) -> Layout {
+    use Layout::*;
+    match (layout, up) {
+        (Content | Tiles, false) => Content,
+        (Content, true) | (Details, false) => Tiles,
+        (Tiles, true) | (List, false) => Details,
+        (Details, true) | (IconsSmall, false) => List,
+        (List, true) | (IconsMedium, false) => IconsSmall,
+        (IconsSmall, true) | (IconsLarge, false) => IconsMedium,
+        (IconsMedium, true) | (IconsExtraLarge, false) => IconsLarge,
+        (IconsLarge | IconsExtraLarge, true) => IconsExtraLarge,
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct AssetKey {
@@ -528,12 +542,14 @@ impl Explorer {
     fn tab_row(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let owner = window.window_handle();
         let native_chrome = window_chrome::is_installed(window);
+        let multiple_tabs = self.tabs.len() > 1;
+        let sole_tab = (!multiple_tabs && !self.modal_settings).then(|| self.current().id);
         let tabs = div()
             .when(native_chrome, |row| {
                 let scroll = self.tab_strip.clone();
                 let tab_count = self.tabs.len();
                 row.on_children_prepainted(move |bounds, window, _| {
-                    window_chrome::tab_controls(&bounds, &scroll, tab_count, window);
+                    window_chrome::tab_controls(&bounds, &scroll, tab_count, sole_tab, window);
                 })
             })
             .flex()
@@ -564,6 +580,9 @@ impl Explorer {
                         );
                         let drag_label = label.clone();
                         div()
+                            .when(sole_tab == Some(id) && native_chrome, |tab| {
+                                tab.on_children_prepainted(window_chrome::sole_tab_control)
+                            })
                             .id(("tab", id))
                             .flex()
                             .flex_shrink_0()
@@ -576,21 +595,31 @@ impl Explorer {
                             .border_color(color(if active { Role::Accent } else { Role::Border }))
                             .bg(color(if active { Role::Surface } else { Role::Panel }))
                             .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |this, _, window, cx| {
+                                    if let Some(index) = this.find_tab(id) {
+                                        this.close_tab(index, window, cx);
+                                    }
+                                }),
+                            )
+                            .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                     this.tab_menu(id, event.position, cx)
                                 }),
                             )
-                            .on_drag(
-                                TabDrag {
-                                    window: owner,
-                                    tab: id,
-                                },
-                                move |drag, _, _, app| {
-                                    super::tab_drop::remember_tab_drag(*drag, app);
-                                    app.new(|_| DragLabel(drag_label.clone()))
-                                },
-                            )
+                            .when(multiple_tabs, |tab| {
+                                tab.on_drag(
+                                    TabDrag {
+                                        window: owner,
+                                        tab: id,
+                                    },
+                                    move |drag, _, _, app| {
+                                        super::tab_drop::remember_tab_drag(*drag, app);
+                                        app.new(|_| DragLabel(drag_label.clone()))
+                                    },
+                                )
+                            })
                             .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| {
                                 let target = this.tab_insertion(window.mouse_position());
                                 this.receive_tab(*drag, target, window, cx)
@@ -1170,11 +1199,36 @@ impl Explorer {
                 this.select_row(index, modifiers.shift, modifiers.control, cx);
                 if !modifiers.shift
                     && !modifiers.control
-                    && (event.click_count() == 2 || this.settings.0.0.borrow().single_click)
+                    && this
+                        .settings
+                        .0
+                        .0
+                        .borrow()
+                        .open_click(directory)
+                        .accepts(event.click_count())
                 {
                     this.open_entry(index, window, cx);
                 }
             }))
+            .when(directory && allow_drag, |card| {
+                card.on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.current().pending.is_none()
+                            && this.current().location != Some(Location::RecycleBin)
+                            && this.is_visible_row(index)
+                            && let Some(location) = this
+                                .current()
+                                .displayed()
+                                .get(index)
+                                .and_then(Item::location)
+                        {
+                            cx.stop_propagation();
+                            this.add_background_tab(location, cx);
+                        }
+                    }),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1483,16 +1537,30 @@ impl Explorer {
             .on_mouse_down(MouseButton::Left, move |_, _, _| {
                 direct_wheel.cancel_animation();
             })
-            .on_scroll_wheel(move |event, window, app| {
-                wheel.handle(
-                    event,
-                    wheel_vertical.clone(),
-                    wheel_horizontal.clone(),
-                    view,
-                    window,
-                    app,
-                );
-            })
+            .on_scroll_wheel(cx.listener(
+                move |this, event: &gpui::ScrollWheelEvent, window, cx| {
+                    if event.modifiers.control && !event.modifiers.shift {
+                        let vertical = event.delta.pixel_delta(window.line_height()).y;
+                        if vertical != px(0.) {
+                            wheel.cancel_animation();
+                            this.apply_view(
+                                |view| view.layout = wheel_layout(view.layout, vertical > px(0.)),
+                                cx,
+                            );
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    wheel.handle(
+                        event,
+                        wheel_vertical.clone(),
+                        wheel_horizontal.clone(),
+                        view,
+                        window,
+                        cx,
+                    );
+                },
+            ))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1726,7 +1794,7 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        theme::update(window, self.settings.0.0.borrow().theme);
+        theme::set_active(self.resolved_theme(window));
         self.sync_caption(window);
         self.reset_selection_panes(cx);
         for image in self.assets.retired_images.drain(..) {
@@ -1863,7 +1931,7 @@ impl Render for Explorer {
                     }),
             )
             .when(self.popup.is_some(), |root| {
-                root.child(self.render_popup(cx))
+                root.child(self.render_popup(window, cx))
             })
             .when(self.modal_settings, |root| {
                 root.child(self.settings_panel(TAB_ROW_HEIGHT, cx))
@@ -2208,16 +2276,39 @@ mod tests {
 
     use gpui::{Overflow, Styled, UniformListScrollHandle};
 
-    use crate::prefs::GroupBy;
+    use crate::prefs::{GroupBy, Layout};
     use crate::presentation::ShellRow;
 
-    use super::{Items, Projection, file_list};
+    use super::{Items, Projection, file_list, wheel_layout};
 
     #[test]
     fn file_list_leaves_wheel_handling_to_the_files_region() {
         let mut list = file_list(1, 3, UniformListScrollHandle::new(), |_, _, _| Vec::new());
         assert_eq!(list.style().overflow.y, Some(Overflow::Hidden));
         assert_eq!(list.style().overflow.x, Some(Overflow::Hidden));
+    }
+
+    #[test]
+    fn control_wheel_switches_one_layout_and_clamps_at_both_ends() {
+        let layouts = [
+            Layout::Content,
+            Layout::Tiles,
+            Layout::Details,
+            Layout::List,
+            Layout::IconsSmall,
+            Layout::IconsMedium,
+            Layout::IconsLarge,
+            Layout::IconsExtraLarge,
+        ];
+        for adjacent in layouts.windows(2) {
+            assert_eq!(wheel_layout(adjacent[0], true), adjacent[1]);
+            assert_eq!(wheel_layout(adjacent[1], false), adjacent[0]);
+        }
+        assert_eq!(wheel_layout(Layout::Content, false), Layout::Content);
+        assert_eq!(
+            wheel_layout(Layout::IconsExtraLarge, true),
+            Layout::IconsExtraLarge
+        );
     }
 
     #[test]

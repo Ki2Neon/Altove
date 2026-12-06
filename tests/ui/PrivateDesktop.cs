@@ -180,8 +180,14 @@ public sealed class PrivateDesktop : IDisposable
     public IntPtr FindNativeMenu() =>
         Windows(includeChildProcesses: true).FirstOrDefault(window => HasClass(window, "#32768"));
 
+    public IntPtr FindThemedMenu(IntPtr owner)
+    {
+        RequireOwnedWindow(owner);
+        return Windows().FirstOrDefault(window => GetWindow(window, 4) == owner); // GW_OWNER
+    }
+
     public IReadOnlyList<IntPtr> ExplorerWindows() =>
-        Windows().Where(window => HasClass(window, "Zed::Window")).ToArray();
+        Windows().Where(window => HasClass(window, "Zed::Window") && GetWindow(window, 4) == IntPtr.Zero).ToArray();
 
     public string Title(IntPtr window)
     {
@@ -234,8 +240,38 @@ public sealed class PrivateDesktop : IDisposable
     public void ShiftClick(IntPtr window, int clientX, int clientY)
     {
         RequireClientPoint(window, clientX, clientY);
-        uint targetThread = GetWindowThreadProcessId(window, out _);
         int point = PackedPoint(clientX, clientY);
+        WithPrivateModifier(window, 0x10, 0xa0, () => // VK_SHIFT / VK_LSHIFT
+        {
+            Send(window, 0x0200, point, 4); // WM_MOUSEMOVE, MK_SHIFT
+            Send(window, 0x0201, point, 5); // WM_LBUTTONDOWN, MK_SHIFT | MK_LBUTTON
+            Send(window, 0x0202, point, 4); // WM_LBUTTONUP, MK_SHIFT
+        });
+    }
+
+    public void ControlWheel(IntPtr window, int clientX, int clientY, short delta)
+    {
+        RequireClientPoint(window, clientX, clientY);
+        int screenPoint = PackedScreenPoint(window, clientX, clientY);
+        WithPrivateModifier(window, 0x11, 0xa2, () => // VK_CONTROL / VK_LCONTROL
+        {
+            Send(window, 0x0200, PackedPoint(clientX, clientY), 8); // WM_MOUSEMOVE, MK_CONTROL
+            Send(window, 0x020a, screenPoint, unchecked((uint)(delta << 16)) | 8);
+        });
+    }
+
+    public void MiddleClick(IntPtr window, int clientX, int clientY)
+    {
+        RequireClientPoint(window, clientX, clientY);
+        int point = PackedPoint(clientX, clientY);
+        Post(window, 0x0200, 0, point);
+        Post(window, 0x0207, 0x10, point); // WM_MBUTTONDOWN, MK_MBUTTON
+        Post(window, 0x0208, 0, point);
+    }
+
+    private void WithPrivateModifier(IntPtr window, int genericKey, int leftKey, Action action)
+    {
+        uint targetThread = GetWindowThreadProcessId(window, out _);
         Exception failure = null;
         var worker = new Thread(() =>
         {
@@ -252,16 +288,14 @@ public sealed class PrivateDesktop : IDisposable
                 {
                     if (!GetKeyboardState(previous))
                         throw LastError("GetKeyboardState");
-                    var shifted = (byte[])previous.Clone();
-                    shifted[0x10] |= 0x80; // VK_SHIFT
-                    shifted[0xa0] |= 0x80; // VK_LSHIFT
-                    if (!SetKeyboardState(shifted))
+                    var modified = (byte[])previous.Clone();
+                    modified[genericKey] |= 0x80;
+                    modified[leftKey] |= 0x80;
+                    if (!SetKeyboardState(modified))
                         throw LastError("SetKeyboardState");
                     try
                     {
-                        Send(window, 0x0200, point, 4); // WM_MOUSEMOVE, MK_SHIFT
-                        Send(window, 0x0201, point, 5); // WM_LBUTTONDOWN, MK_SHIFT | MK_LBUTTON
-                        Send(window, 0x0202, point, 4); // WM_LBUTTONUP, MK_SHIFT
+                        action();
                     }
                     finally
                     {
@@ -280,9 +314,9 @@ public sealed class PrivateDesktop : IDisposable
         }) { IsBackground = true };
         worker.Start();
         if (!worker.Join(5000))
-            throw new TimeoutException("The private Shift click did not complete.");
+            throw new TimeoutException("The private modifier input did not complete.");
         if (failure != null)
-            throw new InvalidOperationException("The private Shift click failed.", failure);
+            throw new InvalidOperationException("The private modifier input failed.", failure);
     }
 
     public void MovePointer(IntPtr window, int clientX, int clientY)
@@ -296,23 +330,37 @@ public sealed class PrivateDesktop : IDisposable
         RequireClientPoint(window, fromX, fromY);
         if (toX is < short.MinValue or > short.MaxValue || toY is < short.MinValue or > short.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(toX));
+        Point screenOrigin = WithPhysicalCoordinates(() =>
+        {
+            var point = new Point();
+            if (!ClientToScreen(window, ref point))
+                throw LastError("ClientToScreen");
+            return point;
+        });
+        int CurrentPoint(int x, int y) => WithPhysicalCoordinates(() =>
+        {
+            var point = new Point { X = screenOrigin.X + x, Y = screenOrigin.Y + y };
+            if (!ScreenToClient(window, ref point))
+                throw LastError("ScreenToClient");
+            return PackedPoint(point.X, point.Y);
+        });
         int start = PackedPoint(fromX, fromY);
-        Post(window, 0x0200, 0, start);
-        Post(window, 0x0201, 1, start);
+        Send(window, 0x0200, start);
+        Send(window, 0x0201, start, 1);
         try
         {
             for (int step = 1; step <= 5; step++)
             {
                 int x = fromX + (toX - fromX) * step / 5;
                 int y = fromY + (toY - fromY) * step / 5;
-                Post(window, 0x0200, 1, PackedPoint(x, y));
+                Send(window, 0x0200, CurrentPoint(x, y), 1);
                 Thread.Sleep(35);
             }
             beforeRelease?.Invoke();
         }
         finally
         {
-            Post(window, 0x0202, 0, PackedPoint(toX, toY));
+            Send(window, 0x0202, CurrentPoint(toX, toY));
         }
     }
 
@@ -364,6 +412,29 @@ public sealed class PrivateDesktop : IDisposable
             return new WindowBounds(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
         });
     }
+
+    public (int X, int Y) ScreenCoordinates(IntPtr window, int clientX, int clientY)
+    {
+        RequireOwnedWindow(window);
+        return WithPhysicalCoordinates(() =>
+        {
+            var point = new Point { X = clientX, Y = clientY };
+            if (!ClientToScreen(window, ref point))
+                throw LastError("ClientToScreen");
+            return (point.X, point.Y);
+        });
+    }
+
+    public WindowBounds WorkAreaAt(int x, int y) => WithPhysicalCoordinates(() =>
+    {
+        const uint nearestMonitor = 2;
+        var monitor = MonitorFromPoint(new Point { X = x, Y = y }, nearestMonitor);
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref info))
+            throw LastError("GetMonitorInfoW");
+        return new WindowBounds(info.Work.Left, info.Work.Top,
+            info.Work.Right - info.Work.Left, info.Work.Bottom - info.Work.Top);
+    });
 
     public void DragRight(IntPtr window, int clientX, int clientY, int offsetX, int offsetY)
     {
@@ -449,6 +520,19 @@ public sealed class PrivateDesktop : IDisposable
         RequireOwnedWindow(window);
         foreach (char unit in text)
             Post(window, 0x0102, unit, 1); // WM_CHAR, one UTF-16 unit
+    }
+
+    public void BeginComposition(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        Post(window, 0x010d, 0, 0); // WM_IME_STARTCOMPOSITION
+    }
+
+    public void CancelComposition(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        Post(window, 0x010f, 0, 0); // WM_IME_COMPOSITION with no composition string
+        Post(window, 0x010e, 0, 0); // WM_IME_ENDCOMPOSITION
     }
 
     public void Key(IntPtr window, int vk)
@@ -688,6 +772,8 @@ public sealed class PrivateDesktop : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { internal int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo { internal int Size; internal Rect Monitor, Work; internal uint Flags; }
+    [StructLayout(LayoutKind.Sequential)]
     private struct SecurityAttributes
     {
         internal int Size;
@@ -759,6 +845,8 @@ public sealed class PrivateDesktop : IDisposable
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowTextW(IntPtr window, StringBuilder title, int max);
@@ -780,6 +868,12 @@ public sealed class PrivateDesktop : IDisposable
     private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool ClientToScreen(IntPtr window, ref Point point);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool ScreenToClient(IntPtr window, ref Point point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(Point point, uint flags);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool PostMessageW(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll", SetLastError = true)]

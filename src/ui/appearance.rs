@@ -77,12 +77,17 @@ fn column_key(column: Column) -> &'static str {
 
 impl Explorer {
     pub(super) fn choice_mode(&self, choice: &Choice) -> DisplayMode {
-        choice
+        let mode = choice
             .control
             .display_key()
             .map_or(DisplayMode::Both, |key| {
                 self.settings.0.0.borrow().appearance.item_mode(&key)
-            })
+            });
+        if choice.force_visible && mode == DisplayMode::Hidden {
+            DisplayMode::Both
+        } else {
+            mode
+        }
     }
 
     pub(super) fn menu_display_items(&self) -> Vec<(String, String)> {

@@ -28,6 +28,7 @@ use gpui::{
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowOptions, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::Foundation::{POINT, RECT};
 
 use crate::{
     browser::{self, Browser, Entry, ListingOptions, RequestKey},
@@ -38,7 +39,7 @@ use crate::{
     search::{self, Search},
     shell::{self, Shell},
 };
-use controls::{MenuFallback, Popup, SettingsPanel};
+use controls::{MenuEditor, MenuFallback, Popup, SettingsPanel};
 use model::{Item, ItemId, Items, Location};
 use navigation::NavigationPanel;
 use views::{AssetCache, Panes};
@@ -199,7 +200,7 @@ fn open_startup_window(
             });
         (location, fallback_to_home)
     };
-    let handle = open_window(location, home, settings, None, app)?;
+    let handle = open_window(location, home, settings, None, None, app)?;
     if fallback_to_home {
         let _ = handle.update(app, |this, _, _| this.fallback_to_home = true);
     }
@@ -212,6 +213,7 @@ fn open_window(
     home: PathBuf,
     settings: Settings,
     adopted: Option<TabTransfer>,
+    placement: Option<RECT>,
     app: &mut App,
 ) -> gpui::Result<WindowHandle<Explorer>> {
     let ordinal = if let Some(sequence) = app.try_global::<WindowSequence>() {
@@ -234,8 +236,14 @@ fn open_window(
             ..Default::default()
         },
         move |window, app| {
-            window_chrome::install(window, settings.clone());
-            app.new(|cx| Explorer::new(location, home, settings, adopted, ordinal, window, cx))
+            if let Some(bounds) = placement {
+                window_chrome::place_new_window(window, bounds);
+            }
+            let tab_releases = window_chrome::install(window, settings.clone());
+            app.new(|cx| {
+                Explorer::receive(tab_releases, Explorer::finish_sole_tab_move, window, cx);
+                Explorer::new(location, home, settings, adopted, ordinal, window, cx)
+            })
         },
     )
 }
@@ -496,6 +504,7 @@ pub struct Explorer {
     editor: Option<NameEdit>,
     list_focus: FocusHandle,
     settings_panel: SettingsPanel,
+    menu_editor: MenuEditor,
     browser: Browser,
     search: Search,
     shell: Shell,
@@ -554,6 +563,10 @@ impl Explorer {
             if !window.is_window_active() {
                 this.completion.invalidate();
                 this.finish_item_mode_paint();
+                this.cancel_tab_drag(window, cx);
+                if this.popup.is_some() {
+                    this.dismiss_menu();
+                }
                 cx.notify();
             }
         })
@@ -604,6 +617,7 @@ impl Explorer {
             editor: None,
             list_focus: cx.focus_handle(),
             settings_panel,
+            menu_editor: MenuEditor::default(),
             browser,
             search,
             shell,
@@ -1746,9 +1760,17 @@ impl Explorer {
         &mut self,
         location: Location,
         tab: Option<TabTransfer>,
+        placement: Option<RECT>,
         cx: &mut Context<Self>,
     ) -> bool {
-        match open_window(location, self.home.clone(), self.settings.clone(), tab, cx) {
+        match open_window(
+            location,
+            self.home.clone(),
+            self.settings.clone(),
+            tab,
+            placement,
+            cx,
+        ) {
             Ok(_) => true,
             Err(error) => {
                 self.status = Some(format!("新しいウィンドウを開けません · {error}"));
@@ -1759,10 +1781,21 @@ impl Explorer {
     }
 
     fn add_tab(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.append_tab();
+        self.switch_to(index, window, cx);
+        self.visit_location(location, cx);
+    }
+
+    fn add_background_tab(&mut self, location: Location, cx: &mut Context<Self>) {
+        let index = self.append_tab();
+        self.navigate_to(index, location, Navigation::Visit, cx);
+    }
+
+    fn append_tab(&mut self) -> usize {
+        let index = self.tabs.len();
         self.tabs.push(Tab::new(self.next_view));
         self.next_view += 1;
-        self.switch_to(self.tabs.len() - 1, window, cx);
-        self.visit_location(location, cx);
+        index
     }
 
     fn duplicate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1772,12 +1805,23 @@ impl Explorer {
     }
 
     fn move_tab_to_window(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.detach_tab(index, None, window, cx);
+    }
+
+    fn detach_tab(
+        &mut self,
+        index: usize,
+        drop: Option<POINT>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_transfer_tabs() {
             return;
         }
         if let Some(tab) = self.tabs.get(index).map(Tab::transfer) {
             let location = tab.destination.clone();
-            if self.spawn_window(location, Some(tab), cx) {
+            let placement = window_chrome::new_window_bounds(window, drop);
+            if self.spawn_window(location, Some(tab), placement, cx) {
                 self.close_tab(index, window, cx);
             }
         }
@@ -2082,7 +2126,8 @@ impl Explorer {
             }
             NewTab => self.add_tab(self.current_location(), window, cx),
             NewWindow => {
-                self.spawn_window(self.current_location(), None, cx);
+                let placement = window_chrome::new_window_bounds(window, None);
+                self.spawn_window(self.current_location(), None, placement, cx);
             }
             MergeWindows => self.merge_windows(window, cx),
             CloseTab => self.close_tab(self.active, window, cx),
@@ -2234,6 +2279,16 @@ impl Explorer {
             }
         }
         cx.notify();
+    }
+
+    fn close_other_tabs(&mut self, keep: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.find_tab(keep) else {
+            return;
+        };
+        self.switch_to(index, window, cx);
+        for other in (0..self.tabs.len()).rev().filter(|other| *other != index) {
+            self.close_tab(other, window, cx);
+        }
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

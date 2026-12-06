@@ -20,9 +20,10 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 ## ケース
 
 - `ContextMenu` は Dracula 配色で右クリックし、Altove メニューの背景・項目・アイコンが描画され、Esc で閉じることを確認する。
-- `ThemeGroups` は設定でライトとダークが別の領域に並び、テーマ選択で設定画面の配色が切り替わることを確認する。
+- `ContextMenuLayout` は保存済みの並び順と項目・区切り線の非表示を読み込み、一覧ウィンドウの外に表示されたメニューをクリックして操作できることを検証する。
+- `ThemeGroups` はライトとダークを別の領域で表示し、検索からプリセットを適用できることを確認する。カスタムテーマの試写、保存、再編集、削除時にシステム配色へ戻る操作も検証する。
 - `NativeMenu` は Windows が生成するクラシックメニューのウィンドウとその描画を検証する。選択した項目の実行はこのケースの対象外。
-- `ThemedWindowsMenu` は「Altove＋Windows」で Shell 項目を取得し、Dracula 配色のメニューを描画して閉じることを検証する。
+- `ThemedWindowsMenu` は「Altove＋Windows」と「Windows（テーマに連動）」で Shell 項目を取得し、所有ウィンドウの外まで Dracula 配色で描画して Esc で閉じることを検証する。
 - `WorkspaceLayout` はナビと一覧、一覧と右ペイン、詳細とプレビューの境界をドラッグし、描画位置と保存された寸法を検証する。
 - `ColumnInsertion` は詳細列を先頭にドラッグし、挿入線の描画と並べ替えの保存を検証する。
 - `QuickAccess` は入れ子のショートカットの表示、グループの開閉、フォルダー移動を検証する。
@@ -32,6 +33,8 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `WindowDrag` はタブ行の空白の判定、右ドラッグの既定値と有効時の移動、最大化からの復元、通常の右クリックメニューを検証する。
 - `FolderSizes` は空フォルダーと配下にファイルがあるフォルダーのサイズ表示を確認し、下位フォルダー内のファイル追加・容量変更・フォルダー間の移動・削除が自動で反映されることを検証する。
 - `ItemDisplayModes` は「項目の表示」で左ドラッグを始めた表示方法が複数行に適用されること、ボタンを離すと適用が止まること、Shift＋クリックの逆順の範囲適用が保存されることを検証する。
+- `JapaneseInput` は IME の開始・キャンセルメッセージでアドレス欄の選択が残り、日本語と絵文字を含むフォルダー名を UTF-16 の文字メッセージで入力できることを検証する。
+- `ExplorerMouse` は単独タブのドラッグによるウィンドウ移動、複数タブのドラッグ中のクイックアクセス行の位置、切り離し先の画面座標、Ctrl＋ホイールの表示切替、フォルダーとタブの中クリック、フォルダーのシングルクリックを検証する。
 
 ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。このビルドでは、テストランナーが指定した非入力デスクトップ上でのみ最前面チェックを省き、Windows のメニューを実際に描画する。通常の Release の最前面制御は、このケースでは未検証。`-Binary` と `NativeMenu` を併用するなら、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
 

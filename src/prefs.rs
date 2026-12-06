@@ -10,15 +10,19 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use windows::{
-    Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
-    core::PCWSTR,
+    Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION},
+        Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+    },
+    core::{HRESULT, PCWSTR},
 };
 
-use crate::theme::Theme;
+use crate::theme::{CustomPalette, CustomTheme, ThemeChoice};
 
 mod navigation;
 pub(crate) use navigation::{KnownLocation, QuickAccess, Shortcut, ShortcutDrop, ShortcutKind};
@@ -36,15 +40,38 @@ pub enum Startup {
     Last,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenClick {
+    Single,
+    #[default]
+    #[serde(other)]
+    Double,
+}
+
+impl OpenClick {
+    pub fn accepts(self, count: usize) -> bool {
+        count
+            == match self {
+                Self::Single => 1,
+                Self::Double => 2,
+            }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextMenuStyle {
     WindowsClassic,
     AltoveWindows,
+    WindowsThemed,
     #[default]
     #[serde(other)]
     Altove,
 }
+
+#[path = "prefs/context_layouts.rs"]
+pub(crate) mod context_layouts;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -287,7 +314,28 @@ impl Appearance {
     }
 
     pub fn item_mode(&self, key: &str) -> DisplayMode {
-        self.items.get(key).copied().unwrap_or_default()
+        self.items
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| Self::default_item_mode(key))
+    }
+
+    pub fn default_item_mode(key: &str) -> DisplayMode {
+        if key == "toolbar:choose-folder" {
+            DisplayMode::Hidden
+        } else if key.starts_with("toolbar:") {
+            DisplayMode::IconOnly
+        } else {
+            DisplayMode::Both
+        }
+    }
+
+    pub fn set_item_mode(&mut self, key: &str, mode: DisplayMode) {
+        if mode == Self::default_item_mode(key) {
+            self.items.remove(key);
+        } else {
+            self.items.insert(key.to_owned(), mode);
+        }
     }
 }
 
@@ -295,13 +343,26 @@ impl Appearance {
 #[serde(default)]
 pub struct Preferences {
     #[serde(deserialize_with = "read_theme")]
-    pub theme: Theme,
+    pub(crate) theme: ThemeChoice,
+    #[serde(
+        default,
+        deserialize_with = "read_custom_themes",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) custom_themes: Vec<CustomTheme>,
+    next_custom_theme_id: u64,
     pub appearance: Appearance,
     pub context_menu: ContextMenuStyle,
+    pub context_layouts: context_layouts::ContextLayouts,
     pub startup: Startup,
     pub last_folder: Option<StoredPath>,
     pub default_view: ViewPrefs,
-    pub single_click: bool,
+    #[serde(rename = "single_click", skip_serializing)]
+    legacy_single_click: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_open_click: Option<OpenClick>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_open_click: Option<OpenClick>,
     pub checkboxes: bool,
     pub right_drag_window: bool,
     pub show_extensions: bool,
@@ -319,21 +380,46 @@ pub struct Preferences {
     folder_views: Vec<FolderView>,
 }
 
-fn read_theme<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Theme, D::Error> {
+fn read_theme<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<ThemeChoice, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+fn read_custom_themes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<CustomTheme>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(entries) = value else {
+        return Ok(Vec::new());
+    };
+    let mut seen = std::collections::HashSet::new();
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<CustomTheme>(entry).ok())
+        .filter(|entry| {
+            entry.id > 0
+                && !entry.name.trim().is_empty()
+                && entry.palette.is_valid()
+                && seen.insert(entry.id)
+        })
+        .collect())
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            theme: Theme::System,
+            theme: ThemeChoice::default(),
+            custom_themes: Vec::new(),
+            next_custom_theme_id: 1,
             appearance: Appearance::default(),
             context_menu: ContextMenuStyle::Altove,
+            context_layouts: context_layouts::ContextLayouts::default(),
             startup: Startup::Home,
             last_folder: None,
             default_view: ViewPrefs::default(),
-            single_click: false,
+            legacy_single_click: false,
+            file_open_click: None,
+            folder_open_click: None,
             checkboxes: false,
             right_drag_window: false,
             show_extensions: false,
@@ -352,6 +438,63 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub fn open_click(&self, directory: bool) -> OpenClick {
+        let option = if directory {
+            self.folder_open_click
+        } else {
+            self.file_open_click
+        };
+        option.unwrap_or(if self.legacy_single_click {
+            OpenClick::Single
+        } else {
+            OpenClick::Double
+        })
+    }
+
+    pub fn set_open_click(&mut self, directory: bool, mode: OpenClick) {
+        if directory {
+            self.folder_open_click = Some(mode);
+        } else {
+            self.file_open_click = Some(mode);
+        }
+    }
+
+    fn normalize_open_clicks(&mut self) {
+        self.file_open_click = Some(self.open_click(false));
+        self.folder_open_click = Some(self.open_click(true));
+        self.legacy_single_click = false;
+    }
+
+    fn normalize_custom_themes(&mut self) {
+        if let ThemeChoice::Custom { custom } = self.theme
+            && !self.custom_themes.iter().any(|theme| theme.id == custom)
+        {
+            self.theme = ThemeChoice::default();
+        }
+        let next = self
+            .custom_themes
+            .iter()
+            .map(|theme| theme.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.next_custom_theme_id = next.max(self.next_custom_theme_id);
+    }
+
+    pub(crate) fn new_custom_theme(&mut self, name: String, palette: CustomPalette) -> Option<u64> {
+        let id = self.next_custom_theme_id;
+        self.next_custom_theme_id = id.checked_add(1)?;
+        self.custom_themes.push(CustomTheme { id, name, palette });
+        Some(id)
+    }
+
+    pub(crate) fn remove_custom_theme(&mut self, id: u64) {
+        self.custom_themes.retain(|theme| theme.id != id);
+        if self.theme == (ThemeChoice::Custom { custom: id }) {
+            self.theme = ThemeChoice::default();
+        }
+    }
+
     pub fn view(&self, path: &Path) -> &ViewPrefs {
         let path = StoredPath::from_path(path);
         self.folder_views
@@ -508,6 +651,8 @@ fn read(path: &Path) -> Preferences {
         return Preferences::default();
     };
     preferences.appearance.normalize_font();
+    preferences.normalize_open_clicks();
+    preferences.normalize_custom_themes();
     preferences.default_view.normalize();
     preferences.normalize_quick_access();
     for folder in &mut preferences.folder_views {
@@ -569,15 +714,7 @@ fn write(path: &Path, preferences: Preferences) -> io::Result<()> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        // Both paths are NUL-terminated and the temporary file is in the destination directory.
-        unsafe {
-            MoveFileExW(
-                PCWSTR(source.as_ptr()),
-                PCWSTR(destination.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        }
-        .map_err(io::Error::other)
+        replace_settings(&source, &destination).map_err(io::Error::other)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
@@ -585,9 +722,39 @@ fn write(path: &Path, preferences: Preferences) -> io::Result<()> {
     result
 }
 
+fn replace_settings(source: &[u16], destination: &[u16]) -> windows::core::Result<()> {
+    let mut delays = [10, 20, 40, 80].into_iter();
+    let retryable = [
+        ERROR_ACCESS_DENIED,
+        ERROR_SHARING_VIOLATION,
+        ERROR_LOCK_VIOLATION,
+    ]
+    .map(|code| HRESULT::from_win32(code.0));
+    loop {
+        // Both paths are NUL-terminated and the temporary file is in the destination directory.
+        let result = unsafe {
+            MoveFileExW(
+                PCWSTR(source.as_ptr()),
+                PCWSTR(destination.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        match result {
+            Err(error) if retryable.contains(&error.code()) => {
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
     use std::ffi::OsString;
 
     #[test]
@@ -647,7 +814,60 @@ mod tests {
             serde_json::from_str(r#"{"version":1,"single_click":true}"#).unwrap();
         assert!(!Preferences::default().right_drag_window);
         assert!(!settings.preferences.right_drag_window);
-        assert!(settings.preferences.single_click);
+        assert_eq!(settings.preferences.open_click(false), OpenClick::Single);
+        assert_eq!(settings.preferences.open_click(true), OpenClick::Single);
+    }
+
+    #[test]
+    fn open_click_modes_migrate_and_persist_independently() {
+        assert_eq!(Preferences::default().open_click(false), OpenClick::Double);
+        assert_eq!(Preferences::default().open_click(true), OpenClick::Double);
+        let mut settings: SettingsFile = serde_json::from_str(
+            r#"{"version":1,"single_click":true,"folder_open_click":"double"}"#,
+        )
+        .unwrap();
+        settings.preferences.normalize_open_clicks();
+        assert_eq!(settings.preferences.open_click(false), OpenClick::Single);
+        assert_eq!(settings.preferences.open_click(true), OpenClick::Double);
+        settings
+            .preferences
+            .set_open_click(false, OpenClick::Double);
+        settings.preferences.set_open_click(true, OpenClick::Single);
+        let saved = serde_json::to_value(settings).unwrap();
+        assert!(saved.get("single_click").is_none());
+        let reopened: SettingsFile = serde_json::from_value(saved).unwrap();
+        for (directory, mode) in [(false, OpenClick::Double), (true, OpenClick::Single)] {
+            assert_eq!(reopened.preferences.open_click(directory), mode);
+            assert_eq!(
+                (0..=3)
+                    .filter(|&count| mode.accepts(count))
+                    .collect::<Vec<_>>(),
+                [if directory { 1 } else { 2 }]
+            );
+        }
+    }
+
+    #[test]
+    fn toolbar_defaults_allow_explicit_icon_and_text() {
+        let mut appearance = Appearance::default();
+        assert_eq!(appearance.item_mode("toolbar:back"), DisplayMode::IconOnly);
+        assert_eq!(
+            appearance.item_mode("toolbar:choose-folder"),
+            DisplayMode::Hidden
+        );
+        assert_eq!(appearance.item_mode("menu:open"), DisplayMode::Both);
+        for key in ["toolbar:back", "toolbar:choose-folder"] {
+            appearance.set_item_mode(key, DisplayMode::Both);
+        }
+        let saved = serde_json::to_value(appearance).unwrap();
+        let mut appearance: Appearance = serde_json::from_value(saved).unwrap();
+        assert_eq!(appearance.item_mode("toolbar:back"), DisplayMode::Both);
+        assert_eq!(
+            appearance.item_mode("toolbar:choose-folder"),
+            DisplayMode::Both
+        );
+        appearance.set_item_mode("toolbar:back", DisplayMode::IconOnly);
+        assert!(!appearance.items.contains_key("toolbar:back"));
     }
 
     #[test]
@@ -669,6 +889,10 @@ mod tests {
                 r#"{"version":1,"context_menu":"altove_windows","show_hidden":true}"#,
                 ContextMenuStyle::AltoveWindows,
             ),
+            (
+                r#"{"version":1,"context_menu":"windows_themed","show_hidden":true}"#,
+                ContextMenuStyle::WindowsThemed,
+            ),
         ] {
             let settings: SettingsFile = serde_json::from_str(json).unwrap();
             assert_eq!(settings.preferences.context_menu, expected);
@@ -688,7 +912,7 @@ mod tests {
         ] {
             let settings: SettingsFile = serde_json::from_str(json).unwrap();
             assert_eq!(settings.version, VERSION);
-            assert_eq!(settings.preferences.theme, Theme::System);
+            assert_eq!(settings.preferences.theme, ThemeChoice::default());
             assert_eq!(settings.preferences.startup, Startup::ThisPc);
             assert!(settings.preferences.show_hidden);
         }
@@ -698,10 +922,47 @@ mod tests {
     fn every_theme_has_a_distinct_persisted_value() {
         let mut seen = std::collections::HashSet::new();
         for theme in Theme::ALL {
-            let json = serde_json::to_string(&theme).unwrap();
-            assert_eq!(serde_json::from_str::<Theme>(&json).unwrap(), theme);
+            let choice = ThemeChoice::Preset(theme);
+            let json = serde_json::to_string(&choice).unwrap();
+            assert_eq!(serde_json::from_str::<ThemeChoice>(&json).unwrap(), choice);
+            assert_eq!(serde_json::to_string(&theme).unwrap(), json);
             assert!(seen.insert(json));
         }
+    }
+
+    #[test]
+    fn custom_themes_round_trip_and_missing_selected_ids_use_system() {
+        let mut prefs = Preferences::default();
+        let mut palette = CustomPalette::from_preset(Theme::Dark, false);
+        palette.set_color(crate::theme::Role::SelectionText, 0xff_00_cc);
+        let id = prefs.new_custom_theme("夜".into(), palette).unwrap();
+        prefs.theme = ThemeChoice::Custom { custom: id };
+        prefs.show_hidden = true;
+        let mut saved = serde_json::to_value(prefs).unwrap();
+        assert_eq!(saved["theme"], serde_json::json!({"custom": id}));
+        let mut invalid = saved["custom_themes"][0].clone();
+        invalid["palette"]["selection_text"] = 0x0100_0000u32.into();
+        saved["custom_themes"].as_array_mut().unwrap().push(invalid);
+        let mut reopened: Preferences = serde_json::from_value(saved.clone()).unwrap();
+        reopened.normalize_custom_themes();
+        assert!(reopened.show_hidden);
+        assert_eq!(reopened.theme, ThemeChoice::Custom { custom: id });
+        assert_eq!(
+            reopened.custom_themes,
+            [CustomTheme {
+                id,
+                name: "夜".into(),
+                palette
+            }]
+        );
+        reopened.remove_custom_theme(id);
+        assert_eq!(reopened.theme, ThemeChoice::default());
+        assert!(reopened.new_custom_theme("次".into(), palette).unwrap() > id);
+        saved["custom_themes"] = serde_json::Value::Null;
+        let mut missing: Preferences = serde_json::from_value(saved).unwrap();
+        missing.normalize_custom_themes();
+        assert_eq!(missing.theme, ThemeChoice::default());
+        assert!(missing.show_hidden);
     }
 
     #[test]
@@ -726,13 +987,13 @@ mod tests {
         let store = PrefsStore::for_path(Some(path.clone()));
         store.save(&preferences);
         preferences.startup = Startup::ThisPc;
-        preferences.theme = Theme::Dracula;
+        preferences.theme = ThemeChoice::Preset(Theme::Dracula);
         preferences.right_drag_window = true;
         store.save(&preferences);
         drop(store);
         let reopened = read(&path);
         assert_eq!(reopened.startup, Startup::ThisPc);
-        assert_eq!(reopened.theme, Theme::Dracula);
+        assert_eq!(reopened.theme, ThemeChoice::Preset(Theme::Dracula));
         assert!(reopened.right_drag_window);
         assert!(matches!(
             &reopened.quick_access().entries.last().unwrap().kind,
@@ -742,6 +1003,48 @@ mod tests {
         assert_eq!(reopened.view(&folder).layout, Layout::Tiles);
         fs::write(&path, b"not settings").unwrap();
         assert_eq!(read(&path).startup, Startup::Home);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn settings_replace_retries_when_a_reader_briefly_holds_the_file() {
+        use std::{os::windows::fs::OpenOptionsExt, time::Instant};
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let root = env::temp_dir().join(format!(
+            "altove-prefs-retry-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed),
+        ));
+        let path = root.join("settings.json");
+        write(&path, Preferences::default()).unwrap();
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path)
+            .unwrap();
+        thread::scope(|scope| {
+            let save = scope.spawn(|| {
+                write(
+                    &path,
+                    Preferences {
+                        startup: Startup::ThisPc,
+                        ..Preferences::default()
+                    },
+                )
+            });
+            let started = Instant::now();
+            while fs::read_dir(&root).unwrap().count() < 2
+                && started.elapsed() < Duration::from_secs(2)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(20));
+            drop(reader);
+            save.join().unwrap().unwrap();
+        });
+        assert_eq!(read(&path).startup, Startup::ThisPc);
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
     }

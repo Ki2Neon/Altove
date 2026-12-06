@@ -2,9 +2,9 @@
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Run')]
-    [ValidateSet('ContextMenu', 'ThemeGroups', 'NativeMenu', 'ThemedWindowsMenu',
+    [ValidateSet('ContextMenu', 'ContextMenuLayout', 'ThemeGroups', 'NativeMenu', 'ThemedWindowsMenu',
         'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', 'TitleBar',
-        'QuickAccessMenu', 'WindowDrag', 'FolderSizes', 'ItemDisplayModes', IgnoreCase = $false)]
+        'QuickAccessMenu', 'WindowDrag', 'FolderSizes', 'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -28,6 +28,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($List) {
     'ContextMenu   Dracula で右クリックメニュー・アイコン・閉じた後の描画を検証'
+    'ContextMenuLayout   右クリック項目の並べ替え・非表示・ウィンドウ外からの操作を検証'
     'ThemeGroups   テーマのライト・ダーク分類と配色変更後の描画を検証'
     'NativeMenu    Windows クラシックメニューを非表示デスクトップで描画して検証'
     'ThemedWindowsMenu   Altove＋Windows の取得とテーマ描画を検証'
@@ -40,6 +41,8 @@ if ($List) {
     'WindowDrag          右ドラッグの既定値・ウィンドウの移動・通常の右クリックを検証'
     'FolderSizes         フォルダーのサイズ表示と配下変更時の自動更新を検証'
     'ItemDisplayModes    項目の表示のドラッグ適用・Shift 範囲適用を検証'
+    'JapaneseInput       IME キャンセル境界と日本語・サロゲートペアの入力を検証'
+    'ExplorerMouse      Ctrl ホイール、中クリック、フォルダーのシングルクリックを検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }
