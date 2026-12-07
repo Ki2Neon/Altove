@@ -36,6 +36,33 @@ public static class VisualCapture
 
     private static VisualFrame CaptureClient(IntPtr window, int width, int height)
     {
+        var frame = CaptureBitmap(width, height, dc =>
+        {
+            if (!PrintWindow(window, dc, ClientAndFullContent))
+                throw Win32Error(nameof(PrintWindow));
+        });
+        if (frame.CountColor(0, 0, width, height, frame.Pixel(0, 0)) == width * height)
+            throw new InvalidOperationException("PrintWindow returned a uniform image; the composed window is unavailable.");
+        return frame;
+    }
+
+    public static VisualFrame CaptureExecutableIcon(string executable)
+    {
+        if (ExtractIconExW(executable, 0, out IntPtr icon, IntPtr.Zero, 1) != 1 || icon == IntPtr.Zero)
+            throw new InvalidOperationException("The executable contains no application icon.");
+        try { return CaptureIcon(icon, 32); }
+        finally { DestroyIcon(icon); }
+    }
+
+    public static VisualFrame CaptureIcon(IntPtr icon, int side) =>
+        CaptureBitmap(side, side, dc =>
+        {
+            if (!DrawIconEx(dc, 0, 0, icon, side, side, 0, IntPtr.Zero, 3))
+                throw Win32Error(nameof(DrawIconEx));
+        });
+
+    private static VisualFrame CaptureBitmap(int width, int height, Action<IntPtr> draw)
+    {
         byte[] pixels = new byte[checked(width * height * 4)];
         var header = new DibHeader
         {
@@ -61,16 +88,10 @@ public static class VisualCapture
                 throw Win32Error(nameof(SelectObject));
             previous = selected;
 
-            if (!PrintWindow(window, dc, ClientAndFullContent))
-                throw Win32Error(nameof(PrintWindow));
+            draw(dc);
             GdiFlush();
             Marshal.Copy(data, pixels, 0, pixels.Length);
-
-            var frame = new VisualFrame(width, height, pixels);
-            if (frame.CountColor(0, 0, width, height, frame.Pixel(0, 0)) == width * height)
-                throw new InvalidOperationException("PrintWindow returned a uniform image; the composed window is unavailable.");
-
-            return frame;
+            return new VisualFrame(width, height, pixels);
         }
         finally
         {
@@ -106,6 +127,13 @@ public static class VisualCapture
     private static extern bool GetClientRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon, int width, int height,
+        uint step, IntPtr background, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr icon);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint ExtractIconExW(string file, int index, out IntPtr large, IntPtr small, uint count);
     [DllImport("gdi32.dll", SetLastError = true)]
     private static extern IntPtr CreateCompatibleDC(IntPtr dc);
     [DllImport("gdi32.dll", SetLastError = true)]

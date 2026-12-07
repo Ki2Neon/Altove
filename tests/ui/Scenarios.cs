@@ -122,6 +122,9 @@ namespace Altove.UiTests
                 case "AddressClickMode":
                     AddressClickMode(executable, artifactDirectory);
                     break;
+                case "AppIcon":
+                    AppIcon(executable, artifactDirectory);
+                    break;
                 case "LoadingProgress":
                     LoadingProgress(executable, artifactDirectory);
                     break;
@@ -723,6 +726,162 @@ namespace Altove.UiTests
             if (desktop.WaitForWindow("address-click-root") != owner)
                 throw new InvalidOperationException("Ctrl+L did not replace the entire path in end-caret mode.");
             RequireCleanExit(desktop);
+        }
+
+        private static void AppIcon(string executable, string artifacts)
+        {
+            const int fill = 0x27d34d;
+            const int outline = 0xf05a28;
+            const string rootName = "app-icon-root";
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, rootName)).FullName;
+
+            bool HasColors(VisualFrame frame, int interior, int edge, int tolerance = 8) =>
+                frame.CountColor(0, 0, frame.Width, frame.Height, interior, tolerance) >= 8
+                && frame.CountColor(0, 0, frame.Width, frame.Height, edge, tolerance) >= 3;
+
+            VisualFrame embedded = VisualCapture.CaptureExecutableIcon(executable);
+            embedded.Save(Path.Combine(artifacts, "executable-icon.png"));
+            if (!HasColors(embedded, 0x126e70, 0x183036))
+                throw new InvalidOperationException("The executable icon did not use the default Material folder colors.");
+
+            void WindowIcon(PrivateDesktop desktop, IntPtr window, string name, int interior, int edge)
+            {
+                WaitForState(() =>
+                {
+                    try
+                    {
+                        VisualFrame frame = desktop.CaptureWindowIcon(window, large: true);
+                        if (!HasColors(frame, interior, edge))
+                            return false;
+                        frame.Save(Path.Combine(artifacts, name + ".png"));
+                        return true;
+                    }
+                    catch (InvalidOperationException) { return false; }
+                    catch (System.ComponentModel.Win32Exception) { return false; }
+                }, $"The large window icon did not draw both expected colors ({name}).");
+                VisualFrame small = desktop.CaptureWindowIcon(window, large: false);
+                if (!HasColors(small, interior, edge, 44))
+                    throw new InvalidOperationException($"The small window icon did not draw both colors ({name}).");
+                small.Save(Path.Combine(artifacts, name + "-small.png"));
+            }
+
+            string savedSettings;
+            using (var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings))
+            {
+                IntPtr owner = desktop.WaitForWindow(rootName);
+                WindowIcon(desktop, owner, "window-default", DraculaAccent, DraculaInk);
+                desktop.Chord(owner, ConsoleModifiers.Control, 'N');
+                WaitForState(() => desktop.ExplorerWindows().Count == 2, "Altove did not open a second window.");
+                IntPtr other = desktop.ExplorerWindows().Single(window => window != owner);
+                WindowIcon(desktop, other, "second-window-default", DraculaAccent, DraculaInk);
+                SetAppIconColors(desktop, owner, artifacts, fill, outline);
+                WindowIcon(desktop, owner, "window-updated", fill, outline);
+                WindowIcon(desktop, other, "second-window-updated", fill, outline);
+                desktop.CloseWindow(other);
+                WaitForState(() => desktop.ExplorerWindows().Count == 1, "The second window did not close.");
+                RequireCleanExit(desktop);
+                savedSettings = ReadShared(desktop.PreferencesPath);
+            }
+            using var restarted = new PrivateDesktop(executable, root, Path.Combine(artifacts, "restart"), savedSettings);
+            IntPtr reopened = restarted.WaitForWindow(rootName);
+            WindowIcon(restarted, reopened, "window-reopened", fill, outline);
+            ResetAppIconFill(restarted, reopened, artifacts, fill, outline);
+            WindowIcon(restarted, reopened, "window-reset-fill", DraculaAccent, outline);
+            RequireCleanExit(restarted);
+        }
+
+        private static (int SwatchX, int HexX, int FillY, int OutlineY, Region Preview) OpenAppIconSettings(
+            PrivateDesktop desktop, IntPtr window, string artifacts, int fill, int outline, string capture)
+        {
+            var client = desktop.Client(window);
+            var scale = new Scale(client.Dpi);
+            int left = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(840)) / 2);
+            int top = scale.Pixels(TabRowHeight) + Math.Max(scale.Pixels(16),
+                (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
+            int swatchX = left + scale.Pixels(351);
+            int fieldX = left + scale.Pixels(411);
+            var header = new Region(left + scale.Pixels(10), top + scale.Pixels(8), scale.Pixels(62), scale.Pixels(32));
+            var swatches = new Region(swatchX - scale.Pixels(4), top + scale.Pixels(80),
+                scale.Pixels(8), scale.Pixels(180));
+            var preview = new Region(left + scale.Pixels(170), top + scale.Pixels(86),
+                scale.Pixels(80), scale.Pixels(162));
+            desktop.Click(window, client.Width - scale.Pixels(28), scale.Pixels(108));
+            WaitForFrame(window, artifacts, capture + "-settings", frame =>
+                header.Count(frame, DraculaInk, 25) > 10 ? null : "Settings did not open.");
+            desktop.TypeText(window, "app icon");
+            VisualFrame before = WaitForFrame(window, artifacts, capture + "-search", frame =>
+                swatches.Count(frame, fill, 8) > scale.Pixels(75)
+                && swatches.Count(frame, outline, 8) > scale.Pixels(75)
+                    ? null : "The two app icon swatches were not drawn.");
+            int fillY = swatches.FindFirstRow(before, fill) + scale.Pixels(11);
+            int outlineY = swatches.FindFirstRow(before, outline) + scale.Pixels(11);
+            return (swatchX, fieldX, fillY, outlineY, preview);
+        }
+
+        private static void SetAppIconColors(PrivateDesktop desktop, IntPtr window,
+            string artifacts, int fill, int outline)
+        {
+            var fields = OpenAppIconSettings(desktop, window, artifacts, DraculaAccent, DraculaInk, "app-icon");
+            var scale = new Scale(desktop.Client(window).Dpi);
+            desktop.Click(window, fields.SwatchX, fields.FillY);
+            IntPtr picker = IntPtr.Zero;
+            WaitForState(() => (picker = desktop.FindThemedMenu(window)) != IntPtr.Zero,
+                "The app icon swatch did not open its owned Windows color picker.");
+            desktop.CloseWindow(picker);
+            WaitForState(() => desktop.FindThemedMenu(window) == IntPtr.Zero,
+                "Cancelling the color picker did not dismiss it.");
+
+            void EnterHex(int y, int rgb)
+            {
+                desktop.Click(window, fields.HexX, y);
+                var field = new Region(fields.HexX - scale.Pixels(42), y - scale.Pixels(13),
+                    scale.Pixels(115), scale.Pixels(26));
+                WaitForFrame(window, artifacts, $"app-icon-field-{rgb:X6}", frame =>
+                    field.Count(frame, DraculaAccent, 12) >= scale.Pixels(6)
+                        ? null : "The hexadecimal color input was not focused.");
+                desktop.Chord(window, ConsoleModifiers.Control, 'A');
+                desktop.TypeText(window, $"#{rgb:X6}");
+            }
+            EnterHex(fields.FillY, fill);
+            EnterHex(fields.OutlineY, outline);
+            WaitForFrame(window, artifacts, "app-icon-preview", frame =>
+                fields.Preview.Count(frame, fill, 8) > scale.Pixels(90)
+                && fields.Preview.Count(frame, outline, 8) > scale.Pixels(50)
+                    ? null : "The preview did not show both draft colors.");
+            desktop.Key(window, 0x0d);
+            WaitForSavedAppIcon(desktop, fill, outline);
+        }
+
+        private static void ResetAppIconFill(PrivateDesktop desktop, IntPtr window,
+            string artifacts, int fill, int outline)
+        {
+            var fields = OpenAppIconSettings(desktop, window, artifacts, fill, outline, "app-icon-reset");
+            var scale = new Scale(desktop.Client(window).Dpi);
+            desktop.Click(window, fields.HexX + scale.Pixels(135), fields.FillY);
+            WaitForFrame(window, artifacts, "app-icon-reset-preview", frame =>
+                fields.Preview.Count(frame, DraculaAccent, 8) > scale.Pixels(90)
+                && fields.Preview.Count(frame, outline, 8) > scale.Pixels(50)
+                    ? null : "Resetting the fill did not keep the custom outline.");
+            desktop.Click(window, fields.HexX, fields.FillY);
+            var field = new Region(fields.HexX - scale.Pixels(42), fields.FillY - scale.Pixels(13),
+                scale.Pixels(115), scale.Pixels(26));
+            WaitForFrame(window, artifacts, "app-icon-reset-field", frame =>
+                field.Count(frame, DraculaAccent, 12) >= scale.Pixels(6)
+                    ? null : "The reset color input was not focused.");
+            desktop.Key(window, 0x0d);
+            WaitForSavedAppIcon(desktop, null, outline);
+        }
+
+        private static void WaitForSavedAppIcon(PrivateDesktop desktop, int? fill, int? outline)
+        {
+            WaitForState(() =>
+            {
+                using var data = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                if (!data.RootElement.GetProperty("appearance").TryGetProperty("app_icon", out var icon))
+                    return false;
+                int? SavedColor(string name) => icon.TryGetProperty(name, out var saved) ? saved.GetInt32() : null;
+                return SavedColor("fill") == fill && SavedColor("outline") == outline;
+            }, "The customized app icon colors were not saved.");
         }
 
         private static void LoadingProgress(string executable, string artifacts)
@@ -2636,6 +2795,11 @@ namespace Altove.UiTests
                 scale.Pixels(TabCenterY), WindowHit.Close);
 
             desktop.Click(window, dialogLeft + scale.Pixels(210), dialogTop + scale.Pixels(27));
+            var searchField = new Region(dialogLeft + scale.Pixels(98), dialogTop + scale.Pixels(18),
+                scale.Pixels(38), scale.Pixels(22));
+            WaitForFrame(window, artifacts, "theme-search-focused", frame =>
+                searchField.Count(frame, DraculaAccent, 12) >= scale.Pixels(6)
+                    ? null : "The settings search did not receive focus.");
             desktop.TypeText(window, "GitHub Light");
             VisualFrame search = WaitForFrame(window, artifacts, "theme-search", frame =>
             {

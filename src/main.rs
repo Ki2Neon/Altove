@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app_icon_art;
+mod app_icon_shell;
 mod browser;
 mod input;
 #[cfg(feature = "ui-test-visuals")]

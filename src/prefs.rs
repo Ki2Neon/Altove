@@ -22,7 +22,10 @@ use windows::{
     core::{HRESULT, PCWSTR},
 };
 
-use crate::theme::{CustomPalette, CustomTheme, ThemeChoice};
+use crate::{
+    app_icon_art::Colors,
+    theme::{CustomPalette, CustomTheme, Role, ThemeChoice, color_value},
+};
 
 mod navigation;
 pub(crate) use navigation::{KnownLocation, QuickAccess, Shortcut, ShortcutDrop, ShortcutKind};
@@ -338,6 +341,47 @@ impl Default for PaneWidths {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct AppIconPrefs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline: Option<u32>,
+}
+
+impl AppIconPrefs {
+    fn is_default(&self) -> bool {
+        self.fill.is_none() && self.outline.is_none()
+    }
+
+    pub(crate) fn resolve(self) -> Colors {
+        Colors {
+            fill: self.fill.unwrap_or_else(|| color_value(Role::Accent)),
+            outline: self.outline.unwrap_or_else(|| color_value(Role::Ink)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AppIconPrefs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let read = |field| {
+            value
+                .get(field)
+                .and_then(serde_json::Value::as_u64)
+                .filter(|rgb| *rgb <= 0xffffff)
+                .map(|rgb| rgb as u32)
+        };
+        Ok(Self {
+            fill: read("fill"),
+            outline: read("outline"),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Appearance {
@@ -350,6 +394,8 @@ pub struct Appearance {
     pub smooth_wheel: bool,
     pub pane_widths: PaneWidths,
     pub items: BTreeMap<String, DisplayMode>,
+    #[serde(skip_serializing_if = "AppIconPrefs::is_default")]
+    pub app_icon: AppIconPrefs,
 }
 
 impl Default for Appearance {
@@ -364,6 +410,7 @@ impl Default for Appearance {
             smooth_wheel: false,
             pane_widths: PaneWidths::default(),
             items: BTreeMap::new(),
+            app_icon: AppIconPrefs::default(),
         }
     }
 }
@@ -965,6 +1012,51 @@ mod tests {
         let future: SettingsFile =
             serde_json::from_str(r#"{"version":1,"address_click":"future"}"#).unwrap();
         assert_eq!(future.preferences.address_click, AddressClick::SelectAll);
+    }
+
+    #[test]
+    fn app_icon_colors_persist_independently_and_invalid_values_fall_back() {
+        let legacy: SettingsFile =
+            serde_json::from_str(r#"{"version":1,"appearance":{"text_size":19}}"#).unwrap();
+        assert_eq!(
+            legacy.preferences.appearance.app_icon,
+            AppIconPrefs::default()
+        );
+        assert_eq!(legacy.preferences.appearance.text_size, 19);
+
+        let both: SettingsFile = serde_json::from_str(
+            r#"{"version":1,"appearance":{"app_icon":{"fill":0,"outline":16777215}}}"#,
+        )
+        .unwrap();
+        let expected = AppIconPrefs {
+            fill: Some(0),
+            outline: Some(0xffffff),
+        };
+        assert_eq!(both.preferences.appearance.app_icon, expected);
+        let json = serde_json::to_value(&both).unwrap();
+        let reopened: SettingsFile = serde_json::from_value(json).unwrap();
+        assert_eq!(reopened.preferences.appearance.app_icon, expected);
+
+        for invalid in ["16777216", "-1", "\"#123456\"", "false", "[]"] {
+            let prefs: SettingsFile = serde_json::from_str(&format!(
+                r#"{{"version":1,"appearance":{{"text_size":19,"app_icon":{{"fill":{invalid},"outline":255}}}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(prefs.preferences.appearance.app_icon.fill, None);
+            assert_eq!(prefs.preferences.appearance.app_icon.outline, Some(255));
+            assert_eq!(prefs.preferences.appearance.text_size, 19);
+        }
+
+        let partial = AppIconPrefs {
+            fill: None,
+            outline: Some(255),
+        };
+        assert_eq!(partial.resolve().fill, color_value(Role::Accent));
+        assert_eq!(partial.resolve().outline, 255);
+        assert_eq!(
+            serde_json::to_value(partial).unwrap(),
+            serde_json::json!({"outline":255})
+        );
     }
 
     #[test]

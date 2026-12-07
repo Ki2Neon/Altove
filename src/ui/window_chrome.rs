@@ -33,7 +33,11 @@ use super::{
     Settings, navigation::QuickAccessGeometry, owner_hwnd, tab_drop::window_at_tab_release,
     views::TAB_ROW_HEIGHT,
 };
-use crate::prefs::ShortcutDrop;
+use crate::{app_icon_art::Colors, prefs::ShortcutDrop};
+
+#[path = "window_icon.rs"]
+mod window_icon;
+use window_icon::{IconKey, WindowIcons};
 
 thread_local! {
     static WINDOWS: RefCell<HashMap<isize, Chrome>> = RefCell::new(HashMap::new());
@@ -43,6 +47,8 @@ const SUBCLASS_ID: usize = 1;
 
 struct Chrome {
     settings: Settings,
+    icon_key: Option<IconKey>,
+    icons: Option<Rc<WindowIcons>>,
     tabs: Vec<Bounds<Pixels>>,
     tab_strip: Bounds<Pixels>,
     tab_buttons: [Bounds<Pixels>; 2],
@@ -189,6 +195,8 @@ pub(super) fn install(
                 id,
                 Chrome {
                     settings,
+                    icon_key: None,
+                    icons: None,
                     tabs: Vec::new(),
                     tab_strip: Bounds::default(),
                     tab_buttons: [Bounds::default(); 2],
@@ -235,6 +243,37 @@ pub(super) fn marquee_threshold(window: &Window) -> gpui::Point<Pixels> {
 
 pub(super) fn is_installed(window: &Window) -> bool {
     WINDOWS.with_borrow(|windows| windows.contains_key(&owner_hwnd(window)))
+}
+
+pub(super) fn refresh_app_icon(window: &Window, colors: Colors) {
+    let hwnd = HWND(owner_hwnd(window) as *mut _);
+    // SAFETY: The Window supplies its live HWND on the UI thread.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let key = IconKey {
+        colors,
+        dpi: if dpi == 0 { 96 } else { dpi },
+    };
+    let Some(previous_key) = with_chrome(hwnd, |chrome| chrome.icon_key.replace(key)) else {
+        return;
+    };
+    if previous_key == Some(key) {
+        return;
+    }
+    if previous_key.map(|key| key.colors) != Some(colors) {
+        crate::app_icon_shell::sync(colors);
+    }
+    let icons = match WindowIcons::new(key) {
+        Ok(icons) => Rc::new(icons),
+        Err(error) => {
+            eprintln!("Altove のウィンドウアイコンを作成できません: {error}");
+            return;
+        }
+    };
+    let Some(previous) = with_chrome(hwnd, |chrome| chrome.icons.replace(icons.clone())) else {
+        return;
+    };
+    icons.publish(hwnd);
+    drop(previous);
 }
 
 pub(super) fn tab_controls(
@@ -420,8 +459,11 @@ unsafe extern "system" fn subclass(
         }
         WM_NCDESTROY => {
             take_tab_move(hwnd);
-            WINDOWS.with_borrow_mut(|windows| windows.remove(&(hwnd.0 as isize)));
+            let chrome = WINDOWS.with_borrow_mut(|windows| windows.remove(&(hwnd.0 as isize)));
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) };
+            let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+            drop(chrome);
+            return result;
         }
         _ => {}
     }

@@ -2323,6 +2323,8 @@ impl Explorer {
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::set_active(self.resolved_theme(window));
+        let icon_colors = self.settings.0.0.borrow().appearance.app_icon.resolve();
+        window_chrome::refresh_app_icon(window, icon_colors);
         self.sync_caption(window);
         self.reset_selection_panes(cx);
         for image in self.assets.retired_images.drain(..) {

@@ -9,7 +9,7 @@ param(
         'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
         'BlankClick', 'SettingsFolderPicker', 'KeyboardShortcuts', 'ActionHighlight', 'NestedSearch',
         'SearchHistory', 'SearchOptions', 'DetailsColumns', 'DetailsGrid', 'ExplorerMigration', 'ToolbarDropdown',
-        'AddressClickMode', 'LoadingProgress', IgnoreCase = $false)]
+        'AddressClickMode', 'LoadingProgress', 'AppIcon', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -70,6 +70,7 @@ if ($List) {
     'ToolbarDropdown    ツールバーのプルダウンがボタンの下に固定されることを検証'
     'AddressClickMode   クリック時の末尾入力とショートカットの全選択を検証'
     'LoadingProgress    フォルダー、検索、画像の進捗バーと完了後の消去を検証'
+    'AppIcon            Altove 本体の二色アイコン、設定の反映と保存を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }

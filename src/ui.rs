@@ -2258,6 +2258,7 @@ impl Explorer {
 
     fn reload_settings_views(&mut self, before: &Preferences, cx: &mut Context<Self>) {
         let after = self.settings.0.0.borrow();
+        let app_icon = after.appearance.app_icon;
         let visibility =
             before.show_hidden != after.show_hidden || before.show_system != after.show_system;
         let home = before.quick_access() != after.quick_access()
@@ -2285,6 +2286,9 @@ impl Explorer {
             })
             .collect();
         drop(after);
+        if app_icon != before.appearance.app_icon {
+            self.reconcile_app_icon_settings(app_icon, cx);
+        }
         if old_group != new_group {
             self.collapsed.clear();
         }

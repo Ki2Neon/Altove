@@ -273,6 +273,23 @@ public sealed class PrivateDesktop : IDisposable
         });
     }
 
+    public VisualFrame CaptureWindowIcon(IntPtr window, bool large)
+    {
+        uint dpi = Client(window).Dpi;
+        if (SendMessageTimeoutW(window, 0x007f, new UIntPtr(large ? 1u : 0u), new IntPtr(dpi),
+            0x0002, 1000, out IntPtr icon) == IntPtr.Zero)
+            throw LastError("WM_GETICON");
+        if (icon == IntPtr.Zero)
+            throw new InvalidOperationException("The app has not published its window icon.");
+        return VisualCapture.CaptureIcon(icon, (int)((dpi * (large ? 32 : 16) + 48) / 96));
+    }
+
+    public void CloseWindow(IntPtr window)
+    {
+        RequireOwnedWindow(window);
+        Post(window, 0x0010, 0, 0); // WM_CLOSE
+    }
+
     public void Click(IntPtr window, int clientX, int clientY, bool right = false)
     {
         RequireClientPoint(window, clientX, clientY);

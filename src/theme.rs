@@ -550,7 +550,7 @@ pub(crate) fn color(role: Role) -> Rgba {
     rgb(color_value(role))
 }
 
-fn color_value(role: Role) -> u32 {
+pub(crate) fn color_value(role: Role) -> u32 {
     use Role::*;
     match ACTIVE.get() {
         ColorTheme::Preset(theme) => theme.palette().color(role),

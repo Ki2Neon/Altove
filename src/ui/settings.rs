@@ -29,6 +29,11 @@ use super::{
     layout_label,
 };
 
+#[path = "app_icon_settings.rs"]
+mod app_icon_settings;
+pub(super) use app_icon_settings::AppIconAction;
+use app_icon_settings::AppIconEditor;
+
 #[path = "theme_editor.rs"]
 mod theme_editor;
 use theme_editor::ThemeEditor;
@@ -44,6 +49,7 @@ pub(in crate::ui) struct SettingsPanel {
     item_mode_anchor: Option<ItemModeKey>,
     item_mode_paint: Option<ItemModePaint>,
     advanced_display: bool,
+    app_icon: AppIconEditor,
     theme_editor: Option<ThemeEditor>,
     theme_delete: Option<u64>,
     shortcut_focus: FocusHandle,
@@ -120,6 +126,7 @@ impl SettingsPanel {
             item_mode_anchor: None,
             item_mode_paint: None,
             advanced_display: false,
+            app_icon: AppIconEditor::new(window, cx),
             theme_editor: None,
             theme_delete: None,
             shortcut_focus,
@@ -403,6 +410,10 @@ impl Explorer {
         self.dismiss_menu();
         self.reset_item_mode_selection();
         self.settings_panel.clear_shortcut_edit();
+        if show && !self.modal_settings {
+            let stored = self.settings.0.0.borrow().appearance.app_icon;
+            self.settings_panel.app_icon.reload(stored, false, cx);
+        }
         self.modal_settings = show;
         if show {
             self.focus_settings_search(window, cx);
@@ -817,6 +828,13 @@ impl Explorer {
                 self.display_settings(category, filter, prefs, cx, &mut rows);
             }
             Category::Display => {
+                if includes(&[
+                    "アプリアイコン",
+                    "塗り色 輪郭色 フォルダー ロゴ app icon fill outline color",
+                ]) {
+                    rows.push(setting_section("アプリアイコン").into_any_element());
+                    rows.push(self.app_icon_settings(cx));
+                }
                 let layouts = LAYOUTS
                     .into_iter()
                     .enumerate()

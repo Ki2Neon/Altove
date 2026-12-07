@@ -14,6 +14,8 @@
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/Ki2Neon/Altove" />
     <Property Id="ARPCOMMENTS" Value="Altove $(DisplayVersion)" />
+    <Icon Id="Altove.ico" SourceFile="$(AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="Altove.ico" />
     <Property Id="INSTALLFOLDER" Secure="yes" />
     <Property Id="ALTOVE_WINDOWS_BUILD">
       <RegistrySearch Id="ReadWindowsBuild"

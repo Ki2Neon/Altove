@@ -1,7 +1,13 @@
 use std::borrow::Cow;
 
-use gpui::{AssetSource, Canvas, Pixels, Result, Rgba, SharedString, Styled, Svg, canvas, svg};
+use gpui::{
+    AssetSource, Canvas, Pixels, Result, Rgba, SharedString, Styled, Svg, canvas, rgb, svg,
+};
 use md_icons::outlined;
+
+use crate::app_icon_art::Colors;
+
+const FOLDER_FILL_PATH: &str = "material-symbols/folder-filled.svg";
 
 macro_rules! icons {
     ($($variant:ident => $name:literal, $asset:ident;)*) => {
@@ -100,6 +106,28 @@ pub(crate) fn icon(symbol: Icon, size: Pixels, tint: Rgba) -> Svg {
         .text_color(tint)
 }
 
+pub(super) fn app_icon(size: Pixels, colors: Colors) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| {
+            for (path, value) in [
+                (FOLDER_FILL_PATH, colors.fill),
+                (Icon::Folder.path(), colors.outline),
+            ] {
+                let _ = window.paint_svg(
+                    bounds,
+                    path.into(),
+                    Default::default(),
+                    rgb(value).into(),
+                    cx,
+                );
+            }
+        },
+    )
+    .size(size)
+    .flex_shrink_0()
+}
+
 pub(super) fn action_icon(symbol: Icon, size: Pixels) -> Canvas<()> {
     canvas(
         |_, _, _| (),
@@ -122,6 +150,11 @@ pub(crate) struct MaterialAssets;
 
 impl AssetSource for MaterialAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == FOLDER_FILL_PATH {
+            return Ok(Some(Cow::Borrowed(
+                outlined::filled::ICON_FOLDER.as_bytes(),
+            )));
+        }
         Ok(Icon::ALL
             .iter()
             .find(|icon| icon.path() == path)
@@ -133,7 +166,11 @@ impl AssetSource for MaterialAssets {
         if !directory.is_empty() && directory != "material-symbols" {
             return Ok(Vec::new());
         }
-        Ok(Icon::ALL.iter().map(|icon| icon.path().into()).collect())
+        Ok(Icon::ALL
+            .iter()
+            .map(|icon| icon.path().into())
+            .chain([FOLDER_FILL_PATH.into()])
+            .collect())
     }
 }
 
@@ -145,15 +182,19 @@ mod tests {
     fn registered_icons_resolve_to_unique_borrowed_svg_assets() {
         let assets = MaterialAssets;
         let paths = assets.list("material-symbols/").unwrap();
-        assert_eq!(paths.len(), Icon::ALL.len());
+        assert_eq!(paths.len(), Icon::ALL.len() + 1);
         let mut seen = std::collections::HashSet::new();
-        for icon in Icon::ALL {
-            assert!(seen.insert(icon.path()));
-            assert!(paths.iter().any(|path| path.as_ref() == icon.path()));
-            let Some(Cow::Borrowed(bytes)) = assets.load(icon.path()).unwrap() else {
-                panic!("missing SVG at {}", icon.path());
+        for path in Icon::ALL
+            .iter()
+            .map(|icon| icon.path())
+            .chain([FOLDER_FILL_PATH])
+        {
+            assert!(seen.insert(path));
+            assert!(paths.iter().any(|asset| asset.as_ref() == path));
+            let Some(Cow::Borrowed(bytes)) = assets.load(path).unwrap() else {
+                panic!("missing SVG at {path}");
             };
-            assert!(bytes.starts_with(b"<svg"), "{}", icon.path());
+            assert!(bytes.starts_with(b"<svg"), "{path}");
             assert!(bytes.windows(5).any(|window| window == b"<path"));
         }
     }

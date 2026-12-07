@@ -17,6 +17,7 @@ if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw 'Build the Windows x64 executable with build-windows.ps1 before building the MSI.'
 }
 $notice = Join-Path $repo 'docs/material-symbols-LICENSE.txt'
+$icon = Join-Path $repo 'assets/altove.ico'
 $source = Join-Path $repo 'installer/Altove.wxs'
 $wix = (Get-Command wix -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 
@@ -50,7 +51,7 @@ $name = "Altove-$Label-windows-x64.msi"
 $installer = Join-Path $destination $name
 
 & $wix build $source -arch x64 -pdbtype none -o $installer `
-    -d "AppExe=$exe" -d "NoticeFile=$notice" `
+    -d "AppExe=$exe" -d "NoticeFile=$notice" -d "AppIcon=$icon" `
     -d "ProductVersion=$ProductVersion" -d "DisplayVersion=$displayVersion"
 if ($LASTEXITCODE -ne 0) { throw "WiX build failed ($LASTEXITCODE)" }
 

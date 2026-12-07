@@ -52,6 +52,7 @@ mod menu_window;
 mod settings;
 
 pub(super) use menu_editor::MenuEditor;
+use settings::AppIconAction;
 pub(super) use settings::SettingsPanel;
 
 #[derive(Clone)]
@@ -361,6 +362,7 @@ enum Control {
     Show(Options, MenuAnchor),
     Settings(bool),
     Theme(ThemeChoice),
+    AppIcon(AppIconAction),
     EditCustomTheme(Option<u64>),
     SaveCustomTheme,
     CancelCustomTheme,
@@ -2126,6 +2128,7 @@ impl Explorer {
                     self.change_preferences(|prefs| prefs.theme = theme, cx);
                 }
             }
+            Control::AppIcon(action) => self.use_app_icon_action(action, cx),
             Control::EditCustomTheme(id) => self.edit_custom_theme(id, window, cx),
             Control::SaveCustomTheme => self.save_custom_theme(window, cx),
             Control::CancelCustomTheme => self.cancel_custom_theme(window, cx),
