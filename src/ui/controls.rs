@@ -16,6 +16,7 @@ use windows::Win32::{
 
 use crate::{
     browser::RequestKey,
+    explorer_integration,
     native_menu::{
         MenuAction, MenuPresentation, MenuRequest, MenuResult, MenuTarget, NativeOutcome,
         ThemedAction, ThemedContent, ThemedRowKind,
@@ -25,6 +26,7 @@ use crate::{
         OpenClick, Preferences, Startup, context_layouts::MenuSurface,
     },
     shell,
+    startup::Target,
     theme::{self, Role, ThemeChoice, color},
 };
 
@@ -54,6 +56,13 @@ mod settings;
 pub(super) use menu_editor::MenuEditor;
 use settings::AppIconAction;
 pub(super) use settings::SettingsPanel;
+
+fn uses_altove_to_reveal() -> bool {
+    matches!(
+        explorer_integration::status(),
+        Ok(explorer_integration::Status::Enabled)
+    )
+}
 
 #[derive(Clone)]
 pub(super) struct MenuFallback {
@@ -1144,10 +1153,12 @@ impl Explorer {
             if let Some(path) = item.and_then(Item::path) {
                 if path.parent().is_some() {
                     choices.push(Choice::new("親フォルダーを開く", OpenParent));
-                    choices.push(
-                        Choice::new("エクスプローラーで表示", Reveal(path.to_path_buf()))
-                            .if_enabled(!busy),
-                    );
+                    let label = if uses_altove_to_reveal() {
+                        "フォルダーに表示"
+                    } else {
+                        "エクスプローラーで表示"
+                    };
+                    choices.push(Choice::new(label, Reveal(path.to_path_buf())).if_enabled(!busy));
                 }
                 if item.is_some_and(Item::directory) {
                     choices.push(self.quick_access_choice(path, None));
@@ -2210,7 +2221,21 @@ impl Explorer {
             Control::ResetViews => self.change_preferences(Preferences::clear_views, cx),
             Control::ClearRecents => self.change_preferences(Preferences::clear_recents, cx),
             Control::OpenParent => self.open_selection_parent(window, cx),
-            Control::Reveal(path) => self.submit(shell::Action::Reveal(path), window, cx),
+            Control::Reveal(path) => {
+                if uses_altove_to_reveal() {
+                    if let Err(error) = super::open_startup_window(
+                        Target::Select(path),
+                        self.home.clone(),
+                        self.settings.clone(),
+                        cx,
+                    ) {
+                        self.status = Some(format!("フォルダーを表示できません · {error}"));
+                        cx.notify();
+                    }
+                } else {
+                    self.submit(shell::Action::Reveal(path), window, cx);
+                }
+            }
             Control::OpenTab(location) => self.add_tab(location, window, cx),
             Control::OpenLocation(location) => self.visit_location(location, cx),
             Control::CopyPath => {

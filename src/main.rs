@@ -20,9 +20,9 @@ mod ui;
 use gpui::{App, Application};
 
 fn main() {
-    let argument = std::env::args_os().nth(1);
-    if argument
-        .as_ref()
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    if arguments
+        .peek()
         .is_some_and(|argument| argument == "--restore-explorer-integration")
     {
         if let Err(error) = explorer_integration::set_enabled(false) {
@@ -34,11 +34,14 @@ fn main() {
     if native_menu::try_worker() {
         return;
     }
-    let initial_path = argument.map(|argument| {
-        let path = std::path::PathBuf::from(argument);
-        std::path::absolute(&path).unwrap_or(path)
-    });
-    let requests = match startup::connect(initial_path.as_deref()) {
+    let target = match startup::Target::from_args(arguments) {
+        Ok(target) => target,
+        Err(error) => {
+            eprintln!("Altove の起動引数が無効: {error}");
+            std::process::exit(1);
+        }
+    };
+    let requests = match startup::connect(&target) {
         Ok(Some(receiver)) => receiver,
         Ok(None) => return,
         Err(error) => {
@@ -46,6 +49,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Err(error) = explorer_integration::upgrade_registration() {
+        eprintln!("エクスプローラーの起動設定を更新できません: {error}");
+    }
     let home = std::env::home_dir()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
@@ -59,7 +65,7 @@ fn main() {
             })
             .detach();
 
-            match ui::start(initial_path, home, app) {
+            match ui::start(target, home, app) {
                 Ok(()) => ui::receive_startups(app, requests),
                 Err(error) => {
                     eprintln!("Altove を起動できません: {error}");

@@ -2358,6 +2358,15 @@ impl Render for Explorer {
             (tab.id, tab.generation, tab.query_generation),
             &self.collapsed,
         );
+        let tab = &mut self.tabs[self.active];
+        if tab.pending.is_none()
+            && std::mem::take(&mut tab.scroll_to_cursor)
+            && let Some(index) = tab.cursor
+        {
+            self.current()
+                .scroll
+                .scroll_to_item(self.list_row(index), gpui::ScrollStrategy::Center);
+        }
         if let Some(viewport) = self.tabs[self.active].search_viewport.take()
             && let Some(index) = self
                 .current()

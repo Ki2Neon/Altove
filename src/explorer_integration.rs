@@ -28,6 +28,7 @@ use windows::{
 
 const DIRECTORY: &str = r"Software\Classes\Directory\shell";
 const DIRECTORY_OPEN: &str = r"Software\Classes\Directory\shell\open\command";
+const DIRECTORY_OPEN_KEYS: [&str; 2] = [r"Software\Classes\Directory\shell\open", DIRECTORY_OPEN];
 const FOLDER_OPEN: &str = r"Software\Classes\Folder\shell\open\command";
 const FOLDER_EXPLORE: &str = r"Software\Classes\Folder\shell\explore\command";
 const ALTOVE_VERB: &str = "Altove.Open";
@@ -56,6 +57,14 @@ const DELEGATE: ValueAt = ValueAt {
     key: WIN_E,
     name: "DelegateExecute",
 };
+const OPEN_COMMAND: ValueAt = ValueAt {
+    key: DIRECTORY_OPEN,
+    name: "",
+};
+const OPEN_DELEGATE: ValueAt = ValueAt {
+    key: DIRECTORY_OPEN,
+    name: "DelegateExecute",
+};
 const JOURNAL: ValueAt = ValueAt {
     key: r"Software\Altove\ExplorerIntegration",
     name: "Journal",
@@ -81,8 +90,10 @@ const VALUES: [ValueAt; 5] = [
     },
 ];
 const DIRECTORY_DEFAULT: usize = VALUES.len() - 1;
+const DIRECTORY_COMMAND: usize = 1;
 const WIN_E_COMMAND: usize = 2;
-const JOURNAL_VERSION: u8 = 1;
+const LEGACY_JOURNAL_VERSION: u8 = 1;
+const JOURNAL_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Status {
@@ -132,18 +143,25 @@ struct Journal {
     before: [Option<RawValue>; VALUES.len()],
     applied: [RawValue; VALUES.len()],
     new_keys: [bool; OWNED_KEYS.len()],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory_open: Option<DirectoryOpen>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DirectoryOpen {
+    new_keys: [bool; DIRECTORY_OPEN_KEYS.len()],
+    upgrade_pending: bool,
 }
 
 pub(crate) fn status() -> Result<Status, String> {
     let user = Registry(HKEY_CURRENT_USER);
     let installed = installed_executable()?;
     if let Some(journal) = load_journal(&user)? {
-        let actual = read_values(&user)?;
-        let enabled = installed.is_some_and(|path| registered_values(&path) == journal.applied)
-            && actual
-                .iter()
-                .zip(&journal.applied)
-                .all(|(actual, applied)| actual.as_ref() == Some(applied));
+        let enabled = if let Some(path) = installed {
+            current_registration_matches(&user, &journal, &registered_values(&path))?
+        } else {
+            false
+        };
         return Ok(if enabled {
             Status::Enabled
         } else {
@@ -154,7 +172,10 @@ pub(crate) fn status() -> Result<Status, String> {
         return Ok(Status::Unavailable);
     }
     Ok(
-        if has_conflict(&user, &read_values(&user)?)? || merged_directory_conflict()? {
+        if has_conflict(&user, &read_values(&user)?)?
+            || merged_directory_conflict()?
+            || open_command_conflict(&Registry(HKEY_LOCAL_MACHINE))?
+        {
             Status::Conflict
         } else {
             Status::Disabled
@@ -179,24 +200,43 @@ pub(crate) fn set_enabled(enabled: bool) -> Result<(), String> {
         return Err("この環境では Win+E の既定の起動先を確認できない".into());
     }
     let applied = registered_values(&exe);
-    let before = read_values(&user)?;
     if let Some(journal) = load_journal(&user)? {
-        if applied == journal.applied
-            && before
-                .iter()
-                .zip(&applied)
-                .all(|(actual, applied)| actual.as_ref() == Some(applied))
-        {
+        if current_registration_matches(&user, &journal, &applied)? {
             return Ok(());
         }
         return Err("前回の設定を復元してから有効にする".into());
     }
-    if has_conflict(&user, &before)? || merged_directory_conflict()? {
+    let before = read_values(&user)?;
+    if has_conflict(&user, &before)?
+        || merged_directory_conflict()?
+        || open_command_conflict(&Registry(HKEY_LOCAL_MACHINE))?
+    {
         return Err("別のアプリの起動設定と競合している".into());
     }
     let result = enable(&user, before, applied);
     notify_shell();
     result
+}
+
+pub(crate) fn upgrade_registration() -> Result<(), String> {
+    let Some(exe) = installed_executable()? else {
+        return Ok(());
+    };
+    let _operation = OperationLock::acquire()?;
+    let user = Registry(HKEY_CURRENT_USER);
+    let Some(journal) = load_journal(&user)? else {
+        return Ok(());
+    };
+    let result = upgrade_journal(
+        &user,
+        &Registry(HKEY_LOCAL_MACHINE),
+        journal,
+        &registered_values(&exe),
+    );
+    if !matches!(result, Ok(false)) {
+        notify_shell();
+    }
+    result.map(|_| ())
 }
 
 fn installed_executable() -> Result<Option<PathBuf>, String> {
@@ -244,8 +284,16 @@ fn has_conflict(
     if custom_default || values[..DIRECTORY_DEFAULT].iter().any(Option::is_some) {
         return Ok(true);
     }
+    Ok(open_command_conflict(user)? || folder_handler_conflict(user)?)
+}
+
+fn open_command_conflict(registry: &Registry) -> Result<bool, String> {
+    Ok(registry.read(OPEN_COMMAND)?.is_some() || registry.read(OPEN_DELEGATE)?.is_some())
+}
+
+fn folder_handler_conflict(user: &Registry) -> Result<bool, String> {
     // Explicit handlers can bypass the Directory default.
-    for key in [DIRECTORY_OPEN, FOLDER_OPEN, FOLDER_EXPLORE] {
+    for key in [FOLDER_OPEN, FOLDER_EXPLORE] {
         for name in ["", "DelegateExecute"] {
             if user.read(ValueAt { key, name })?.is_some() {
                 return Ok(true);
@@ -287,11 +335,120 @@ fn load_journal(user: &Registry) -> Result<Option<Journal>, String> {
     };
     if value.kind == REG_BINARY.0
         && let Ok(journal) = serde_json::from_slice::<Journal>(&value.data)
-        && journal.version == JOURNAL_VERSION
+        && matches!(
+            (journal.version, &journal.directory_open),
+            (LEGACY_JOURNAL_VERSION, None) | (JOURNAL_VERSION, Some(_))
+        )
     {
         return Ok(Some(journal));
     }
     Err("Explorer の復元情報を読み取れない".into())
+}
+
+fn save_journal(user: &Registry, journal: &Journal) -> Result<(), String> {
+    let data = serde_json::to_vec(journal).map_err(|error| error.to_string())?;
+    user.write(
+        JOURNAL,
+        &RawValue {
+            kind: REG_BINARY.0,
+            data,
+        },
+    )
+}
+
+fn current_registration_matches(
+    user: &Registry,
+    journal: &Journal,
+    applied: &[RawValue; VALUES.len()],
+) -> Result<bool, String> {
+    if !base_registration_matches(user, journal, applied)? {
+        return Ok(false);
+    }
+    Ok(match &journal.directory_open {
+        None => true,
+        Some(open) => {
+            !open.upgrade_pending
+                && user.read(OPEN_COMMAND)?.as_ref() == Some(&applied[DIRECTORY_COMMAND])
+                && user.read(OPEN_DELEGATE)?.is_none()
+        }
+    })
+}
+
+fn base_registration_matches(
+    user: &Registry,
+    journal: &Journal,
+    applied: &[RawValue; VALUES.len()],
+) -> Result<bool, String> {
+    Ok(journal.applied == *applied
+        && read_values(user)?
+            .iter()
+            .zip(applied)
+            .all(|(actual, expected)| actual.as_ref() == Some(expected)))
+}
+
+fn directory_open_record(user: &Registry, upgrade_pending: bool) -> Result<DirectoryOpen, String> {
+    let mut new_keys = [false; DIRECTORY_OPEN_KEYS.len()];
+    for (missing, path) in new_keys.iter_mut().zip(DIRECTORY_OPEN_KEYS) {
+        *missing = user.open(path, KEY_READ)?.is_none();
+    }
+    Ok(DirectoryOpen {
+        new_keys,
+        upgrade_pending,
+    })
+}
+
+fn upgrade_journal(
+    user: &Registry,
+    machine: &Registry,
+    mut journal: Journal,
+    applied: &[RawValue; VALUES.len()],
+) -> Result<bool, String> {
+    let pending = match &journal.directory_open {
+        Some(open) if open.upgrade_pending => true,
+        Some(_) => return Ok(false),
+        None => false,
+    };
+    if !base_registration_matches(user, &journal, applied)? {
+        return Ok(false);
+    }
+    let external_handler = open_command_conflict(machine)? || folder_handler_conflict(user)?;
+    if !pending {
+        if external_handler || open_command_conflict(user)? {
+            return Ok(false);
+        }
+        journal.version = JOURNAL_VERSION;
+        journal.directory_open = Some(directory_open_record(user, true)?);
+        save_journal(user, &journal)?;
+    } else if external_handler {
+        cancel_upgrade(user, journal)?;
+        return Ok(true);
+    }
+
+    let result = if pending
+        && user.read(OPEN_COMMAND)?.as_ref() == Some(&applied[DIRECTORY_COMMAND])
+        && user.read(OPEN_DELEGATE)?.is_none()
+    {
+        Ok(())
+    } else {
+        write_directory_open(user, &applied[DIRECTORY_COMMAND])
+    };
+    if let Err(error) = result {
+        // Keep the old routes enabled if only the new command could not be registered.
+        return Err(match cancel_upgrade(user, journal) {
+            Ok(()) => error,
+            Err(rollback) => format!("{error}。元の設定を復元できない: {rollback}"),
+        });
+    }
+    journal.directory_open.as_mut().unwrap().upgrade_pending = false;
+    save_journal(user, &journal)?;
+    Ok(true)
+}
+
+fn cancel_upgrade(user: &Registry, mut journal: Journal) -> Result<(), String> {
+    restore_directory_open(user, &journal)?;
+    journal.version = LEGACY_JOURNAL_VERSION;
+    journal.directory_open = None;
+    save_journal(user, &journal)
 }
 
 fn enable(
@@ -308,15 +465,9 @@ fn enable(
         before,
         applied,
         new_keys,
+        directory_open: Some(directory_open_record(user, false)?),
     };
-    let data = serde_json::to_vec(&journal).map_err(|error| error.to_string())?;
-    user.write(
-        JOURNAL,
-        &RawValue {
-            kind: REG_BINARY.0,
-            data,
-        },
-    )?;
+    save_journal(user, &journal)?;
     if let Err(error) = apply(user, &journal) {
         let rollback = restore(user, &journal);
         return Err(match rollback {
@@ -328,18 +479,43 @@ fn enable(
 }
 
 fn apply(user: &Registry, journal: &Journal) -> Result<(), String> {
+    if journal.directory_open.is_some() {
+        write_directory_open(user, &journal.applied[DIRECTORY_COMMAND])?;
+    }
     for (index, address) in VALUES.into_iter().enumerate() {
         if user.read(address)? != journal.before[index] {
             return Err("切替中に別のアプリが起動設定を変更した".into());
         }
         user.write(address, &journal.applied[index])?;
     }
-    if !read_values(user)?
-        .iter()
-        .zip(&journal.applied)
-        .all(|(actual, applied)| actual.as_ref() == Some(applied))
-    {
+    if !current_registration_matches(user, journal, &journal.applied)? {
         return Err("切替中に別のアプリが起動設定を変更した".into());
+    }
+    Ok(())
+}
+
+fn write_directory_open(user: &Registry, command: &RawValue) -> Result<(), String> {
+    if open_command_conflict(user)? {
+        return Err("フォルダーの「開く」は別のアプリの設定と競合している".into());
+    }
+    user.write(OPEN_COMMAND, command)?;
+    if user.read(OPEN_COMMAND)?.as_ref() != Some(command) || user.read(OPEN_DELEGATE)?.is_some() {
+        return Err("切替中に別のアプリがフォルダーの「開く」を変更した".into());
+    }
+    Ok(())
+}
+
+fn restore_directory_open(user: &Registry, journal: &Journal) -> Result<(), String> {
+    let Some(open) = &journal.directory_open else {
+        return Ok(());
+    };
+    if user.read(OPEN_COMMAND)?.as_ref() == Some(&journal.applied[DIRECTORY_COMMAND]) {
+        user.delete(OPEN_COMMAND)?;
+    }
+    for (path, created) in DIRECTORY_OPEN_KEYS.into_iter().zip(open.new_keys).rev() {
+        if created {
+            user.delete_empty(path)?;
+        }
     }
     Ok(())
 }
@@ -361,6 +537,7 @@ fn restore(user: &Registry, journal: &Journal) -> Result<(), String> {
             }
         }
     }
+    restore_directory_open(user, journal)?;
     for (path, created) in OWNED_KEYS.into_iter().zip(journal.new_keys).rev() {
         if created {
             user.delete_empty(path)?;
@@ -618,6 +795,41 @@ mod tests {
         Path::new(r"C:\Users\名前\Altove Test\altove.exe")
     }
 
+    fn enabled_v1(user: &Registry) {
+        let mut new_keys = [false; OWNED_KEYS.len()];
+        for (missing, path) in new_keys.iter_mut().zip(OWNED_KEYS) {
+            *missing = user.open(path, KEY_READ).unwrap().is_none();
+        }
+        let journal = Journal {
+            version: LEGACY_JOURNAL_VERSION,
+            before: read_values(user).unwrap(),
+            applied: registered_values(test_exe()),
+            new_keys,
+            directory_open: None,
+        };
+        save_journal(user, &journal).unwrap();
+        apply(user, &journal).unwrap();
+    }
+
+    fn directory_command(user: &Registry, verb: PCWSTR) -> String {
+        let directory = user.open(OWNED_KEYS[0], KEY_READ).unwrap().unwrap();
+        let mut command = [0_u16; 512];
+        let mut length = command.len() as u32;
+        unsafe {
+            AssocQueryStringByKeyW(
+                ASSOCF(0),
+                ASSOCSTR_COMMAND,
+                directory.0,
+                verb,
+                Some(PWSTR(command.as_mut_ptr())),
+                &mut length,
+            )
+        }
+        .ok()
+        .unwrap();
+        String::from_utf16(&command[..length as usize - 1]).unwrap()
+    }
+
     #[test]
     fn registers_static_folder_command_and_restores_raw_defaults() {
         let fixture = Fixture::new();
@@ -633,25 +845,12 @@ mod tests {
         for (actual, expected) in read_values(&user).unwrap().iter().zip(&journal.applied) {
             assert_eq!(actual.as_ref(), Some(expected));
         }
-        let directory = user.open(OWNED_KEYS[0], KEY_READ).unwrap().unwrap();
-        let mut command = [0_u16; 512];
-        let mut length = command.len() as u32;
-        unsafe {
-            AssocQueryStringByKeyW(
-                ASSOCF(0),
-                ASSOCSTR_COMMAND,
-                directory.0,
-                PCWSTR::null(),
-                Some(PWSTR(command.as_mut_ptr())),
-                &mut length,
-            )
+        for verb in [PCWSTR::null(), w!("open")] {
+            assert_eq!(
+                directory_command(&user, verb),
+                r#""C:\Users\名前\Altove Test\altove.exe" "%1""#,
+            );
         }
-        .ok()
-        .unwrap();
-        assert_eq!(
-            String::from_utf16(&command[..length as usize - 1]).unwrap(),
-            r#""C:\Users\名前\Altove Test\altove.exe" "%1""#,
-        );
         assert_eq!(
             user.read(VALUES[2]).unwrap().unwrap().text().unwrap(),
             r#""C:\Users\名前\Altove Test\altove.exe""#
@@ -669,8 +868,127 @@ mod tests {
             Some(original)
         );
         assert!(user.read(DELEGATE).unwrap().is_none());
+        assert!(
+            user.open(DIRECTORY_OPEN_KEYS[0], KEY_READ)
+                .unwrap()
+                .is_none()
+        );
         assert!(user.open(WIN_E, KEY_READ).unwrap().is_none());
         assert!(user.open(OWNED_KEYS[5], KEY_READ).unwrap().is_none());
+    }
+
+    #[test]
+    fn upgrades_enabled_v1_and_restores_values_from_before_it_was_enabled() {
+        let fixture = Fixture::new();
+        let user = fixture.registry();
+        let machine = Fixture::new();
+        let original = RawValue::string("none");
+        user.write(VALUES[DIRECTORY_DEFAULT], &original).unwrap();
+        enabled_v1(&user);
+        let journal = load_journal(&user).unwrap().unwrap();
+        assert_eq!(journal.version, LEGACY_JOURNAL_VERSION);
+        assert!(user.read(OPEN_COMMAND).unwrap().is_none());
+        assert!(
+            upgrade_journal(
+                &user,
+                &machine.registry(),
+                journal,
+                &registered_values(test_exe()),
+            )
+            .unwrap()
+        );
+        let upgraded = load_journal(&user).unwrap().unwrap();
+        assert_eq!(upgraded.version, JOURNAL_VERSION);
+        assert!(
+            current_registration_matches(&user, &upgraded, &registered_values(test_exe())).unwrap()
+        );
+        assert_eq!(
+            directory_command(&user, w!("open")),
+            r#""C:\Users\名前\Altove Test\altove.exe" "%1""#,
+        );
+        restore(&user, &upgraded).unwrap();
+        assert_eq!(
+            user.read(VALUES[DIRECTORY_DEFAULT]).unwrap(),
+            Some(original)
+        );
+        assert!(user.read(OPEN_COMMAND).unwrap().is_none());
+        assert!(load_journal(&user).unwrap().is_none());
+    }
+
+    #[test]
+    fn competing_explicit_open_blocks_v1_upgrade_without_disabling_legacy_routes() {
+        let fixture = Fixture::new();
+        let user = fixture.registry();
+        let system_fixture = Fixture::new();
+        let machine = system_fixture.registry();
+        enabled_v1(&user);
+        let foreign = RawValue::string(r"C:\Other\manager.exe");
+        let expected = registered_values(test_exe());
+        for registry in [&machine, &user] {
+            registry.write(OPEN_COMMAND, &foreign).unwrap();
+            let journal = load_journal(&user).unwrap().unwrap();
+            assert!(!upgrade_journal(&user, &machine, journal, &expected).unwrap());
+            let retained = load_journal(&user).unwrap().unwrap();
+            assert_eq!(retained.version, LEGACY_JOURNAL_VERSION);
+            assert!(current_registration_matches(&user, &retained, &expected).unwrap());
+            assert_eq!(
+                registry.read(OPEN_COMMAND).unwrap().as_ref(),
+                Some(&foreign)
+            );
+            registry.delete(OPEN_COMMAND).unwrap();
+        }
+        user.write(OPEN_COMMAND, &foreign).unwrap();
+        restore(&user, &load_journal(&user).unwrap().unwrap()).unwrap();
+        assert_eq!(user.read(OPEN_COMMAND).unwrap(), Some(foreign));
+    }
+
+    #[test]
+    fn resumes_an_upgrade_interrupted_after_recording_or_setting_explicit_open() {
+        for already_written in [false, true] {
+            let fixture = Fixture::new();
+            let user = fixture.registry();
+            let machine = Fixture::new();
+            enabled_v1(&user);
+            let mut journal = load_journal(&user).unwrap().unwrap();
+            journal.version = JOURNAL_VERSION;
+            journal.directory_open = Some(directory_open_record(&user, true).unwrap());
+            save_journal(&user, &journal).unwrap();
+            if already_written {
+                user.write(OPEN_COMMAND, &journal.applied[DIRECTORY_COMMAND])
+                    .unwrap();
+            }
+            let expected = registered_values(test_exe());
+            assert!(upgrade_journal(&user, &machine.registry(), journal, &expected).unwrap());
+            let upgraded = load_journal(&user).unwrap().unwrap();
+            assert!(current_registration_matches(&user, &upgraded, &expected).unwrap());
+            restore(&user, &upgraded).unwrap();
+            assert!(user.open(DIRECTORY_OPEN, KEY_READ).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn cancels_a_pending_upgrade_when_a_system_handler_appears() {
+        let fixture = Fixture::new();
+        let user = fixture.registry();
+        let system_fixture = Fixture::new();
+        let machine = system_fixture.registry();
+        enabled_v1(&user);
+        let mut journal = load_journal(&user).unwrap().unwrap();
+        journal.version = JOURNAL_VERSION;
+        journal.directory_open = Some(directory_open_record(&user, true).unwrap());
+        save_journal(&user, &journal).unwrap();
+        user.write(OPEN_COMMAND, &journal.applied[DIRECTORY_COMMAND])
+            .unwrap();
+        let foreign = RawValue::string(r"C:\Other\manager.exe");
+        machine.write(OPEN_COMMAND, &foreign).unwrap();
+
+        let expected = registered_values(test_exe());
+        assert!(upgrade_journal(&user, &machine, journal, &expected).unwrap());
+        let retained = load_journal(&user).unwrap().unwrap();
+        assert_eq!(retained.version, LEGACY_JOURNAL_VERSION);
+        assert!(current_registration_matches(&user, &retained, &expected).unwrap());
+        assert!(user.read(OPEN_COMMAND).unwrap().is_none());
+        assert_eq!(machine.read(OPEN_COMMAND).unwrap(), Some(foreign));
     }
 
     #[test]
@@ -706,12 +1024,14 @@ mod tests {
         };
         user.write(VALUES[DIRECTORY_DEFAULT], &other).unwrap();
         user.write(unrelated, &other).unwrap();
+        user.write(OPEN_COMMAND, &other).unwrap();
         restore(&user, &load_journal(&user).unwrap().unwrap()).unwrap();
         assert_eq!(
             user.read(VALUES[DIRECTORY_DEFAULT]).unwrap().as_ref(),
             Some(&other)
         );
         assert_eq!(user.read(unrelated).unwrap().as_ref(), Some(&other));
+        assert_eq!(user.read(OPEN_COMMAND).unwrap().as_ref(), Some(&other));
         assert!(user.read(VALUES[2]).unwrap().is_none());
         assert!(user.read(DELEGATE).unwrap().is_none());
         assert!(load_journal(&user).unwrap().is_none());

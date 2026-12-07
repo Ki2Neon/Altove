@@ -7,7 +7,7 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -27,8 +27,8 @@ use windows::{
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE,
-            OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
-            SECURITY_SQOS_PRESENT, WriteFile,
+            FindClose, FindFirstFileW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+            SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WIN32_FIND_DATAW, WriteFile,
         },
         System::{
             IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
@@ -50,21 +50,86 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
-const MAGIC: &[u8] = b"ALT1";
+const OPEN_MAGIC: &[u8; 4] = b"ALT1";
+const SELECT_MAGIC: &[u8; 4] = b"SEL1";
 const MAX_UNITS: usize = 32_767;
-const MAX_FRAME: usize = MAX_UNITS * 2 + 4;
+const MAX_FRAME: usize = MAX_UNITS * 2 + OPEN_MAGIC.len();
 const IO_TIMEOUT_MS: u32 = 2_000;
 const UI_TIMEOUT: Duration = Duration::from_millis(1_500);
 
-pub struct Request {
-    pub initial: Option<PathBuf>,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Default,
+    Folder(PathBuf),
+    Select(PathBuf),
+}
+
+impl Target {
+    pub(crate) fn from_args(mut arguments: impl Iterator<Item = OsString>) -> io::Result<Self> {
+        let Some(argument) = arguments.next() else {
+            return Ok(Self::Default);
+        };
+        if argument == "--select" {
+            let error = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--select には項目の絶対パスを1つ指定する",
+                )
+            };
+            let path = PathBuf::from(arguments.next().ok_or_else(error)?);
+            if !path.is_absolute() || arguments.next().is_some() {
+                return Err(error());
+            }
+            let mut path = std::path::absolute(path)?;
+            if !can_select(&path) {
+                return Err(error());
+            }
+            if let Some(name) = find_literal_name(&path) {
+                path.set_file_name(name);
+            }
+            return Ok(Self::Select(path));
+        }
+        let path = PathBuf::from(argument);
+        Ok(Self::Folder(std::path::absolute(&path).unwrap_or(path)))
+    }
+}
+
+fn can_select(path: &Path) -> bool {
+    path.is_absolute() && path.file_name().is_some()
+}
+
+fn find_literal_name(path: &Path) -> Option<OsString> {
+    // FindFirstFileW accepts wildcard patterns. Selection must resolve a single literal name.
+    if path.components().any(|component| {
+        matches!(component, Component::Normal(part) if part.encode_wide().any(|unit| unit == 0 || unit == u16::from(b'*') || unit == u16::from(b'?')))
+    }) {
+        return None;
+    }
+    let mut query: Vec<_> = path.as_os_str().encode_wide().collect();
+    while query
+        .last()
+        .is_some_and(|unit| *unit == u16::from(b'\\') || *unit == u16::from(b'/'))
+    {
+        query.pop();
+    }
+    query.push(0);
+    let mut data = WIN32_FIND_DATAW::default();
+    // The returned name is the directory entry itself, including when it is a symbolic link.
+    let search = unsafe { FindFirstFileW(PCWSTR(query.as_ptr()), &mut data) }.ok()?;
+    let _ = unsafe { FindClose(search) };
+    let length = data.cFileName.iter().position(|unit| *unit == 0)?;
+    Some(OsString::from_wide(&data.cFileName[..length]))
+}
+
+pub(crate) struct Request {
+    pub target: Target,
     pub completed: flume::Sender<bool>,
 }
 
-pub fn connect(initial: Option<&Path>) -> io::Result<Option<flume::Receiver<Request>>> {
+pub(crate) fn connect(target: &Target) -> io::Result<Option<flume::Receiver<Request>>> {
     let sid = logon_sid(unsafe { GetCurrentProcess() })?;
     let name = pipe_name(&sid)?;
-    let frame = encode(initial)?;
+    let frame = encode(target)?;
     let until = Instant::now() + Duration::from_secs(3);
     loop {
         match create_server(&name, &sid) {
@@ -276,9 +341,9 @@ fn serve(pipe: OwnedHandle, sender: flume::Sender<Request>) {
         let accepted = read(pipe_handle, &mut frame)
             .ok()
             .and_then(|length| decode(&frame[..length]))
-            .is_some_and(|initial| {
+            .is_some_and(|target| {
                 let (completed, result) = flume::bounded(1);
-                sender.try_send(Request { initial, completed }).is_ok()
+                sender.try_send(Request { target, completed }).is_ok()
                     && result.recv_timeout(UI_TIMEOUT).unwrap_or(false)
             });
         if write(pipe_handle, &[u8::from(accepted)]).is_ok() {
@@ -344,36 +409,49 @@ fn write(pipe: HANDLE, buffer: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn encode(path: Option<&Path>) -> io::Result<Vec<u8>> {
-    let mut frame = MAGIC.to_vec();
-    if let Some(path) = path {
-        if !path.is_absolute() {
+fn encode(target: &Target) -> io::Result<Vec<u8>> {
+    let (magic, path) = match target {
+        Target::Default => return Ok(OPEN_MAGIC.to_vec()),
+        Target::Folder(path) => (OPEN_MAGIC, path),
+        Target::Select(path) if can_select(path) => (SELECT_MAGIC, path),
+        Target::Select(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "startup path must be absolute",
+                "selection path must be an absolute item path",
             ));
         }
-        for unit in path.as_os_str().encode_wide() {
-            if frame.len() == MAX_FRAME || unit == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid startup path length or content",
-                ));
-            }
-            frame.extend_from_slice(&unit.to_le_bytes());
+    };
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "startup path must be absolute",
+        ));
+    }
+    let mut frame = magic.to_vec();
+    for unit in path.as_os_str().encode_wide() {
+        if frame.len() == MAX_FRAME || unit == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid startup path length or content",
+            ));
         }
+        frame.extend_from_slice(&unit.to_le_bytes());
     }
     Ok(frame)
 }
 
-fn decode(frame: &[u8]) -> Option<Option<PathBuf>> {
+fn decode(frame: &[u8]) -> Option<Target> {
     if frame.len() > MAX_FRAME || !frame.len().is_multiple_of(2) {
         return None;
     }
-    let body = frame.strip_prefix(MAGIC)?;
-    if body.is_empty() {
-        return Some(None);
-    }
+    let (select, body) = if let Some(body) = frame.strip_prefix(OPEN_MAGIC) {
+        if body.is_empty() {
+            return Some(Target::Default);
+        }
+        (false, body)
+    } else {
+        (true, frame.strip_prefix(SELECT_MAGIC)?)
+    };
     let path = body
         .chunks_exact(2)
         .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
@@ -382,7 +460,11 @@ fn decode(frame: &[u8]) -> Option<Option<PathBuf>> {
         return None;
     }
     let path = PathBuf::from(OsString::from_wide(&path));
-    path.is_absolute().then_some(Some(path))
+    if select {
+        can_select(&path).then_some(Target::Select(path))
+    } else {
+        path.is_absolute().then_some(Target::Folder(path))
+    }
 }
 
 #[cfg(test)]
@@ -390,20 +472,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_arguments_distinguish_folder_open_from_selection() {
+        let parse = |args: &[&str]| Target::from_args(args.iter().copied().map(OsString::from));
+        let item = r"C:\A folder\日本語.txt";
+        assert_eq!(parse(&[]).unwrap(), Target::Default);
+        assert_eq!(
+            parse(&[r"C:\A folder"]).unwrap(),
+            Target::Folder(r"C:\A folder".into())
+        );
+        assert_eq!(
+            parse(&["--select", item]).unwrap(),
+            Target::Select(item.into())
+        );
+        for invalid in [
+            vec!["--select"],
+            vec!["--select", "relative.txt"],
+            vec!["--select", r"C:\"],
+            vec!["--select", item, "extra"],
+        ] {
+            assert_eq!(
+                parse(&invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn startup_selection_resolves_literal_name_without_wildcard_expansion() {
+        let parent =
+            std::env::temp_dir().join(format!("altove-startup-select-{}", std::process::id()));
+        std::fs::create_dir(&parent).unwrap();
+        let item = parent.join("Mixed Case 日本語.txt");
+        drop(std::fs::File::create_new(&item).unwrap());
+
+        let parse = |requested: PathBuf| {
+            Target::from_args([OsString::from("--select"), requested.into_os_string()].into_iter())
+        };
+        let alternate = parse(parent.join(r"subdirectory\..\mixed case 日本語.txt"));
+        let wildcard_path = parent.join("Mixed Case *.txt");
+        let wildcard = parse(wildcard_path.clone());
+
+        std::fs::remove_file(&item).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        assert_eq!(alternate.unwrap(), Target::Select(item));
+        assert_eq!(wildcard.unwrap(), Target::Select(wildcard_path));
+    }
+
+    #[test]
     fn startup_request_frames_preserve_native_paths_and_reject_bad_messages() {
         let path = PathBuf::from(OsString::from_wide(&[67, 58, 92, 0xdc00]));
-        assert_eq!(decode(&encode(Some(&path)).unwrap()), Some(Some(path)));
-        assert_eq!(decode(&encode(None).unwrap()), Some(None));
+        let folder = Target::Folder(path.clone());
+        let selection = Target::Select(path);
+        let old_folder_frame = b"ALT1C\0:\0\\\0\0\xdc";
+        assert_eq!(encode(&folder).unwrap(), old_folder_frame);
+        assert_eq!(decode(old_folder_frame), Some(folder));
+        assert_eq!(decode(&encode(&selection).unwrap()), Some(selection));
+        assert_eq!(encode(&Target::Default).unwrap(), b"ALT1");
+        assert_eq!(decode(b"ALT1"), Some(Target::Default));
         assert_eq!(decode(b"ALT1\0"), None);
         assert_eq!(decode(b"ALT1\0\0"), None);
+        assert_eq!(decode(b"SEL1"), None);
+        assert_eq!(decode(b"SEL1C\0:\0\\\0"), None);
+        assert_eq!(decode(b"SEL1C\0:\0\\\0a\0\0\0"), None);
+        assert_eq!(decode(b"NEW1"), None);
         assert_eq!(decode(&vec![0; MAX_FRAME + 2]), None);
-        assert!(encode(Some(Path::new("relative"))).is_err());
+        assert!(encode(&Target::Folder("relative".into())).is_err());
+        assert!(encode(&Target::Select("relative".into())).is_err());
+    }
+
+    #[test]
+    fn startup_selection_path_limits_match_folder_limits() {
+        let path = format!(r"C:\{}", "a".repeat(MAX_UNITS - 3));
+        let selection = Target::Select(PathBuf::from(&path));
+        let frame = encode(&selection).unwrap();
+        assert_eq!(frame.len(), MAX_FRAME);
+        assert_eq!(decode(&frame), Some(selection));
+        assert!(encode(&Target::Select(format!("{path}a").into())).is_err());
     }
 
     #[test]
     fn same_logon_client_delivers_one_native_path_and_receives_window_result() {
         let sid = logon_sid(unsafe { GetCurrentProcess() }).unwrap();
-        for accepted in [true, false] {
+        for (target, accepted) in [
+            (Target::Folder(r"C:\A folder\日本語".into()), true),
+            (Target::Select(r"C:\A folder\日本語.txt".into()), true),
+            (Target::Select(r"C:\A folder\missing.txt".into()), false),
+        ] {
             let name = wide(format!(
                 r"\\.\pipe\Altove-startup-test-{}-{sid}-{accepted}",
                 std::process::id()
@@ -416,10 +570,9 @@ mod tests {
             assert_eq!(pid, std::process::id());
             assert_eq!(server_sid, sid);
             let worker = std::thread::spawn(move || serve(server, sender));
-            let path = PathBuf::from(r"C:\A folder\日本語");
-            write(raw(&client), &encode(Some(&path)).unwrap()).unwrap();
+            write(raw(&client), &encode(&target).unwrap()).unwrap();
             let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
-            assert_eq!(request.initial, Some(path));
+            assert_eq!(request.target, target);
             request.completed.send(accepted).unwrap();
             let mut reply = [0];
             assert_eq!(read(raw(&client), &mut reply).unwrap(), 1);

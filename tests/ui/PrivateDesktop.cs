@@ -59,7 +59,8 @@ public sealed class PrivateDesktop : IDisposable
     public uint ProcessId { get; }
 
     public PrivateDesktop(string executable, string folder, string caseDirectory, string settingsJson,
-        bool allowExplorerMigration = false, IReadOnlyDictionary<string, string> extraEnvironment = null)
+        bool allowExplorerMigration = false, IReadOnlyDictionary<string, string> extraEnvironment = null,
+        bool selectItem = false)
     {
         string directory = Path.GetFullPath(caseDirectory);
         Directory.CreateDirectory(directory);
@@ -101,7 +102,8 @@ public sealed class PrivateDesktop : IDisposable
             if (!SetInformationJobObject(job, ExtendedJobLimits, ref limits, (uint)Marshal.SizeOf<JobLimits>()))
                 throw LastError("SetInformationJobObject");
 
-            var info = Launch(copy, folder, directory, profile, temporary, extraEnvironment: extraEnvironment);
+            var info = Launch(copy, folder, directory, profile, temporary,
+                extraEnvironment: extraEnvironment, selectItem: selectItem);
             using var thread = new SafeFileHandle(info.Thread, true);
             process = new SafeFileHandle(info.Process, true);
             ProcessId = info.ProcessId;
@@ -129,14 +131,14 @@ public sealed class PrivateDesktop : IDisposable
         return reader.ReadToEnd();
     }
 
-    public void LaunchAnother(string folder)
+    public void LaunchAnother(string folder, bool selectItem = false)
     {
         ThrowIfDisposed();
         string directory = Path.GetDirectoryName(StandardOutputPath);
         string profile = Path.GetDirectoryName(Path.GetDirectoryName(PreferencesPath));
         string logName = "launcher-" + Guid.NewGuid().ToString("N");
         var launch = Launch(Path.Combine(directory, "altove.exe"), folder, directory, profile,
-            Path.Combine(directory, "tmp"), logName);
+            Path.Combine(directory, "tmp"), logName, selectItem: selectItem);
         using var thread = new SafeFileHandle(launch.Thread, true);
         using var launcher = new SafeFileHandle(launch.Process, true);
         if (WaitForSingleObject(launcher, 6000) != ObjectSignaled)
@@ -710,7 +712,7 @@ public sealed class PrivateDesktop : IDisposable
     }
 
     private ProcessInfo Launch(string executable, string folder, string directory, string profile, string temporary,
-        string logName = null, IReadOnlyDictionary<string, string> extraEnvironment = null)
+        string logName = null, IReadOnlyDictionary<string, string> extraEnvironment = null, bool selectItem = false)
     {
         using var input = OpenHandle("NUL", 0x80000000, 3); // GENERIC_READ, OPEN_EXISTING
         string outputPath = logName == null ? StandardOutputPath : Path.Combine(directory, logName + ".stdout.log");
@@ -735,6 +737,8 @@ public sealed class PrivateDesktop : IDisposable
             block.Append(variable.Key).Append('=').Append(variable.Value).Append('\0');
         block.Append('\0');
         var command = new StringBuilder(QuotePath(executable));
+        if (selectItem)
+            command.Append(" --select");
         if (!string.IsNullOrEmpty(folder))
             command.Append(' ').Append(QuotePath(Path.GetFullPath(folder)));
 

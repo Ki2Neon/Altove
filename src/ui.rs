@@ -45,6 +45,7 @@ use crate::{
     search::{self, Search},
     shell::{self, Shell},
     shortcuts::{Command, KeyboardShortcuts, SHORTCUTS},
+    startup::Target,
 };
 use controls::{MenuEditor, MenuFallback, Popup, SettingsPanel, ShellPreview};
 use model::{Item, ItemId, Items, Location};
@@ -93,12 +94,12 @@ impl Settings {
     }
 }
 
-pub fn start(initial: Option<PathBuf>, home: PathBuf, app: &mut App) -> gpui::Result<()> {
+pub fn start(target: Target, home: PathBuf, app: &mut App) -> gpui::Result<()> {
     let (prefs, store) = PrefsStore::open();
     bind_shortcuts(&prefs.keyboard_shortcuts, app);
     intercept_shortcuts(app);
     let settings = Settings(Rc::new((RefCell::new(prefs), store)));
-    open_startup_window(initial, home, settings, app)
+    open_startup_window(target, home, settings, app)
 }
 
 pub fn receive_startups(app: &mut App, requests: flume::Receiver<crate::startup::Request>) {
@@ -115,12 +116,12 @@ pub fn receive_startups(app: &mut App, requests: flume::Receiver<crate::startup:
         return;
     };
     app.spawn(async move |app| {
-        while let Ok(crate::startup::Request { initial, completed }) = requests.recv_async().await {
+        while let Ok(crate::startup::Request { target, completed }) = requests.recv_async().await {
             if completed.is_disconnected() {
                 continue;
             }
             let result =
-                app.update(|app| open_startup_window(initial, home.clone(), settings.clone(), app));
+                app.update(|app| open_startup_window(target, home.clone(), settings.clone(), app));
             let _ = completed.try_send(matches!(&result, Ok(Ok(()))));
             match result {
                 Ok(Ok(())) => {}
@@ -133,11 +134,21 @@ pub fn receive_startups(app: &mut App, requests: flume::Receiver<crate::startup:
 }
 
 fn open_startup_window(
-    initial: Option<PathBuf>,
+    target: Target,
     home: PathBuf,
     settings: Settings,
     app: &mut App,
 ) -> gpui::Result<()> {
+    let (initial, reveal) = match target {
+        Target::Default => (None, None),
+        Target::Folder(path) => (Some(path), None),
+        Target::Select(path) => {
+            let parent = path.parent().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "親フォルダーがありません")
+            })?;
+            (Some(parent.to_path_buf()), Some(path))
+        }
+    };
     let (location, fallback_to_home) = {
         let prefs = settings.0.0.borrow();
         let fallback_to_home = initial.is_none() && prefs.startup == Startup::Last;
@@ -154,8 +165,13 @@ fn open_startup_window(
         (location, fallback_to_home)
     };
     let handle = open_window(location, home, settings, None, None, app)?;
-    if fallback_to_home {
-        let _ = handle.update(app, |this, _, _| this.fallback_to_home = true);
+    if fallback_to_home || reveal.is_some() {
+        handle.update(app, |this, _, _| {
+            this.fallback_to_home = fallback_to_home;
+            if let Some(pending) = &mut this.current_mut().pending {
+                pending.reveal = reveal;
+            }
+        })?;
     }
     app.activate(true);
     Ok(())
@@ -233,6 +249,7 @@ struct Pending {
     started: Instant,
     changed: bool,
     search_departure: Option<SearchCheckpoint>,
+    reveal: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -298,6 +315,7 @@ struct Tab {
     selected: HashSet<ItemId>,
     cursor: Option<usize>,
     anchor: Option<usize>,
+    scroll_to_cursor: bool,
     scroll: UniformListScrollHandle,
     horizontal_scroll: ScrollHandle,
     scroll_wheel: scrolling::WheelState,
@@ -326,6 +344,7 @@ impl Tab {
             selected: HashSet::new(),
             cursor: None,
             anchor: None,
+            scroll_to_cursor: false,
             scroll: UniformListScrollHandle::new(),
             horizontal_scroll: ScrollHandle::default(),
             scroll_wheel: scrolling::WheelState::default(),
@@ -457,6 +476,7 @@ impl Tab {
         self.selected.clear();
         self.cursor = None;
         self.anchor = None;
+        self.scroll_to_cursor = false;
     }
 
     fn select(&mut self, row: usize, extend: bool, toggle: bool, range: Option<Vec<usize>>) {
@@ -900,6 +920,7 @@ impl Explorer {
             started: Instant::now(),
             changed: false,
             search_departure,
+            reveal: None,
         });
         let key = tab.key();
         if let Some(path) = location.path() {
@@ -1176,6 +1197,16 @@ impl Explorer {
             tab.cursor = cursor;
             tab.anchor = cursor;
             tab.selected = selected;
+        }
+        if let Some(path) = pending.reveal {
+            if let Some(name) = path.file_name()
+                && let Some(row) = tab.entries.iter().position(|entry| entry.name == name)
+            {
+                tab.select(row, false, false, None);
+                tab.scroll_to_cursor = true;
+            } else {
+                tab.warning = Some(format!("{} を一覧で選択できません", path.display()));
+            }
         }
         let view = tab.id;
         if let Some(path) = location.path() {
@@ -2644,6 +2675,7 @@ mod tests {
             started: Instant::now(),
             changed: false,
             search_departure: None,
+            reveal: None,
         });
         let moved = tab.transfer();
         assert_eq!(moved.destination, Location::Home);

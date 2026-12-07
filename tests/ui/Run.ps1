@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory, ParameterSetName = 'Run')]
     [ValidateSet('ContextMenu', 'ContextMenuLayout', 'ThemeGroups', 'NativeMenu', 'ThemedWindowsMenu',
-        'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', 'TitleBar',
+        'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', 'StartupSelection', 'TitleBar',
         'QuickAccessMenu', 'QuickAccessPins', 'MenuCascade', 'MenuTiming', 'WindowDrag', 'FolderSizes',
         'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', 'MenuKeyboard', 'MenuEditing',
         'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
@@ -45,6 +45,7 @@ if ($List) {
     'ColumnInsertion     詳細列の挿入線と並べ替えの保存を検証'
     'QuickAccess         グループ展開と入れ子のショートカットを検証'
     'WindowAndAddress    パス補完、マウス履歴、追加起動とタブ統合を検証'
+    'StartupSelection   --select による未起動時・起動済みの項目選択とスクロールを検証'
     'TitleBar            タブとウィンドウ操作が同じ行にあり、両方操作できることを検証'
     'QuickAccessMenu     左ペインの右クリックメニューとクイックアクセスからの削除を検証'
     'QuickAccessPins     タブとフォルダーをクイックアクセスに追加し、ファイルの拒否と再起動後の保持を検証'

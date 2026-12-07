@@ -83,6 +83,9 @@ namespace Altove.UiTests
                 case "WindowAndAddress":
                     WindowAndAddress(executable, artifactDirectory);
                     break;
+                case "StartupSelection":
+                    StartupSelection(executable, artifactDirectory);
+                    break;
                 case "TitleBar":
                     TitleBar(executable, artifactDirectory);
                     break;
@@ -739,6 +742,8 @@ namespace Altove.UiTests
                 frame.CountColor(0, 0, frame.Width, frame.Height, interior, tolerance) >= 8
                 && frame.CountColor(0, 0, frame.Width, frame.Height, edge, tolerance) >= 3;
 
+            if (FileVersionInfo.GetVersionInfo(executable).FileDescription != "Altove")
+                throw new InvalidOperationException("The executable file description was not Altove.");
             VisualFrame embedded = VisualCapture.CaptureIconFile(executable);
             embedded.Save(Path.Combine(artifacts, "executable-icon.png"));
             if (!HasColors(embedded, 0x126e70, 0x183036))
@@ -2318,6 +2323,61 @@ namespace Altove.UiTests
                 && content.Count(frame, DraculaInk, 24) >= restoredScale.Pixels(15)
                     ? null : "A restart did not restore the compact automatic width and readable label.");
             RequireCleanExit(restored);
+        }
+
+        private static void StartupSelection(string executable, string artifacts)
+        {
+            static string Seed(string parent, string marker)
+            {
+                Directory.CreateDirectory(parent);
+                for (int index = 0; index < 60; index++)
+                    File.WriteAllText(Path.Combine(parent, $"row-{index:00}.txt"), "Decoy");
+                string item = Path.Combine(parent, "zzz 選択 対象.txt");
+                File.WriteAllText(item, marker);
+                return item;
+            }
+
+            string coldParent = Path.Combine(artifacts, "cold 起動先");
+            string warmParent = Path.Combine(artifacts, "warm 起動先");
+            string coldItem = Seed(coldParent, "Cold item");
+            string warmItem = Seed(warmParent, "Warm item");
+            using var desktop = new PrivateDesktop(executable, coldItem, artifacts, DraculaSettings, selectItem: true);
+            IntPtr cold = desktop.WaitForWindow(Path.GetFileName(coldParent));
+
+            void ExpectSelectedItem(IntPtr window, string item, string marker, string capture)
+            {
+                var client = desktop.Client(window);
+                var scale = new Scale(client.Dpi);
+                var rows = new Region(scale.Pixels(35), scale.Pixels(162),
+                    scale.Pixels(350), client.Height - scale.Pixels(205));
+                WaitForFrame(window, artifacts, capture, frame =>
+                    rows.Count(frame, DraculaSelected, 8) > scale.Pixels(600)
+                        ? null : "The selected row was not scrolled into view.");
+
+                // Renaming verifies the exact selected file without using the shared clipboard.
+                desktop.Key(window, 0x71); // F2
+                var editor = new Region(scale.Pixels(130), scale.Pixels(132), scale.Pixels(270), scale.Pixels(24));
+                WaitForFrame(window, artifacts, capture + "-rename", frame =>
+                    editor.Count(frame, DraculaSelected, 5) > scale.Pixels(60)
+                        ? null : "F2 did not edit the selected item.");
+                const string replacement = "selected-item-renamed.txt";
+                desktop.TypeText(window, replacement);
+                desktop.Key(window, 0x0d); // Enter
+                string renamed = Path.Combine(Path.GetDirectoryName(item)!, replacement);
+                WaitForState(() => File.Exists(renamed), "The selected item was not renamed.");
+                if (File.Exists(item) || File.ReadAllText(renamed) != marker)
+                    throw new InvalidOperationException("A different item was selected for rename.");
+            }
+
+            ExpectSelectedItem(cold, coldItem, "Cold item", "startup-selection-cold");
+            desktop.LaunchAnother(warmItem, selectItem: true);
+            IntPtr warm = desktop.WaitForWindow(Path.GetFileName(warmParent));
+            if (warm == cold || desktop.ExplorerWindows().Count != 2)
+                throw new InvalidOperationException("The selection launch did not open a new window in the original process.");
+            ExpectSelectedItem(warm, warmItem, "Warm item", "startup-selection-warm");
+            desktop.CloseWindow(warm);
+            WaitForState(() => desktop.ExplorerWindows().Count == 1, "The forwarded window did not close.");
+            RequireCleanExit(desktop);
         }
 
         private static void WindowAndAddress(string executable, string artifacts)
