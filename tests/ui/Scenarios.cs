@@ -651,14 +651,21 @@ namespace Altove.UiTests
             string settings = DraculaSettings[..^1] + ",\"appearance\":{\"items\":{"
                 + string.Join(",", new[] { "new-folder", "cut", "copy", "paste", "rename", "delete" }
                     .Select(key => $"\"toolbar:{key}\":\"hidden\""))
-                + "," + string.Join(",", new[] { "view", "sort", "group" }
+                + "," + string.Join(",", new[] { "navigation-pane", "view", "sort", "group" }
                     .Select(key => $"\"toolbar:{key}\":\"icon_only\"")) + "}}}";
             using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
             IntPtr owner = desktop.WaitForWindow("dropdown-root");
             WaitForWatchedListing(desktop);
             var scale = new Scale(desktop.Client(owner).Dpi);
-            foreach (var (name, left) in new[] { ("view", 8), ("sort", 60), ("group", 112) })
+            // The fixture uses full-width icon buttons. Padding, navigation, separator, and gap precede the first menu.
+            const int firstMenuLeft = 8 + 32 + 11 + 2;
+            const int menuStride = 50 + 2;
+            const int buttonBottomY = 123;
+            var names = new[] { "view", "sort", "group" };
+            for (int index = 0; index < names.Length; index++)
             {
+                string name = names[index];
+                int left = firstMenuLeft + index * menuStride;
                 WindowBounds OpenAt(int x, int y, string capture)
                 {
                     desktop.Click(owner, scale.Pixels(x), scale.Pixels(y));
@@ -673,9 +680,9 @@ namespace Altove.UiTests
                     return bounds;
                 }
 
-                WindowBounds first = OpenAt(left + 6, 105, $"dropdown-{name}-first");
-                WindowBounds second = OpenAt(left + 43, 116, $"dropdown-{name}-second");
-                var buttonBottom = desktop.ScreenCoordinates(owner, scale.Pixels(left), scale.Pixels(123));
+                WindowBounds first = OpenAt(left + 6, buttonBottomY - 18, $"dropdown-{name}-first");
+                WindowBounds second = OpenAt(left + 43, buttonBottomY - 7, $"dropdown-{name}-second");
+                var buttonBottom = desktop.ScreenCoordinates(owner, scale.Pixels(left), scale.Pixels(buttonBottomY));
                 if (first != second
                     || Math.Abs(first.X - buttonBottom.X) > scale.Pixels(2)
                     || Math.Abs(first.Y - buttonBottom.Y) > scale.Pixels(5))
