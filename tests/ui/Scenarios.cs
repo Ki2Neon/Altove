@@ -134,6 +134,9 @@ namespace Altove.UiTests
                 case "SettingsFolderPicker":
                     SettingsFolderPicker(executable, artifactDirectory);
                     break;
+                case "KeyboardShortcuts":
+                    KeyboardShortcuts(executable, artifactDirectory);
+                    break;
                 case "ActionHighlight":
                     ActionHighlight(executable, artifactDirectory);
                     break;
@@ -1245,6 +1248,115 @@ namespace Altove.UiTests
                 throw new InvalidOperationException("The duplicate folder was persisted.");
             desktop.Key(owner, Escape);
             RequireCleanExit(desktop);
+        }
+
+        private static void KeyboardShortcuts(string executable, string artifacts)
+        {
+            const string folderName = "keys";
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, folderName)).FullName;
+            const int keyT = 0x54;
+            const int keyY = 0x59;
+
+            bool BindingIsSaved(PrivateDesktop desktop, bool reset)
+            {
+                using var settings = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                if (!settings.RootElement.TryGetProperty("keyboard_shortcuts", out var shortcuts)
+                    || !shortcuts.TryGetProperty("new_tab", out var binding))
+                    return reset;
+                return !reset && binding.EnumerateArray().Select(key => key.GetString())
+                    .SequenceEqual(new[] { "ctrl-y" });
+            }
+
+            void CheckTabKeys(PrivateDesktop desktop, IntPtr window, string output, bool customized)
+            {
+                var scale = new Scale(desktop.Client(window).Dpi);
+                var secondTab = new Region(scale.Pixels(170), scale.Pixels(7), scale.Pixels(100), scale.Pixels(5));
+                desktop.Chord(window, ConsoleModifiers.Control, customized ? keyT : keyY);
+                Thread.Sleep(200);
+                WaitForFrame(window, output, "unassigned-key", frame =>
+                    secondTab.Count(frame, DraculaAccent, 12) < scale.Pixels(25)
+                        ? null : "The unassigned key still opened a tab.");
+                desktop.Chord(window, ConsoleModifiers.Control, customized ? keyY : keyT);
+                WaitForFrame(window, output, "assigned-key", frame =>
+                    secondTab.Count(frame, DraculaAccent, 12) >= scale.Pixels(60)
+                        ? null : "The assigned key did not open a tab.");
+                desktop.Chord(window, ConsoleModifiers.Control, 0x57); // Ctrl+W
+                WaitForFrame(window, output, "second-tab-closed", frame =>
+                    secondTab.Count(frame, DraculaAccent, 12) < scale.Pixels(25)
+                        ? null : "The second tab did not close.");
+            }
+
+            void SetBinding(PrivateDesktop desktop, IntPtr window, string output, bool reset)
+            {
+                var client = desktop.Client(window);
+                var scale = new Scale(client.Dpi);
+                int left = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(840)) / 2);
+                int right = client.Width - left;
+                int top = scale.Pixels(TabRowHeight) + Math.Max(scale.Pixels(16),
+                    (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
+                var header = new Region(left + scale.Pixels(12), top + scale.Pixels(8),
+                    scale.Pixels(60), scale.Pixels(30));
+                var dialogEdge = new Region(left - scale.Pixels(1), top + scale.Pixels(74),
+                    scale.Pixels(3), scale.Pixels(55));
+                var rowLabel = new Region(left + scale.Pixels(160), top + scale.Pixels(108),
+                    scale.Pixels(110), scale.Pixels(40));
+                var result = new Region(left + scale.Pixels(156), top + scale.Pixels(66),
+                    right - left - scale.Pixels(184), scale.Pixels(85));
+
+                desktop.Click(window, client.Width - scale.Pixels(28), scale.Pixels(108));
+                VisualFrame settings = WaitForFrame(window, output, "shortcut-settings-open", frame =>
+                    header.Count(frame, DraculaInk, 25) > scale.Pixels(10) ? null : "Settings did not open.");
+                desktop.TypeText(window, reset ? "新しいタブ Ctrl+Y" : "新しいタブ Ctrl+T");
+                VisualFrame filtered = WaitForFrame(window, output, "shortcut-settings-filtered", frame =>
+                    rowLabel.FindFirstRow(frame, DraculaInk) >= 0 && result.CountDifferent(frame, settings, 12) > 100
+                        ? null : "Settings search did not show the new-tab shortcut.");
+                int y = rowLabel.FindFirstRow(filtered, DraculaInk) + scale.Pixels(6);
+                desktop.Click(window, right - scale.Pixels(reset ? 60 : 125), y);
+                if (!reset)
+                {
+                    VisualFrame capture = WaitForFrame(window, output, "shortcut-key-capture", frame =>
+                        result.CountDifferent(frame, filtered, 15) >= scale.Pixels(70)
+                            ? null : "The existing binding did not enter capture mode.");
+                    desktop.Chord(window, ConsoleModifiers.Control, 0x4e); // Ctrl+N is assigned to New Window.
+                    var error = new Region(left + scale.Pixels(160), y + scale.Pixels(15),
+                        scale.Pixels(340), scale.Pixels(38));
+                    WaitForFrame(window, output, "shortcut-conflict", frame =>
+                        error.CountDifferent(frame, capture, 15) >= scale.Pixels(45)
+                            && error.Count(frame, DraculaMuted, 25) >= scale.Pixels(35)
+                            ? null : "A conflicting shortcut did not show a validation message.");
+                    if (!BindingIsSaved(desktop, reset: true) || desktop.ExplorerWindows().Count != 1)
+                        throw new InvalidOperationException("A conflicting shortcut changed the assignment or opened a window.");
+                    desktop.Chord(window, ConsoleModifiers.Control, keyY);
+                }
+                WaitForState(() => BindingIsSaved(desktop, reset),
+                    reset ? "Reset did not clear the new-tab override." : "The new binding was not saved.");
+
+                desktop.Click(window, right - scale.Pixels(45), top + scale.Pixels(26));
+                WaitForFrame(window, output, "shortcut-settings-closed", frame =>
+                    dialogEdge.Count(frame, DraculaBorder, 12) < scale.Pixels(20) ? null : "Settings did not close.");
+            }
+
+            string persisted;
+            using (var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings))
+            {
+                IntPtr window = desktop.WaitForWindow(folderName);
+                WaitForWatchedListing(desktop);
+                SetBinding(desktop, window, artifacts, reset: false);
+                string remapped = Directory.CreateDirectory(Path.Combine(artifacts, "remapped")).FullName;
+                CheckTabKeys(desktop, window, remapped, customized: true);
+                RequireCleanExit(desktop);
+                persisted = ReadShared(desktop.PreferencesPath);
+            }
+
+            string reopened = Directory.CreateDirectory(Path.Combine(artifacts, "reopened")).FullName;
+            using var restarted = new PrivateDesktop(executable, root, reopened, persisted);
+            IntPtr owner = restarted.WaitForWindow(folderName);
+            WaitForWatchedListing(restarted);
+            CheckTabKeys(restarted, owner, reopened, customized: true);
+            string restored = Directory.CreateDirectory(Path.Combine(artifacts, "restored")).FullName;
+            SetBinding(restarted, owner, restored, reset: true);
+            CheckTabKeys(restarted, owner, restored, customized: false);
+            RequireCleanExit(restarted);
         }
 
         private static void MenuEditing(string executable, string artifacts)

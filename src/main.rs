@@ -9,6 +9,7 @@ mod prefs;
 mod presentation;
 mod search;
 mod shell;
+mod shortcuts;
 mod startup;
 mod theme;
 mod ui;
@@ -37,8 +38,6 @@ fn main() {
     Application::new()
         .with_assets(ui::icons::MaterialAssets)
         .run(move |app: &mut App| {
-            input::bind_keys(app);
-            ui::bind_keys(app);
             app.on_window_closed(|app| {
                 if app.windows().is_empty() {
                     app.quit();

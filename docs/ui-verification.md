@@ -55,6 +55,7 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `IconLabels` はアイコン表示4サイズで、日本語や長い名称がアイコンと同時に表示されることを検証する。
 - `BlankClick` は空白へのクリックで選択と入力フォーカスを解除し、検索語と結果を維持することを検証する。
 - `SettingsFolderPicker` は「場所と履歴」で開く Altove のダイアログでフォルダーを選び、クイックアクセスに登録する操作を検証する。
+- `KeyboardShortcuts` は「キーボードショートカット」で重複したキーの拒否、新しいタブの割り当て変更と即時反映、再起動後の保持、既定値への復帰を検証する。
 - `ActionHighlight` は閉じる・削除系のボタンの赤い強調と、無効な操作や最小化ボタンの描画を検証する。
 
 ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu`、`ExplorerMigration`、`LoadingProgress` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。`NativeMenu` は指定された非入力デスクトップ上で最前面チェックを省き、Windows のメニューを描画する。通常の Release の最前面制御は、このケースでは未検証。`ExplorerMigration` は同機能で Explorer 設定の模擬入力を受け取る。`LoadingProgress` はケースで指定したパスまたは検索語の処理を一時停止し、描画を取得する。これらのケースで `-Binary` を使う場合も、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)

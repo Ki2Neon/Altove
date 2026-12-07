@@ -2417,10 +2417,9 @@ impl Render for Explorer {
                 this.dispatch(shortcut.0, window, cx)
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if (event.keystroke.key == "escape"
+                if event.keystroke.key == "escape"
                     && (this.finish_column_resize(true, window, cx)
-                        || this.cancel_marquee(window, cx)))
-                    || this.handle_popup_key(event, window, cx)
+                        || this.cancel_marquee(window, cx))
                 {
                     window.prevent_default();
                     cx.stop_propagation();

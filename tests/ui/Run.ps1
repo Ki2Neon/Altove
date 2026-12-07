@@ -7,7 +7,7 @@ param(
         'QuickAccessMenu', 'QuickAccessPins', 'MenuCascade', 'MenuTiming', 'WindowDrag', 'FolderSizes',
         'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', 'MenuKeyboard', 'MenuEditing',
         'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
-        'BlankClick', 'SettingsFolderPicker', 'ActionHighlight', 'NestedSearch',
+        'BlankClick', 'SettingsFolderPicker', 'KeyboardShortcuts', 'ActionHighlight', 'NestedSearch',
         'SearchHistory', 'SearchOptions', 'DetailsColumns', 'DetailsGrid', 'ExplorerMigration', 'ToolbarDropdown',
         'AddressClickMode', 'LoadingProgress', IgnoreCase = $false)]
     [string[]]$Scenario,
@@ -59,6 +59,7 @@ if ($List) {
     'IconLabels         日本語・長い名前を含む4サイズのアイコン表示を検証'
     'BlankClick         空白クリックによる選択と入力の解除、検索の維持を検証'
     'SettingsFolderPicker  設定内でのフォルダー選択、追加、入力エラー、キャンセルを検証'
+    'KeyboardShortcuts      キーの重複拒否、再割り当て、再起動後の保持、既定値への復帰を検証'
     'ActionHighlight    ライト・ダークでの赤い強調と無効・通常ボタンの描画を検証'
     'NestedSearch       階層アイコンの表示とネスト検索の切替を検証'
     'SearchHistory      検索結果からの階層移動と検索状態の復元を検証'
