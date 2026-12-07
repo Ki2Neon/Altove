@@ -6,14 +6,22 @@ GitHub Actions は `main` への push、`main` 向けの Pull Request、手動�
 
 ## リリース
 
-公開するコミットにバージョンタグを付けて push する。
+`docs/releases/<タグ名>.md` に、利用者が確認できる変更を日本語で記載する。見出しは `### 追加`、`### 改善`、`### 修正`、`### 互換性` から該当するものを選ぶ。見出しの下に変更を箇条書きで少なくとも1件記載する。
+
+```markdown
+### 追加
+
+- 設定に、起動時に表示する場所を選べる項目を追加。
+```
+
+リリースノートを公開対象のコミットに含め、そのコミットにバージョンタグを付けて push する。たとえば `v0.1.0` のリリースノートは `docs/releases/v0.1.0.md` に置く。
 
 ```powershell
 git tag -a v0.1.0 -m "Altove 0.1.0"
-git push origin v0.1.0
+git push --atomic origin main v0.1.0
 ```
 
-タグのビルドが成功すると、GitHub Release に `Altove-v0.1.0-windows-x64.msi`、`Altove-v0.1.0-windows-x64.zip` とそれぞれの `.sha256` が公開される。`v0.1.0-rc.1` のようなタグはプレリリースになる。通常の push・Pull Request・手動実行では Actions の成果物を生成する。 [GitHub CLI のリリース作成](https://cli.github.com/manual/gh_release_create)
+タグのビルドと検証が成功すると、タグが指すコミットの Markdown を本文として GitHub Release を公開する。リリースノートの欠落、空ファイル、有効な見出し内に変更項目がない場合は公開処理が失敗する。成果物は `Altove-v0.1.0-windows-x64.msi`、`Altove-v0.1.0-windows-x64.zip` とそれぞれの `.sha256`。`v0.1.0-rc.1` のようなタグはプレリリースになる。通常の push・Pull Request・手動実行では Actions の成果物を生成する。 [GitHub CLI のリリース作成](https://cli.github.com/manual/gh_release_create)
 
 ## MSI でインストールする
 
