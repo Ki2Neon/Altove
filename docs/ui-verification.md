@@ -43,13 +43,17 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `MarqueeSelection` は空白からの逆方向の矩形選択、下端での自動スクロール、Esc で選択が元に戻ることを検証する。
 - `DescendantAddress` は配下の候補、監視による再読込後の候補の復元、ファイル候補から親フォルダーへの移動を検証する。
 - `NestedSearch` は検索欄横の階層アイコンの位置、ボタン背景で分かるオン・オフ、検索範囲の切替を検証する。
+- `SearchHistory` は検索結果から開いたフォルダーを1段ずつ戻り、検索語、選択、スクロールが復元されることを検証する。
+- `SearchOptions` は大小文字、単語全体、正規表現の組み合わせと無効な式の表示を検証する。
+- `DetailsColumns` は見出し右クリックでの列の切替、境界ドラッグによる手動幅、ダブルクリックによる自動幅への復帰と保存を検証する。
+- `ExplorerMigration` は模擬 Explorer の設定と固定フォルダーを使用し、確認画面、適用、起動時の案内抑止を検証する。
 - `PaneToolbar` は狭幅でもツールバーの右端から詳細・プレビューを独立して切り替え、設定を開けることを検証する。
 - `IconLabels` はアイコン表示4サイズで、日本語や長い名称がアイコンと同時に表示されることを検証する。
 - `BlankClick` は空白へのクリックで選択と入力フォーカスを解除し、検索語と結果を維持することを検証する。
 - `SettingsFolderPicker` は「場所と履歴」で開く Altove のダイアログでフォルダーを選び、クイックアクセスに登録する操作を検証する。
 - `ActionHighlight` は閉じる・削除系のボタンの赤い強調と、無効な操作や最小化ボタンの描画を検証する。
 
-ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。このビルドでは、テストランナーが指定した非入力デスクトップ上でのみ最前面チェックを省き、Windows のメニューを実際に描画する。通常の Release の最前面制御は、このケースでは未検証。`-Binary` と `NativeMenu` を併用するなら、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
+ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu` と `ExplorerMigration` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。`NativeMenu` は指定された非入力デスクトップ上で最前面チェックを省き、Windows のメニューを描画する。通常の Release の最前面制御は、このケースでは未検証。`ExplorerMigration` は同機能で Explorer 設定の模擬入力を受け取る。両ケースで `-Binary` を使う場合も、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
 
 ## 証跡と隔離
 

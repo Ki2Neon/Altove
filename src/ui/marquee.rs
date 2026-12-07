@@ -271,7 +271,9 @@ impl Element for Input {
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
             if phase == DispatchPhase::Capture {
                 let _ = view.update(app, |this, cx| {
-                    if this.move_marquee(event, window, cx) {
+                    if (event.dragging() && this.move_column_resize(event.position.x, cx))
+                        || this.move_marquee(event, window, cx)
+                    {
                         cx.stop_propagation();
                     }
                 });
@@ -281,7 +283,12 @@ impl Element for Input {
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
             if phase == DispatchPhase::Capture {
                 let _ = view.update(app, |this, cx| {
-                    if this.finish_marquee(event, window, cx) {
+                    let resize = event.button == MouseButton::Left
+                        && this.move_column_resize(event.position.x, cx);
+                    if resize {
+                        this.finish_column_resize(false, window, cx);
+                    }
+                    if resize || this.finish_marquee(event, window, cx) {
                         cx.stop_propagation();
                     }
                 });

@@ -8,6 +8,7 @@ use std::time::SystemTime;
 #[path = "presentation/assets.rs"]
 mod assets;
 pub(crate) mod devices;
+pub(crate) mod explorer_migration;
 #[path = "presentation/namespace.rs"]
 mod namespace;
 
@@ -75,6 +76,9 @@ pub enum Request {
         place: Place,
     },
     KnownFolders,
+    ExplorerMigration {
+        token: u64,
+    },
     Icon {
         token: u64,
         target: AssetTarget,
@@ -100,6 +104,10 @@ pub enum Event {
     KnownFolders {
         result: Result<Vec<KnownFolder>, String>,
     },
+    ExplorerMigration {
+        token: u64,
+        result: Result<explorer_migration::Snapshot, String>,
+    },
     Icon {
         token: u64,
         result: Result<IconImage, String>,
@@ -118,6 +126,7 @@ impl Request {
     fn token(&self) -> Option<u64> {
         match self {
             Self::List { token, .. }
+            | Self::ExplorerMigration { token }
             | Self::Icon { token, .. }
             | Self::Details { token, .. }
             | Self::Preview { token, .. } => Some(*token),
@@ -133,6 +142,10 @@ impl Request {
             },
             Self::KnownFolders => Event::KnownFolders {
                 result: ready.and_then(|()| namespace::known_folders()),
+            },
+            Self::ExplorerMigration { token } => Event::ExplorerMigration {
+                token,
+                result: ready.map(|()| explorer_migration::read(canceled)),
             },
             Self::Icon {
                 token,
@@ -179,7 +192,8 @@ impl Presentation {
             Request::List {
                 place: Place::Network | Place::Shell(_),
                 ..
-            } => &self.remote_list,
+            }
+            | Request::ExplorerMigration { .. } => &self.remote_list,
             Request::List { .. } | Request::KnownFolders => &self.list,
             Request::Icon {
                 target: AssetTarget::Shell(_) | AssetTarget::Place(Place::Network | Place::Shell(_)),

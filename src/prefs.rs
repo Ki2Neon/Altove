@@ -73,6 +73,19 @@ pub enum ContextMenuStyle {
 #[path = "prefs/context_layouts.rs"]
 pub(crate) mod context_layouts;
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct ExplorerMigrationPrefs {
+    pub(crate) last_version: Option<String>,
+    pub(crate) never_show: bool,
+}
+
+impl ExplorerMigrationPrefs {
+    pub(crate) fn should_offer(&self, version: &str) -> bool {
+        !self.never_show && self.last_version.as_deref() != Some(version)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Layout {
@@ -97,6 +110,17 @@ pub enum Column {
     Size,
 }
 
+impl Column {
+    pub(crate) const fn legacy_width(self) -> u16 {
+        match self {
+            Self::Name => 380,
+            Self::Modified | Self::Created => 166,
+            Self::Kind => 125,
+            Self::Size => 102,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupBy {
@@ -110,10 +134,52 @@ pub enum GroupBy {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(from = "StoredColumnPrefs")]
 pub struct ColumnPrefs {
     pub column: Column,
     pub width: u16,
     pub visible: bool,
+    pub automatic: bool,
+}
+
+#[derive(Deserialize)]
+struct StoredColumnPrefs {
+    column: Column,
+    width: u16,
+    visible: bool,
+    automatic: Option<bool>,
+}
+
+impl From<StoredColumnPrefs> for ColumnPrefs {
+    fn from(saved: StoredColumnPrefs) -> Self {
+        Self {
+            column: saved.column,
+            width: saved.width,
+            visible: saved.visible,
+            automatic: saved
+                .automatic
+                .unwrap_or_else(|| saved.width == saved.column.legacy_width()),
+        }
+    }
+}
+
+impl ColumnPrefs {
+    pub(crate) const MIN_MANUAL_WIDTH: u16 = 24;
+    pub(crate) const MAX_WIDTH: u16 = 2048;
+
+    fn automatic(column: Column, visible: bool) -> Self {
+        Self {
+            column,
+            width: column.legacy_width(),
+            visible,
+            automatic: true,
+        }
+    }
+
+    pub(crate) fn set_manual_width(&mut self, width: u16) {
+        self.automatic = false;
+        self.width = width.clamp(Self::MIN_MANUAL_WIDTH, Self::MAX_WIDTH);
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -132,31 +198,11 @@ impl Default for ViewPrefs {
         Self {
             layout: Layout::Details,
             columns: vec![
-                ColumnPrefs {
-                    column: Column::Name,
-                    width: 380,
-                    visible: true,
-                },
-                ColumnPrefs {
-                    column: Column::Modified,
-                    width: 166,
-                    visible: true,
-                },
-                ColumnPrefs {
-                    column: Column::Kind,
-                    width: 125,
-                    visible: true,
-                },
-                ColumnPrefs {
-                    column: Column::Size,
-                    width: 102,
-                    visible: true,
-                },
-                ColumnPrefs {
-                    column: Column::Created,
-                    width: 166,
-                    visible: false,
-                },
+                ColumnPrefs::automatic(Column::Name, true),
+                ColumnPrefs::automatic(Column::Modified, true),
+                ColumnPrefs::automatic(Column::Kind, true),
+                ColumnPrefs::automatic(Column::Size, true),
+                ColumnPrefs::automatic(Column::Created, false),
             ],
             sort: Column::Name,
             descending: false,
@@ -203,7 +249,9 @@ impl ViewPrefs {
                 .filter(|prefs| !existing.contains(&prefs.column)),
         );
         for prefs in &mut self.columns {
-            prefs.width = prefs.width.clamp(48, 2048);
+            prefs.width = prefs
+                .width
+                .clamp(ColumnPrefs::MIN_MANUAL_WIDTH, ColumnPrefs::MAX_WIDTH);
             if prefs.column == Column::Name {
                 prefs.visible = true;
             }
@@ -372,6 +420,8 @@ pub struct Preferences {
     pub details: bool,
     pub preview: bool,
     pub show_recents: bool,
+    pub(crate) explorer_migration: ExplorerMigrationPrefs,
+    pub(crate) explorer_navigation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quick_access: Option<QuickAccess>,
     #[serde(rename = "pins", skip_serializing)]
@@ -429,6 +479,8 @@ impl Default for Preferences {
             details: false,
             preview: false,
             show_recents: true,
+            explorer_migration: ExplorerMigrationPrefs::default(),
+            explorer_navigation: false,
             quick_access: Some(QuickAccess::default()),
             legacy_pins: Vec::new(),
             recents: Vec::new(),
@@ -438,6 +490,13 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    fn new_profile() -> Self {
+        Self {
+            explorer_navigation: true,
+            ..Self::default()
+        }
+    }
+
     pub fn open_click(&self, directory: bool) -> OpenClick {
         let option = if directory {
             self.folder_open_click
@@ -593,7 +652,7 @@ impl PrefsStore {
     pub fn open() -> (Preferences, Self) {
         let path = env::var_os("LOCALAPPDATA")
             .map(|root| PathBuf::from(root).join("Altove").join("settings.json"));
-        let preferences = path.as_deref().map(read).unwrap_or_default();
+        let preferences = path.as_deref().map_or_else(Preferences::new_profile, read);
         (preferences, Self::for_path(path))
     }
 
@@ -636,7 +695,7 @@ impl Drop for Writer {
 fn read(path: &Path) -> Preferences {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Preferences::default(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Preferences::new_profile(),
         Err(error) => {
             eprintln!("Could not open Altove settings: {error}");
             return Preferences::default();
@@ -756,6 +815,19 @@ mod tests {
     use super::*;
     use crate::theme::Theme;
     use std::ffi::OsString;
+
+    #[test]
+    fn column_width_mode_migrates_legacy_defaults_and_round_trips_explicit_state() {
+        let parse = |json: &str| serde_json::from_str::<ColumnPrefs>(json).unwrap();
+        let legacy = parse(r#"{"column":"name","width":380,"visible":true}"#);
+        assert!(legacy.automatic);
+        let mut custom = parse(r#"{"column":"name","width":379,"visible":true}"#);
+        assert!(!custom.automatic);
+        custom.set_manual_width(380);
+        assert_eq!(parse(&serde_json::to_string(&custom).unwrap()), custom);
+        custom.automatic = true;
+        assert_eq!(parse(&serde_json::to_string(&custom).unwrap()), custom);
+    }
 
     #[test]
     fn column_insertion_preserves_other_columns_and_ignores_no_ops() {

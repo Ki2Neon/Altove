@@ -19,6 +19,7 @@ use crate::prefs::{Column, DisplayMode, GroupBy, Layout, ViewPrefs};
 use crate::presentation::{AssetTarget, Event, IconImage, ItemDetails, Preview, Request};
 use crate::theme::{self, Role, color};
 
+use super::columns::{CELL_PADDING, HEADER_BORDER};
 use super::controls::column_label;
 use super::icons::{Icon, action_icon, icon};
 use super::layout::{
@@ -383,6 +384,40 @@ impl Explorer {
             .get(logical_index)
             .copied()
             .unwrap_or_else(|| logical_index / projection.columns.max(1))
+    }
+
+    pub(super) fn search_viewport(&self) -> Option<super::SearchViewport> {
+        let tab = self.current();
+        let projection = &self.assets.projection;
+        let address = tab.results.as_ptr() as usize;
+        if tab.pending.is_some()
+            || !tab.is_searching()
+            || !projection
+                .key
+                .is_some_and(|(ptr, count, _, _, view, _, _)| {
+                    ptr == address && count == tab.results.len() && view == tab.id
+                })
+        {
+            return None;
+        }
+        let scroll = tab.scroll.0.borrow();
+        let rows = projection.len(tab.results.len());
+        // The unpadded UniformList reports its viewport in `item`, not the row size.
+        let height = scroll.last_item_size?.contents.height / rows.max(1) as f32;
+        if height <= px(0.) {
+            return None;
+        }
+        let offset = (-scroll.base_handle.offset().y).max(px(0.));
+        let row = (f32::from(offset) / f32::from(height)) as usize;
+        let visible = projection.item_slots(row, tab.results.len())?;
+        Some(super::SearchViewport {
+            path: tab
+                .results
+                .get(projection.item_index(visible.start))?
+                .path
+                .clone(),
+            offset_in_row: offset - height * row,
+        })
     }
 
     pub(super) fn grouped_range(&self, anchor: usize, row: usize) -> Option<Vec<usize>> {
@@ -928,7 +963,31 @@ impl Explorer {
             )
             .when(tab.path().is_some(), |row| {
                 let (key, label, symbol) = NESTED_SEARCH;
-                row.child(
+                row.child(search_option_button(
+                    "match-case",
+                    "Aa",
+                    "大文字と小文字を区別",
+                    tab.search_options.match_case,
+                    |options| options.match_case = !options.match_case,
+                    cx,
+                ))
+                .child(search_option_button(
+                    "whole-word",
+                    "ab",
+                    "単語単位で一致",
+                    tab.search_options.whole_word,
+                    |options| options.whole_word = !options.whole_word,
+                    cx,
+                ))
+                .child(search_option_button(
+                    "search-regex",
+                    ".*",
+                    "正規表現",
+                    tab.search_options.regex,
+                    |options| options.regex = !options.regex,
+                    cx,
+                ))
+                .child(
                     self.toolbar_button(
                         key,
                         label,
@@ -1065,7 +1124,7 @@ impl Explorer {
                     ))
                 },
             )
-            .when(!tab.query.trim().is_empty(), |row| {
+            .when(tab.is_searching(), |row| {
                 row.child(self.control("ファイルの場所を開く", Command::OpenParent, one, cx))
             })
             .child(self.menu_button("view", MenuAction::View, cx))
@@ -1149,6 +1208,13 @@ impl Explorer {
             .border_b_1()
             .border_color(color(Role::Border))
             .text_color(color(Role::Muted))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.column_menu(event.position, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .children(
                 view.columns
                     .iter()
@@ -1196,37 +1262,49 @@ impl Explorer {
                                     }
                                 }))
                         };
-                        button_frame(("column", kind as usize), ButtonState::Off, false)
+                        div()
                             .relative()
-                            .flex()
-                            .items_center()
-                            .gap_1()
                             .w(px(f32::from(column.width)))
+                            .h_full()
                             .flex_shrink_0()
-                            .rounded_none()
-                            .border_r_1()
-                            .border_color(color(Role::Border))
-                            .child(div().min_w_0().truncate().child(label))
-                            .when(kind == view.sort, |button| {
-                                let direction = if view.descending {
-                                    Icon::ArrowDown
-                                } else {
-                                    Icon::ArrowUp
-                                };
-                                button.child(icon(direction, px(14.), color(Role::Muted)))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| this.column_sort(kind, cx)))
-                            .on_drag(
-                                ColumnDrag {
-                                    column: kind,
-                                    view: view_id,
-                                    generation,
-                                    explorer,
-                                },
-                                move |_, _, _, app| app.new(|_| DragLabel(label.into())),
+                            .child(
+                                button_frame(("column", kind as usize), ButtonState::Off, false)
+                                    .relative()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px(px(CELL_PADDING))
+                                    .rounded_none()
+                                    .border_r(px(HEADER_BORDER))
+                                    .border_color(color(Role::Border))
+                                    .child(div().min_w_0().truncate().child(label))
+                                    .when(kind == view.sort, |button| {
+                                        let direction = if view.descending {
+                                            Icon::ArrowDown
+                                        } else {
+                                            Icon::ArrowUp
+                                        };
+                                        button.child(icon(direction, px(14.), color(Role::Muted)))
+                                    })
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.column_sort(kind, cx)
+                                        }),
+                                    )
+                                    .on_drag(
+                                        ColumnDrag {
+                                            column: kind,
+                                            view: view_id,
+                                            generation,
+                                            explorer,
+                                        },
+                                        move |_, _, _, app| app.new(|_| DragLabel(label.into())),
+                                    )
+                                    .child(insertion(false))
+                                    .child(insertion(true)),
                             )
-                            .child(insertion(false))
-                            .child(insertion(true))
+                            .child(self.column_grip(view, kind, cx))
                     }),
             )
     }
@@ -1455,7 +1533,7 @@ impl Explorer {
                                 let cell = div()
                                     .w(px(f32::from(column.width)))
                                     .flex_shrink_0()
-                                    .px_2()
+                                    .px(px(CELL_PADDING))
                                     .truncate();
                                 match column.column {
                                     Column::Name => cell
@@ -1589,7 +1667,9 @@ impl Explorer {
             "読み込み中…"
         } else if tab.search_started.is_some() {
             "検索中…"
-        } else if !tab.query.trim().is_empty() {
+        } else if tab.search_error.is_some() {
+            "正規表現が無効"
+        } else if tab.is_searching() {
             "該当する項目がない"
         } else {
             "項目がない"
@@ -1998,7 +2078,8 @@ impl Render for Explorer {
         if !sidebar {
             window_chrome::set_quick_access_geometry(window, None);
         }
-        let prefs = self.view(self.current());
+        let mut prefs = self.view(self.current());
+        self.resolve_detail_columns(&mut prefs, &family, window);
         let metrics = Metrics::new(
             &prefs,
             self.layout.list_width(),
@@ -2013,12 +2094,28 @@ impl Render for Explorer {
             (tab.id, tab.generation, tab.query_generation),
             &self.collapsed,
         );
+        if let Some(viewport) = self.tabs[self.active].search_viewport.take()
+            && let Some(index) = self
+                .current()
+                .results
+                .iter()
+                .position(|entry| entry.path == viewport.path)
+        {
+            let row = self.list_row(index);
+            let scroll = self.current().scroll.0.borrow();
+            let mut offset = scroll.base_handle.offset();
+            offset.y =
+                -(px(metrics.height) * row + viewport.offset_in_row.min(px(metrics.height - 1.)));
+            scroll.base_handle.set_offset(offset);
+        }
         self.update_marquee_layout(metrics.file_layout(), window, cx);
         let tab = &self.tabs[self.active];
         let status = if let Some(pending) = &tab.pending {
             format!("読み込み中 · {}", pending.location.address())
         } else if tab.search_started.is_some() {
             "検索中…".into()
+        } else if let Some(error) = &tab.search_error {
+            format!("正規表現が無効 · {error}")
         } else if let Some(warning) = &tab.warning {
             warning.clone()
         } else {
@@ -2043,7 +2140,9 @@ impl Render for Explorer {
                 this.dispatch(shortcut.0, window, cx)
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if (event.keystroke.key == "escape" && this.cancel_marquee(window, cx))
+                if (event.keystroke.key == "escape"
+                    && (this.finish_column_resize(true, window, cx)
+                        || this.cancel_marquee(window, cx)))
                     || this.handle_popup_key(event, window, cx)
                 {
                     window.prevent_default();
@@ -2140,6 +2239,9 @@ impl Render for Explorer {
             })
             .when(self.folder_picker.is_open(), |root| {
                 root.child(self.render_folder_picker(cx))
+            })
+            .when(self.explorer_migration.is_open(), |root| {
+                root.child(self.render_explorer_migration(cx))
             })
     }
 }
@@ -2385,6 +2487,31 @@ impl ButtonState {
     }
 }
 
+fn search_option_button(
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    on: bool,
+    toggle: fn(&mut crate::search::Options),
+    cx: &Context<Explorer>,
+) -> Stateful<Div> {
+    button_frame(id, ButtonState::toggle(on), false)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .px_0()
+        .w(px(28.))
+        .whitespace_nowrap()
+        .when(id == "whole-word", |button| button.underline())
+        .child(label)
+        .tooltip(move |_, app| app.new(|_| LabelTooltip(description.into())).into())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            toggle(&mut this.current_mut().search_options);
+            this.restart_search(cx);
+        }))
+}
+
 fn button_frame(id: impl Into<gpui::ElementId>, state: ButtonState, red: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -2547,7 +2674,7 @@ fn info_row(label: &'static str, value: String) -> Div {
         .child(div().flex_1().min_w_0().truncate().child(value))
 }
 
-fn item_name(item: Item<'_>, show_extensions: bool) -> String {
+pub(super) fn item_name(item: Item<'_>, show_extensions: bool) -> String {
     let name = item.name();
     if show_extensions || item.directory() {
         name.to_string_lossy().into_owned()
@@ -2560,7 +2687,7 @@ fn item_name(item: Item<'_>, show_extensions: bool) -> String {
     }
 }
 
-fn item_kind(item: Item<'_>) -> String {
+pub(super) fn item_kind(item: Item<'_>) -> String {
     if item.directory() {
         return "フォルダー".into();
     }
@@ -2580,7 +2707,7 @@ fn file_label(path: &Path) -> String {
         .into_owned()
 }
 
-fn format_size(size: Option<u64>) -> String {
+pub(super) fn format_size(size: Option<u64>) -> String {
     let Some(size) = size else {
         return String::new();
     };
@@ -2597,7 +2724,7 @@ fn format_size(size: Option<u64>) -> String {
     String::new()
 }
 
-fn format_date(time: Option<SystemTime>) -> String {
+pub(super) fn format_date(time: Option<SystemTime>) -> String {
     use std::time::UNIX_EPOCH;
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};

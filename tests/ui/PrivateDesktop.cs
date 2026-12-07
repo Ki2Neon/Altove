@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
@@ -56,7 +57,8 @@ public sealed class PrivateDesktop : IDisposable
     public IntPtr DesktopHandle => desktop;
     public uint ProcessId { get; }
 
-    public PrivateDesktop(string executable, string folder, string caseDirectory, string settingsJson)
+    public PrivateDesktop(string executable, string folder, string caseDirectory, string settingsJson,
+        bool allowExplorerMigration = false)
     {
         string directory = Path.GetFullPath(caseDirectory);
         Directory.CreateDirectory(directory);
@@ -68,6 +70,15 @@ public sealed class PrivateDesktop : IDisposable
         Directory.CreateDirectory(temporary);
         PreferencesPath = Path.Combine(profile, "Altove", "settings.json");
         Directory.CreateDirectory(Path.GetDirectoryName(PreferencesPath));
+        if (!allowExplorerMigration)
+        {
+            string seed = string.IsNullOrEmpty(settingsJson)
+                ? (File.Exists(PreferencesPath) ? File.ReadAllText(PreferencesPath) : "{\"version\":1}")
+                : settingsJson;
+            var fixture = JsonNode.Parse(seed).AsObject();
+            fixture["explorer_migration"] = new JsonObject { ["never_show"] = true };
+            settingsJson = fixture.ToJsonString();
+        }
         if (!string.IsNullOrEmpty(settingsJson))
             File.WriteAllText(PreferencesPath, settingsJson, new UTF8Encoding(false));
         StandardOutputPath = Path.Combine(directory, "stdout.log");

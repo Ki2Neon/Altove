@@ -998,6 +998,16 @@ impl Explorer {
             MenuAction::Group => Options::Group,
             _ => return,
         };
+        self.open_options_menu(options, at, cx);
+    }
+
+    pub(super) fn column_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.current().pending.is_none() {
+            self.open_options_menu(Options::Columns, at, cx);
+        }
+    }
+
+    fn open_options_menu(&mut self, options: Options, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.dismiss_menu();
         self.popup = Some(Popup::new(PopupKind::Options(options, at)));
         cx.notify();
@@ -1973,7 +1983,10 @@ impl Explorer {
         }
         if !matches!(
             control,
-            Control::WindowsMenu | Control::ShellChoice(_) | Control::MenuPage(_)
+            Control::WindowsMenu
+                | Control::ShellChoice(_)
+                | Control::MenuPage(_)
+                | Control::ColumnVisible(_)
         ) {
             self.dismiss_menu();
         }
@@ -2084,16 +2097,24 @@ impl Explorer {
                 cx,
             ),
             Control::ColumnVisible(_) => {}
-            Control::ColumnWidth(column, delta) => self.apply_view(
-                |view| {
-                    if let Some(prefs) =
-                        view.columns.iter_mut().find(|prefs| prefs.column == column)
-                    {
-                        prefs.width = prefs.width.saturating_add_signed(delta).clamp(48, 2048);
-                    }
-                },
-                cx,
-            ),
+            Control::ColumnWidth(column, delta) => {
+                let measured = self.details_columns.measured_width(column);
+                self.apply_view(
+                    |view| {
+                        if let Some(prefs) =
+                            view.columns.iter_mut().find(|prefs| prefs.column == column)
+                        {
+                            let width = if prefs.automatic {
+                                measured.unwrap_or(prefs.width)
+                            } else {
+                                prefs.width
+                            };
+                            prefs.set_manual_width(width.saturating_add_signed(delta));
+                        }
+                    },
+                    cx,
+                )
+            }
             Control::ColumnMove(column, delta) => self.apply_view(
                 |view| {
                     if let Some(before) =

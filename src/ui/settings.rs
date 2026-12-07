@@ -998,6 +998,32 @@ impl Explorer {
                 }
             }
             Category::Places => {
+                if includes(&[
+                    "Explorer の設定を取り込む",
+                    "移行 エクスプローラー explorer import migration",
+                ]) {
+                    rows.push(
+                        div()
+                            .id("settings-explorer-migration")
+                            .track_focus(&self.explorer_migration.launcher)
+                            .tab_index(0)
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .rounded_md()
+                            .focus(|button| {
+                                button
+                                    .bg(color(Role::Selected))
+                                    .text_color(color(Role::SelectionText))
+                            })
+                            .hover(|button| button.bg(color(Role::Hover)))
+                            .child("Explorer の設定を取り込む")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_explorer_migration(true, window, cx);
+                            }))
+                            .into_any_element(),
+                    );
+                }
                 let startups = [
                     (Startup::Home, "ホーム", "home"),
                     (Startup::ThisPc, "PC", "this pc computer"),
@@ -1451,7 +1477,13 @@ impl Explorer {
     ) -> impl IntoElement {
         let column = prefs.column;
         let key = column as usize;
-        let width = prefs.width;
+        let width = if prefs.automatic {
+            self.details_columns
+                .measured_width(column)
+                .unwrap_or(prefs.width)
+        } else {
+            prefs.width
+        };
         div()
             .flex()
             .flex_wrap()
@@ -1472,21 +1504,25 @@ impl Explorer {
                 div()
                     .w(px(54.))
                     .text_color(color(Role::Muted))
-                    .child(format!("{width} px")),
+                    .child(if prefs.automatic {
+                        "自動".into()
+                    } else {
+                        format!("{width} px")
+                    }),
             )
             .children([
                 self.control_button(
                     ("narrow-column", key),
                     Choice::new("縮小", Control::ColumnWidth(column, -24))
                         .leading(Icon::Remove)
-                        .if_enabled(width > 48),
+                        .if_enabled(width > ColumnPrefs::MIN_MANUAL_WIDTH),
                     cx,
                 ),
                 self.control_button(
                     ("widen-column", key),
                     Choice::new("拡大", Control::ColumnWidth(column, 24))
                         .leading(Icon::Add)
-                        .if_enabled(width < 2048),
+                        .if_enabled(width < ColumnPrefs::MAX_WIDTH),
                     cx,
                 ),
                 self.control_button(

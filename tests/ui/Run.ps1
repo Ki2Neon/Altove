@@ -7,7 +7,8 @@ param(
         'QuickAccessMenu', 'QuickAccessPins', 'MenuCascade', 'MenuTiming', 'WindowDrag', 'FolderSizes',
         'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', 'MenuKeyboard', 'MenuEditing',
         'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
-        'BlankClick', 'SettingsFolderPicker', 'ActionHighlight', 'NestedSearch', IgnoreCase = $false)]
+        'BlankClick', 'SettingsFolderPicker', 'ActionHighlight', 'NestedSearch',
+        'SearchHistory', 'SearchOptions', 'DetailsColumns', 'ExplorerMigration', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -59,6 +60,10 @@ if ($List) {
     'SettingsFolderPicker  設定内でのフォルダー選択、追加、入力エラー、キャンセルを検証'
     'ActionHighlight    ライト・ダークでの赤い強調と無効・通常ボタンの描画を検証'
     'NestedSearch       階層アイコンの表示とネスト検索の切替を検証'
+    'SearchHistory      検索結果からの階層移動と検索状態の復元を検証'
+    'SearchOptions      大文字小文字・単語全体・正規表現の照合と描画を検証'
+    'DetailsColumns     列の右クリック切替、幅の調整、自動幅と保存を検証'
+    'ExplorerMigration  模擬 Explorer 設定と固定フォルダーの移行、自動案内を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }
@@ -89,8 +94,8 @@ if ($Binary) {
         throw "Altove の exe が見つからない: $exe"
     }
 } else {
-    $nativeVisual = $Scenario -contains 'NativeMenu'
-    $targetName = if ($nativeVisual) { 'ui-test-build-native' } else { 'ui-test-build' }
+    $visualFixtures = ($Scenario -contains 'NativeMenu') -or ($Scenario -contains 'ExplorerMigration')
+    $targetName = if ($visualFixtures) { 'ui-test-build-native' } else { 'ui-test-build' }
     $buildDirectory = Join-Path $repo "target/$targetName"
     $buildLog = Join-Path $runDirectory 'build.log'
     $previousBuildDir = $env:CARGO_BUILD_BUILD_DIR
@@ -100,7 +105,7 @@ if ($Binary) {
             $env:CARGO_BUILD_BUILD_DIR = Join-Path $repo 'target'
         }
         $cargoArguments = @('build', '--locked', '--release', '--target-dir', $buildDirectory)
-        if ($nativeVisual) { $cargoArguments += '--features', 'ui-test-visuals' }
+        if ($visualFixtures) { $cargoArguments += '--features', 'ui-test-visuals' }
         & cargo @cargoArguments *> $buildLog
         if ($LASTEXITCODE -ne 0) {
             throw "Release ビルド失敗 ($LASTEXITCODE): $buildLog"

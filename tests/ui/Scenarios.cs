@@ -29,6 +29,7 @@ namespace Altove.UiTests
         private const int TabRowHeight = 45;
         private const int TabCenterY = 26;
         private const int CaptionButtonWidth = 46;
+        private const int AddressEditButtonFromRight = 326;
         private const string DraculaSettings =
             "{\"version\":1,\"theme\":\"dracula\",\"context_menu\":\"altove\",\"sidebar\":false}";
         private const string NativeSettings =
@@ -129,6 +130,18 @@ namespace Altove.UiTests
                 case "NestedSearch":
                     NestedSearch(executable, artifactDirectory);
                     break;
+                case "SearchHistory":
+                    SearchHistory(executable, artifactDirectory);
+                    break;
+                case "SearchOptions":
+                    SearchOptions(executable, artifactDirectory);
+                    break;
+                case "DetailsColumns":
+                    DetailsColumns(executable, artifactDirectory);
+                    break;
+                case "ExplorerMigration":
+                    ExplorerMigration(executable, artifactDirectory);
+                    break;
                 default:
                     throw new ArgumentException("Unknown UI scenario: " + name, nameof(name));
             }
@@ -173,6 +186,115 @@ namespace Altove.UiTests
             ExpectToggle("nested-search-off-again", DraculaPanel);
             RequireCleanExit(desktop);
         }
+
+        private static void SearchHistory(string executable, string artifacts)
+        {
+            const int folderCount = 42;
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "search-history-root")).FullName;
+            for (int i = 0; i < folderCount; i++)
+                Directory.CreateDirectory(Path.Combine(root, $"z-folder-{i:00}"));
+            string last = $"z-folder-{folderCount - 1:00}";
+            Directory.CreateDirectory(Path.Combine(root, last, "explore-child"));
+            using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
+            IntPtr owner = desktop.WaitForWindow("search-history-root");
+            WaitForWatchedListing(desktop);
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            var names = new Region(scale.Pixels(36), scale.Pixels(160), scale.Pixels(72), client.Height - scale.Pixels(200));
+            var search = new Region(client.Width - scale.Pixels(298), scale.Pixels(57), scale.Pixels(60), scale.Pixels(26));
+            void Back() => desktop.NavigationButton(owner, scale.Pixels(320), scale.Pixels(250), forward: false);
+
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
+            desktop.TypeText(owner, "z");
+            WaitForState(() => SearchResultCount(desktop, folderCount) > 0, "The history fixture did not find all matching folders.");
+            desktop.Key(owner, 0x0d); // Commit the query and focus the result list.
+            VisualFrame start = WaitForFrame(owner, artifacts, "search-first-results", frame =>
+                names.Count(frame, DraculaInk, 30) > scale.Pixels(80) ? null : "The first search results did not render.");
+            desktop.Key(owner, 0x23); // End selects the last result and scrolls to it.
+            VisualFrame bottom = WaitForFrame(owner, artifacts, "search-position-before", frame =>
+                names.Count(frame, DraculaSelected, 8) > scale.Pixels(100)
+                && names.CountDifferent(start, frame, 14) > scale.Pixels(200)
+                    ? null : "The selected search result was not scrolled into view.");
+            desktop.Key(owner, 0x0d);
+            desktop.WaitForWindow(last);
+            desktop.Key(owner, 0x28);
+            desktop.Key(owner, 0x0d);
+            desktop.WaitForWindow("explore-child");
+
+            Back();
+            desktop.WaitForWindow(last);
+            int searches = SearchResultCount(desktop, folderCount);
+            desktop.Chord(owner, ConsoleModifiers.Alt, 0x25); // Alt+Left
+            desktop.WaitForWindow("search-history-root");
+            WaitForState(() => SearchResultCount(desktop, folderCount) > searches, "Back did not refresh the restored search.");
+            desktop.MovePointer(owner, scale.Pixels(500), scale.Pixels(111));
+            WaitForFrame(owner, artifacts, "search-position-restored", frame =>
+                names.Count(frame, DraculaSelected, 8) > scale.Pixels(100)
+                && names.CountDifferent(bottom, frame, 18) < scale.Pixels(220)
+                && search.CountDifferent(bottom, frame, 18) < scale.Pixels(40)
+                    ? null : "Back did not restore the query, selection, and scroll position.");
+            desktop.NavigationButton(owner, scale.Pixels(320), scale.Pixels(250), forward: true);
+            desktop.WaitForWindow(last);
+            RequireCleanExit(desktop);
+        }
+
+        private static void SearchOptions(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "search-options")).FullName;
+            foreach (string file in new[] { "cat.txt", "catalog.txt", "Cat-01.txt", "dog.txt" })
+                File.WriteAllText(Path.Combine(root, file), "Search option fixture");
+            using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
+            IntPtr owner = desktop.WaitForWindow("search-options");
+            WaitForWatchedListing(desktop);
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            int Center(int offset) => client.Width - scale.Pixels(offset);
+            int y = scale.Pixels(70);
+            var status = new Region(scale.Pixels(12), client.Height - scale.Pixels(29), scale.Pixels(360), scale.Pixels(27));
+            const int matchCase = 116;
+            const int wholeWord = 86;
+            const int regex = 56;
+            bool On(VisualFrame frame, int offset)
+            {
+                var button = new Region(Center(offset) - scale.Pixels(10), y - scale.Pixels(8),
+                    scale.Pixels(20), scale.Pixels(16));
+                return button.Count(frame, DraculaSelected, 8) > button.Area / 2;
+            }
+            void Toggle(int offset, int results, string error)
+            {
+                int previous = SearchResultCount(desktop, results);
+                desktop.Click(owner, Center(offset), y);
+                WaitForState(() => SearchResultCount(desktop, results) > previous, error);
+            }
+
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
+            desktop.TypeText(owner, "cat");
+            WaitForState(() => SearchResultCount(desktop, 3) > 0, "The plain query did not find the partial and case-insensitive matches.");
+            Toggle(wholeWord, 2, "Whole-word search included a partial match or omitted a case variant.");
+            Toggle(matchCase, 1, "Match case did not exclude the uppercase variant.");
+            WaitForFrame(owner, artifacts, "search-whole-word-and-case", frame =>
+                On(frame, wholeWord) && On(frame, matchCase) && !On(frame, regex)
+                    ? null : "The two active search options did not use the selected backgrounds.");
+
+            Toggle(wholeWord, 2, "Turning off whole-word search did not restore partial matches.");
+            Toggle(regex, 2, "The regular expression switch did not run the search.");
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
+            desktop.TypeText(owner, "[");
+            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf search_invalid_pattern "),
+                "The invalid regular expression was not reported by the search worker.");
+            WaitForFrame(owner, artifacts, "search-invalid-regex", frame =>
+                On(frame, regex) && status.Count(frame, DraculaMuted, 30) > scale.Pixels(24)
+                    ? null : "The invalid regular expression did not show an error in the status bar.");
+
+            int matches = SearchResultCount(desktop, 1);
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
+            desktop.TypeText(owner, "^cat\\.txt$");
+            WaitForState(() => SearchResultCount(desktop, 1) > matches, "A valid anchored pattern did not recover from the syntax error.");
+            RequireCleanExit(desktop);
+        }
+
+        private static int SearchResultCount(PrivateDesktop desktop, int count) =>
+            Regex.Matches(desktop.ReadStandardError(), $@"altove_perf search_results [\d.]+ {count}\b").Count;
 
         private static void ActionHighlight(string executable, string artifacts)
         {
@@ -335,7 +457,7 @@ namespace Altove.UiTests
 
             void Candidate(string query, string capture)
             {
-                desktop.Click(owner, client.Width - scale.Pixels(343), scale.Pixels(70));
+                desktop.Click(owner, client.Width - scale.Pixels(AddressEditButtonFromRight), scale.Pixels(70));
                 WaitForFrame(owner, artifacts, capture + "-selected", frame =>
                     field.Count(frame, DraculaSelected, 5) > scale.Pixels(100)
                         ? null : "The full path was not selected for replacement.");
@@ -475,7 +597,7 @@ namespace Altove.UiTests
             var scale = new Scale(client.Dpi);
             WaitForWatchedListing(desktop);
 
-            var selection = new Region(scale.Pixels(315), scale.Pixels(168), scale.Pixels(42), scale.Pixels(12));
+            var selection = new Region(scale.Pixels(120), scale.Pixels(168), scale.Pixels(42), scale.Pixels(12));
             bool Selected(VisualFrame frame) => selection.Count(frame, DraculaSelected, 8) > selection.Area / 2;
             void ClickListSpace() => desktop.Click(owner, scale.Pixels(270), scale.Pixels(395));
 
@@ -509,7 +631,7 @@ namespace Altove.UiTests
                 && address.CountDifferent(breadcrumbs, frame, 8) < scale.Pixels(10)
                     ? null : "Blank click did not restore the breadcrumbs and hide address suggestions.");
 
-            var query = new Region(client.Width - scale.Pixels(203), scale.Pixels(54), scale.Pixels(145), scale.Pixels(30));
+            var query = new Region(client.Width - scale.Pixels(293), scale.Pixels(54), scale.Pixels(145), scale.Pixels(30));
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46); // Ctrl+F
             desktop.TypeText(owner, "find-target");
             WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf search_results [\d.]+ 1"),
@@ -571,14 +693,14 @@ namespace Altove.UiTests
             using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
             IntPtr owner = desktop.WaitForWindow("marquee-folder");
             var scale = new Scale(desktop.Client(owner).Dpi);
-            Region Cell(int index) => new Region(scale.Pixels(315), scale.Pixels(168 + index * 31), scale.Pixels(42), scale.Pixels(12));
+            Region Cell(int index) => new Region(scale.Pixels(248), scale.Pixels(168 + index * 31), scale.Pixels(34), scale.Pixels(12));
             bool Selected(VisualFrame frame, int index) => Cell(index).Count(frame, DraculaSelected, 12) > Cell(index).Area / 2;
             WaitForWatchedListing(desktop);
             desktop.Drag(owner, scale.Pixels(290), scale.Pixels(327), scale.Pixels(30), scale.Pixels(212));
             WaitForFrame(owner, artifacts, "marquee-reverse", frame =>
                 !Selected(frame, 0) && Selected(frame, 1) && Selected(frame, 2) && Selected(frame, 3)
                     ? null : "The reverse drag did not select the three intersected rows.");
-            desktop.Drag(owner, scale.Pixels(272), scale.Pixels(323), scale.Pixels(55), scale.Pixels(165), () =>
+            desktop.Drag(owner, scale.Pixels(226), scale.Pixels(323), scale.Pixels(55), scale.Pixels(165), () =>
             {
                 var outline = new Region(scale.Pixels(61), scale.Pixels(165), scale.Pixels(200), scale.Pixels(2));
                 WaitForFrame(owner, artifacts, "marquee-while-held", frame =>
@@ -611,6 +733,178 @@ namespace Altove.UiTests
                         leadingName.Count(frame, DraculaInk, 25) < listScale.Pixels(8)
                             ? null : "Holding the rectangle near the lower edge did not move the list."));
             RequireCleanExit(large);
+        }
+
+        private static void ExplorerMigration(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "migration-root")).FullName;
+            string existing = Directory.CreateDirectory(Path.Combine(root, "existing")).FullName;
+            string pin = Directory.CreateDirectory(Path.Combine(root, "imported-pin")).FullName;
+            string frequent = Directory.CreateDirectory(Path.Combine(root, "frequent-only")).FullName;
+            string unknown = Directory.CreateDirectory(Path.Combine(root, "unknown-pin")).FullName;
+            var flags = new {
+                show_extensions = true, show_hidden = true, show_system = false,
+                checkboxes = true, double_click = false, show_recents = false, startup = "this_pc",
+            };
+            var candidates = new[] {
+                new { pinned = (bool?)true, path = existing },
+                new { pinned = (bool?)true, path = pin },
+                new { pinned = (bool?)false, path = frequent },
+                new { pinned = (bool?)null, path = unknown },
+            };
+            const string fixtureVariable = "ALTOVE_EXPLORER_MIGRATION_FIXTURE";
+            string fixture = JsonSerializer.Serialize(new { options = flags, candidates });
+            string? oldFixture = Environment.GetEnvironmentVariable(fixtureVariable);
+            Environment.SetEnvironmentVariable(fixtureVariable, fixture);
+
+            string Seed(string? lastVersion = null, bool never = false) => JsonSerializer.Serialize(new {
+                version = 1, theme = "dracula", sidebar = true, right_drag_window = true,
+                explorer_navigation = true,
+                explorer_migration = new { last_version = lastVersion, never_show = never },
+                quick_access = new {
+                    next_id = 3,
+                    entries = new[] { new {
+                        id = 1, kind = "group", name = "Altove pins",
+                        children = new[] { new { id = 2, kind = "folder", path = existing.Select(unit => (int)unit).ToArray() } },
+                    } },
+                },
+            });
+
+            (int Left, int Right, int Top, int Bottom, Scale Scale) DialogBounds(PrivateDesktop desktop, IntPtr owner)
+            {
+                var client = desktop.Client(owner);
+                var scale = new Scale(client.Dpi);
+                int left = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(650)) / 2);
+                int top = Math.Max(scale.Pixels(16), (client.Height - scale.Pixels(488)) / 2);
+                return (left, client.Width - left, top, client.Height - top, scale);
+            }
+
+            void ExpectDialog(PrivateDesktop desktop, IntPtr owner, string directory, string name, bool visible)
+            {
+                var (left, _, top, _, scale) = DialogBounds(desktop, owner);
+                var heading = new Region(left + scale.Pixels(17), top + scale.Pixels(15), scale.Pixels(230), scale.Pixels(25));
+                var edge = new Region(left - scale.Pixels(1), top + scale.Pixels(39), scale.Pixels(4), scale.Pixels(32));
+                WaitForFrame(owner, directory, name, frame =>
+                    (heading.Count(frame, DraculaInk, 26) > scale.Pixels(60)
+                    && edge.Count(frame, DraculaBorder, 9) > scale.Pixels(12)) == visible
+                        ? null : "The Explorer migration dialog visibility did not match its launch policy.");
+            }
+
+            string? Version(PrivateDesktop desktop)
+            {
+                using var parsed = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                return parsed.RootElement.GetProperty("explorer_migration").GetProperty("last_version").GetString();
+            }
+
+            try
+            {
+                string first = Path.Combine(artifacts, "first");
+                string skipped;
+                using (var desktop = new PrivateDesktop(executable, root, first, Seed(), allowExplorerMigration: true))
+                {
+                    IntPtr owner = desktop.WaitForWindow("migration-root");
+                    WaitForWatchedListing(desktop);
+                    ExpectDialog(desktop, owner, first, "first-launch", true);
+                    desktop.Key(owner, Escape);
+                    ExpectDialog(desktop, owner, first, "plain-dismiss", false);
+                    RequireCleanExit(desktop);
+                    skipped = ReadShared(desktop.PreferencesPath);
+                    if (Version(desktop) != null)
+                        throw new InvalidOperationException("Plain skip suppressed the next launch.");
+                }
+
+                string again = Path.Combine(artifacts, "again");
+                string? currentVersion;
+                using (var desktop = new PrivateDesktop(executable, root, again, skipped, allowExplorerMigration: true))
+                {
+                    IntPtr owner = desktop.WaitForWindow("migration-root");
+                    ExpectDialog(desktop, owner, again, "shown-after-skip", true);
+                    var (left, _, _, bottom, scale) = DialogBounds(desktop, owner);
+                    desktop.Click(owner, left + scale.Pixels(50), bottom - scale.Pixels(65));
+                    desktop.Key(owner, Escape);
+                    ExpectDialog(desktop, owner, again, "until-update-dismiss", false);
+                    RequireCleanExit(desktop);
+                    currentVersion = Version(desktop);
+                    if (String.IsNullOrEmpty(currentVersion))
+                        throw new InvalidOperationException("Until update did not store this version.");
+                }
+
+                string same = Path.Combine(artifacts, "same");
+                using (var desktop = new PrivateDesktop(executable, root, same, Seed(currentVersion), allowExplorerMigration: true))
+                {
+                    IntPtr owner = desktop.WaitForWindow("migration-root");
+                    WaitForWatchedListing(desktop);
+                    ExpectDialog(desktop, owner, same, "same-version-suppressed", false);
+                    RequireCleanExit(desktop);
+                }
+
+                string updated = Path.Combine(artifacts, "updated");
+                using (var desktop = new PrivateDesktop(executable, root, updated, Seed("0.0.0"), allowExplorerMigration: true))
+                {
+                    IntPtr owner = desktop.WaitForWindow("migration-root");
+                    ExpectDialog(desktop, owner, updated, "new-version-offered", true);
+                    desktop.Key(owner, Escape);
+                    RequireCleanExit(desktop);
+                }
+
+                string manual = Path.Combine(artifacts, "manual");
+                using (var desktop = new PrivateDesktop(executable, root, manual, Seed("0.0.0", never: true), allowExplorerMigration: true))
+                {
+                    IntPtr owner = desktop.WaitForWindow("migration-root");
+                    WaitForWatchedListing(desktop);
+                    ExpectDialog(desktop, owner, manual, "never-suppresses-update", false);
+                    var client = desktop.Client(owner);
+                    var scale = new Scale(client.Dpi);
+                    desktop.Click(owner, client.Width - scale.Pixels(28), scale.Pixels(108));
+                    int sheetLeft = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(840)) / 2);
+                    int sheetTop = scale.Pixels(TabRowHeight) + Math.Max(scale.Pixels(16),
+                        (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
+                    var settingsTitle = new Region(sheetLeft + scale.Pixels(10), sheetTop + scale.Pixels(8), scale.Pixels(62), scale.Pixels(32));
+                    WaitForFrame(owner, manual, "settings", frame => settingsTitle.Count(frame, DraculaInk, 25) > 10
+                        ? null : "Settings did not open.");
+                    desktop.Click(owner, sheetLeft + scale.Pixels(52), sheetTop + scale.Pixels(261));
+                    var launch = new Region(sheetLeft + scale.Pixels(160), sheetTop + scale.Pixels(115), scale.Pixels(175), scale.Pixels(26));
+                    WaitForFrame(owner, manual, "launcher", frame => launch.Count(frame, DraculaInk, 25) > scale.Pixels(40)
+                        ? null : "The manual transfer launcher did not render.");
+                    desktop.Click(owner, sheetLeft + scale.Pixels(220), sheetTop + scale.Pixels(127));
+                    ExpectDialog(desktop, owner, manual, "manual-offer", true);
+                    var (left, right, top, bottom, scaleDialog) = DialogBounds(desktop, owner);
+                    var rows = new Region(left + scaleDialog.Pixels(48), top + scaleDialog.Pixels(90),
+                        scaleDialog.Pixels(160), scaleDialog.Pixels(130));
+                    var pinCaption = new Region(left + scaleDialog.Pixels(48), top + scaleDialog.Pixels(341),
+                        scaleDialog.Pixels(150), scaleDialog.Pixels(21));
+                    WaitForFrame(owner, manual, "preview", frame =>
+                        rows.Count(frame, DraculaInk, 25) > scaleDialog.Pixels(100)
+                        && pinCaption.Count(frame, DraculaMuted, 28) > scaleDialog.Pixels(20)
+                            ? null : "The setting differences and pin name did not render in the preview.");
+                    desktop.Click(owner, right - scaleDialog.Pixels(65), bottom - scaleDialog.Pixels(30));
+                    WaitForState(() => ReadPinned(desktop.PreferencesPath, pin, null) == 1,
+                        "The selected Explorer pin was not merged.");
+                    ExpectDialog(desktop, owner, manual, "applied", false);
+                    RequireCleanExit(desktop);
+                    using var saved = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                    var values = saved.RootElement;
+                    if (!values.GetProperty("show_extensions").GetBoolean()
+                        || !values.GetProperty("show_hidden").GetBoolean()
+                        || !values.GetProperty("checkboxes").GetBoolean()
+                        || values.GetProperty("show_recents").GetBoolean()
+                        || values.GetProperty("startup").GetString() != "this_pc"
+                        || values.GetProperty("file_open_click").GetString() != "single"
+                        || values.GetProperty("folder_open_click").GetString() != "single"
+                        || values.GetProperty("theme").GetString() != "dracula"
+                        || !values.GetProperty("right_drag_window").GetBoolean()
+                        || !values.GetProperty("explorer_migration").GetProperty("never_show").GetBoolean()
+                        || ReadPinned(desktop.PreferencesPath, existing, 1) != 1
+                        || ReadPinned(desktop.PreferencesPath, existing, null) != 0
+                        || ReadPinned(desktop.PreferencesPath, frequent, null) != 0
+                        || ReadPinned(desktop.PreferencesPath, unknown, null) != 0)
+                        throw new InvalidOperationException("Migration scope or pin filtering was not preserved.");
+                }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(fixtureVariable, oldFixture);
+            }
         }
 
         private static void SettingsFolderPicker(string executable, string artifacts)
@@ -767,7 +1061,7 @@ namespace Altove.UiTests
             var scale = new Scale(client.Dpi);
             WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
                 "Fixture folder listing was not ready.");
-            desktop.Click(window, client.Width - scale.Pixels(343), scale.Pixels(70));
+            desktop.Click(window, client.Width - scale.Pixels(AddressEditButtonFromRight), scale.Pixels(70));
             var editField = new Region(scale.Pixels(265), scale.Pixels(55), scale.Pixels(435), scale.Pixels(30));
             var selected = WaitForFrame(window, artifacts, "ime-address-selected", frame =>
                 editField.Count(frame, DraculaSelected) >= scale.Pixels(80)
@@ -1290,11 +1584,18 @@ namespace Altove.UiTests
         {
             string folder = Directory.CreateDirectory(Path.Combine(artifacts, "column-insertion")).FullName;
             File.WriteAllText(Path.Combine(folder, "fixture.txt"), "Altove test");
-            using var desktop = new PrivateDesktop(executable, folder, artifacts, DraculaSettings);
+            const string view = """
+                ,"default_view":{"columns":[
+                {"column":"name","width":380,"visible":true,"automatic":false},
+                {"column":"modified","width":166,"visible":true,"automatic":false},
+                {"column":"kind","width":125,"visible":true,"automatic":false}]}
+                """;
+            string settings = DraculaSettings.Insert(DraculaSettings.Length - 1, view);
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, settings);
             IntPtr window = desktop.WaitForWindow("column-insertion");
             var scale = new Scale(desktop.Client(window).Dpi);
-            int y = scale.Pixels(158);
-            var leftEdge = new Region(scale.Pixels(7), scale.Pixels(148), scale.Pixels(6), scale.Pixels(25));
+            int y = scale.Pixels(144);
+            var leftEdge = new Region(scale.Pixels(7), scale.Pixels(132), scale.Pixels(6), scale.Pixels(24));
             WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
                 "Fixture folder listing was not ready.");
             VisualFrame before = WaitForFrame(window, artifacts, "column-before", frame =>
@@ -1313,6 +1614,114 @@ namespace Altove.UiTests
             RequireCleanExit(desktop);
         }
 
+        private static void DetailsColumns(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "details-columns")).FullName;
+            File.WriteAllText(Path.Combine(root, "short.txt"), "Column width fixture");
+            const string view = """
+                ,"default_view":{"columns":[
+                {"column":"name","width":180,"visible":true,"automatic":false},
+                {"column":"modified","width":130,"visible":true,"automatic":false},
+                {"column":"kind","width":100,"visible":true,"automatic":false},
+                {"column":"size","width":90,"visible":true,"automatic":false},
+                {"column":"created","width":130,"visible":false,"automatic":false}]}
+                """;
+            string initial = DraculaSettings.Insert(DraculaSettings.Length - 1, view);
+
+            static JsonElement SavedColumn(PrivateDesktop desktop, string name)
+            {
+                using var settings = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                var root = settings.RootElement;
+                var view = root.TryGetProperty("folder_views", out var folders) && folders.GetArrayLength() > 0
+                    ? folders[0].GetProperty("view")
+                    : root.GetProperty("default_view");
+                return view.GetProperty("columns").EnumerateArray()
+                    .Single(column => column.GetProperty("column").GetString() == name).Clone();
+            }
+
+            static Region Edge(Scale scale, int x) =>
+                new Region(scale.Pixels(x - 3), scale.Pixels(133), scale.Pixels(5), scale.Pixels(24));
+
+            string manual;
+            using (var desktop = new PrivateDesktop(executable, root, artifacts, initial))
+            {
+                IntPtr owner = desktop.WaitForWindow("details-columns");
+                WaitForWatchedListing(desktop);
+                var scale = new Scale(desktop.Client(owner).Dpi);
+                WaitForFrame(owner, artifacts, "manual-default-edge", frame =>
+                    Edge(scale, 188).Count(frame, DraculaBorder, 8) >= scale.Pixels(12)
+                        ? null : "The original name-column border did not render.");
+                desktop.Click(owner, scale.Pixels(65), scale.Pixels(144), right: true);
+                IntPtr menu = WaitForThemedMenu(desktop, owner);
+                var menuClient = desktop.Client(menu);
+                int columnHeight = (menuClient.Height - scale.Pixels(10)) / 5;
+                int MenuRow(int index) => scale.Pixels(5) + index * columnHeight + columnHeight / 2;
+                desktop.Click(menu, scale.Pixels(70), MenuRow(0)); // Name is required.
+                desktop.Click(menu, scale.Pixels(70), MenuRow(1));
+                WaitForState(() => desktop.FindThemedMenu(owner) == menu
+                    && !SavedColumn(desktop, "modified").GetProperty("visible").GetBoolean(),
+                    "Changing the modified column closed the header menu or failed to hide it.");
+                desktop.Click(menu, scale.Pixels(70), MenuRow(4));
+                WaitForState(() => desktop.FindThemedMenu(owner) == menu
+                    && SavedColumn(desktop, "created").GetProperty("visible").GetBoolean()
+                    && SavedColumn(desktop, "name").GetProperty("visible").GetBoolean(),
+                    "The same menu did not show Created while keeping Name visible.");
+                desktop.Key(owner, Escape);
+                WaitForState(() => desktop.FindThemedMenu(owner) == IntPtr.Zero,
+                    "Escape did not dismiss the header menu.");
+
+                desktop.Drag(owner, scale.Pixels(185), scale.Pixels(144),
+                    scale.Pixels(225), scale.Pixels(144));
+                WaitForState(() =>
+                {
+                    var name = SavedColumn(desktop, "name");
+                    return !name.GetProperty("automatic").GetBoolean()
+                        && name.GetProperty("width").GetInt32() == 220;
+                }, "Dragging the edge did not save the manual width.");
+                desktop.MovePointer(owner, scale.Pixels(500), scale.Pixels(500));
+                WaitForFrame(owner, artifacts, "dragged-edge", frame =>
+                    Edge(scale, 228).Count(frame, DraculaBorder, 8) >= scale.Pixels(12)
+                        ? null : "The name-column border did not follow the width change.");
+                manual = ReadShared(desktop.PreferencesPath);
+                RequireCleanExit(desktop);
+            }
+
+            string automatic;
+            string reopened = Directory.CreateDirectory(Path.Combine(artifacts, "manual-restart")).FullName;
+            using (var desktop = new PrivateDesktop(executable, root, reopened, manual))
+            {
+                IntPtr owner = desktop.WaitForWindow("details-columns");
+                WaitForWatchedListing(desktop);
+                var scale = new Scale(desktop.Client(owner).Dpi);
+                WaitForFrame(owner, reopened, "restored-manual-edge", frame =>
+                    Edge(scale, 228).Count(frame, DraculaBorder, 8) >= scale.Pixels(12)
+                        ? null : "A restart did not restore the saved manual column width.");
+                desktop.Click(owner, scale.Pixels(225), scale.Pixels(144));
+                desktop.Click(owner, scale.Pixels(225), scale.Pixels(144));
+                WaitForState(() => SavedColumn(desktop, "name").GetProperty("automatic").GetBoolean(),
+                    "Double-clicking the edge did not return the column to automatic width.");
+                desktop.MovePointer(owner, scale.Pixels(500), scale.Pixels(500));
+                WaitForFrame(owner, reopened, "fitted-edge", frame =>
+                    Edge(scale, 228).Count(frame, DraculaBorder, 8) < scale.Pixels(8)
+                        ? null : "Automatic sizing did not shrink the short name column.");
+                automatic = ReadShared(desktop.PreferencesPath);
+                RequireCleanExit(desktop);
+            }
+
+            string autoRestart = Directory.CreateDirectory(Path.Combine(artifacts, "auto-restart")).FullName;
+            using var restored = new PrivateDesktop(executable, root, autoRestart, automatic);
+            IntPtr window = restored.WaitForWindow("details-columns");
+            WaitForWatchedListing(restored);
+            var restoredScale = new Scale(restored.Client(window).Dpi);
+            var content = new Region(restoredScale.Pixels(33), restoredScale.Pixels(162),
+                restoredScale.Pixels(75), restoredScale.Pixels(25));
+            WaitForFrame(window, autoRestart, "restored-auto-edge", frame =>
+                Edge(restoredScale, 228).Count(frame, DraculaBorder, 8) < restoredScale.Pixels(8)
+                && content.Count(frame, DraculaInk, 24) >= restoredScale.Pixels(15)
+                    ? null : "A restart did not restore the compact automatic width and readable label.");
+            RequireCleanExit(restored);
+        }
+
         private static void WindowAndAddress(string executable, string artifacts)
         {
             string folder = Directory.CreateDirectory(Path.Combine(artifacts, "address-root")).FullName;
@@ -1324,7 +1733,7 @@ namespace Altove.UiTests
             var client = desktop.Client(window);
             var scale = new Scale(client.Dpi);
             WaitForWatchedListing(desktop);
-            desktop.Click(window, client.Width - scale.Pixels(343), scale.Pixels(70));
+            desktop.Click(window, client.Width - scale.Pixels(AddressEditButtonFromRight), scale.Pixels(70));
             var editField = new Region(scale.Pixels(265), scale.Pixels(55), scale.Pixels(435), scale.Pixels(30));
             WaitForFrame(window, artifacts, "address-edit", frame =>
                 editField.Count(frame, 0x44475a) >= scale.Pixels(80)
@@ -1528,10 +1937,16 @@ namespace Altove.UiTests
             string nested = Directory.CreateDirectory(Path.Combine(folder, "nested", "child")).FullName;
             File.WriteAllBytes(Path.Combine(nested, "fixture.bin"), new byte[1536]);
 
-            using var desktop = new PrivateDesktop(executable, folder, artifacts, DraculaSettings);
+            const string fixedColumns = ",\"default_view\":{\"columns\":["
+                + "{\"column\":\"name\",\"width\":380,\"visible\":true,\"automatic\":false},"
+                + "{\"column\":\"modified\",\"width\":166,\"visible\":true,\"automatic\":false},"
+                + "{\"column\":\"kind\",\"width\":125,\"visible\":true,\"automatic\":false},"
+                + "{\"column\":\"size\",\"width\":102,\"visible\":true,\"automatic\":false}]}";
+            string settings = DraculaSettings.Insert(DraculaSettings.Length - 1, fixedColumns);
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, settings);
             IntPtr window = desktop.WaitForWindow(folderName);
             var scale = new Scale(desktop.Client(window).Dpi);
-            // Default Details has the size column after Name, Modified and Type, with two 31-DIP rows.
+            // Fixed detail columns keep the size probe stable while sizes are being updated.
             var emptySize = new Region(scale.Pixels(682), scale.Pixels(170), scale.Pixels(76), scale.Pixels(20));
             var nestedSize = new Region(scale.Pixels(682), scale.Pixels(201), scale.Pixels(76), scale.Pixels(20));
             VisualFrame initial = WaitForFrame(window, artifacts, "folder-sizes", frame =>

@@ -548,25 +548,20 @@ impl Explorer {
             .flex_col()
             .gap(px(2.))
             .text_size(px(self.layout.sidebar_font()));
-        for (key, label, location, symbol) in fixed_destinations() {
-            let mode = self.navigation_mode(key);
-            if mode != DisplayMode::Hidden {
-                panel = panel.child(self.destination_row(
-                    key,
-                    label.into(),
-                    (location, None),
-                    symbol,
-                    mode,
-                    cx,
-                ));
-            }
-        }
+        let explorer_navigation = self.settings.0.0.borrow().explorer_navigation;
+        let destinations = fixed_destinations();
+        let top = if explorer_navigation {
+            &destinations[..1]
+        } else {
+            &destinations[..]
+        };
+        panel = self.sidebar_destinations(panel, top, cx);
         let edit = nav_action("quick-edit", "クイックアクセスを編集", Icon::Settings)
             .on_click(cx.listener(|this, _, window, cx| this.open_navigation_settings(window, cx)));
         let rows = self.navigation_rows(&items, 0, cx);
         let geometry_rows = rows.iter().map(|(row, _)| *row).collect::<Vec<_>>();
         let viewport = self.sidebar_scroll.clone();
-        let allow_pin = !self.modal_settings;
+        let allow_pin = !self.modal_settings && !self.explorer_migration.is_open();
         let quick_access =
             div()
                 .on_children_prepainted(move |bounds, window, _| {
@@ -602,14 +597,16 @@ impl Explorer {
                 )
                 .children(rows.into_iter().map(|(_, element)| element))
                 .child(drop_end("quick-end", cx));
-        panel = panel
-            .child(pin_drop_target(
-                quick_access,
-                ShortcutDrop::End,
-                Role::Hover,
-                cx,
-            ))
-            .child(section_label("デバイス"));
+        panel = panel.child(pin_drop_target(
+            quick_access,
+            ShortcutDrop::End,
+            Role::Hover,
+            cx,
+        ));
+        if explorer_navigation {
+            panel = self.sidebar_destinations(panel, &destinations[1..2], cx);
+        }
+        panel = panel.child(section_label("デバイス"));
         for device in devices::snapshot().iter() {
             if let Some(location) = Item::Shell(device).location() {
                 let mut id = DefaultHasher::new();
@@ -628,6 +625,9 @@ impl Explorer {
                 ));
             }
         }
+        if explorer_navigation {
+            panel = self.sidebar_destinations(panel, &destinations[2..], cx);
+        }
         div()
             .id("sidebar-region")
             .relative()
@@ -638,6 +638,28 @@ impl Explorer {
             .flex_col()
             .child(panel.child(workspace_blank("sidebar-empty", cx).min_h_0().flex_1()))
             .child(scrollbars(Some(self.sidebar_scroll.clone()), None))
+    }
+
+    fn sidebar_destinations(
+        &mut self,
+        mut panel: Stateful<Div>,
+        destinations: &[(&'static str, &str, Location, Icon)],
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        for (key, label, location, symbol) in destinations.iter().cloned() {
+            let mode = self.navigation_mode(key);
+            if mode != DisplayMode::Hidden {
+                panel = panel.child(self.destination_row(
+                    key,
+                    label.into(),
+                    (location, None),
+                    symbol,
+                    mode,
+                    cx,
+                ));
+            }
+        }
+        panel
     }
 
     fn navigation_rows(
