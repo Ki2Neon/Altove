@@ -58,7 +58,7 @@ public sealed class PrivateDesktop : IDisposable
     public uint ProcessId { get; }
 
     public PrivateDesktop(string executable, string folder, string caseDirectory, string settingsJson,
-        bool allowExplorerMigration = false)
+        bool allowExplorerMigration = false, IReadOnlyDictionary<string, string> extraEnvironment = null)
     {
         string directory = Path.GetFullPath(caseDirectory);
         Directory.CreateDirectory(directory);
@@ -100,7 +100,7 @@ public sealed class PrivateDesktop : IDisposable
             if (!SetInformationJobObject(job, ExtendedJobLimits, ref limits, (uint)Marshal.SizeOf<JobLimits>()))
                 throw LastError("SetInformationJobObject");
 
-            var info = Launch(copy, folder, directory, profile, temporary);
+            var info = Launch(copy, folder, directory, profile, temporary, extraEnvironment: extraEnvironment);
             using var thread = new SafeFileHandle(info.Thread, true);
             process = new SafeFileHandle(info.Process, true);
             ProcessId = info.ProcessId;
@@ -659,7 +659,7 @@ public sealed class PrivateDesktop : IDisposable
     }
 
     private ProcessInfo Launch(string executable, string folder, string directory, string profile, string temporary,
-        string logName = null)
+        string logName = null, IReadOnlyDictionary<string, string> extraEnvironment = null)
     {
         using var input = OpenHandle("NUL", 0x80000000, 3); // GENERIC_READ, OPEN_EXISTING
         string outputPath = logName == null ? StandardOutputPath : Path.Combine(directory, logName + ".stdout.log");
@@ -676,6 +676,9 @@ public sealed class PrivateDesktop : IDisposable
         environment["TMP"] = temporary;
         environment["ALTOVE_PERF"] = "1";
         environment["ALTOVE_UI_TEST_DESKTOP"] = DesktopName;
+        if (extraEnvironment != null)
+            foreach (var item in extraEnvironment)
+                environment[item.Key] = item.Value;
         var block = new StringBuilder();
         foreach (var variable in environment)
             block.Append(variable.Key).Append('=').Append(variable.Value).Append('\0');

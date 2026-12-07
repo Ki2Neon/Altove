@@ -6,6 +6,7 @@ mod explorer_migration;
 mod folder_picker;
 pub(crate) mod icons;
 mod layout;
+mod loading;
 mod marquee;
 mod model;
 mod navigation;
@@ -39,7 +40,7 @@ use crate::{
     browser::{self, Browser, Entry, ListingOptions, RequestKey},
     input::{Input, InputEvent},
     native_menu::{self, NativeMenu},
-    prefs::{Preferences, PrefsStore, Startup, StoredPath, ViewPrefs},
+    prefs::{AddressClick, Preferences, PrefsStore, Startup, StoredPath, ViewPrefs},
     presentation::{self, KnownFolder, Presentation, ShellRow},
     search::{self, Search},
     shell::{self, Shell},
@@ -358,7 +359,7 @@ struct Tab {
     search_error: Option<String>,
     search_viewport: Option<SearchViewport>,
     query_generation: u64,
-    search_started: Option<Instant>,
+    search_run: Option<loading::SearchRun>,
     results: Arc<[Entry]>,
     recursive: bool,
     selected: HashSet<ItemId>,
@@ -386,7 +387,7 @@ impl Tab {
             search_error: None,
             search_viewport: None,
             query_generation: 0,
-            search_started: None,
+            search_run: None,
             results: Arc::from([]),
             recursive: false,
             selected: HashSet::new(),
@@ -641,6 +642,7 @@ pub struct Explorer {
     shell_lists: HashMap<u64, RequestKey>,
     assets: AssetCache,
     panes: Panes,
+    loading_progress: Entity<loading::Indicator>,
     navigation: NavigationPanel,
     popup: Option<Popup>,
     shell_preview: Option<ShellPreview>,
@@ -763,6 +765,7 @@ impl Explorer {
             shell_lists: HashMap::new(),
             assets: AssetCache::default(),
             panes: Panes::default(),
+            loading_progress: cx.new(|_| loading::Indicator::default()),
             navigation,
             popup: None,
             shell_preview: None,
@@ -955,7 +958,7 @@ impl Explorer {
             None
         };
         tab.generation += 1;
-        tab.search_started = None;
+        tab.search_run = None;
         tab.warning = None;
         tab.pending = Some(Pending {
             location: location.clone(),
@@ -1298,16 +1301,16 @@ impl Explorer {
         let options = self.current().path().map(|path| self.listing_options(path));
         let tab = &mut self.tabs[self.active];
         tab.query_generation += 1;
-        tab.search_started = None;
+        tab.search_run = None;
         if tab.pending.is_none()
             && tab.is_searching()
             && let Some(path) = tab.path()
         {
             let root = path.to_path_buf();
-            tab.search_started = Some(Instant::now());
             if tab.recursive
                 && let Some(options) = options
             {
+                tab.search_run = Some(loading::SearchRun::new(None));
                 self.search.request_recursive_filtered(
                     tab.key(),
                     tab.query_generation,
@@ -1317,6 +1320,7 @@ impl Explorer {
                     options,
                 );
             } else {
+                tab.search_run = Some(loading::SearchRun::new(Some(tab.entries.len())));
                 self.search.request(
                     tab.key(),
                     tab.query_generation,
@@ -1332,6 +1336,23 @@ impl Explorer {
     }
 
     fn search_event(&mut self, event: search::Event, _: &mut Window, cx: &mut Context<Self>) {
+        let event = match event {
+            search::Event::Progress {
+                key,
+                query_generation,
+                processed,
+            } => {
+                let tab = self.current_mut();
+                if tab.accepts_search(key, query_generation)
+                    && let Some(run) = &mut tab.search_run
+                    && run.record(processed)
+                {
+                    cx.notify();
+                }
+                return;
+            }
+            search::Event::Finished(event) => event,
+        };
         let Some(index) = self.find_tab(event.key.view) else {
             return;
         };
@@ -1357,7 +1378,7 @@ impl Explorer {
         if event.warning.is_some() {
             tab.warning = event.warning;
         }
-        if let Some(started) = tab.search_started.take()
+        if let Some(run) = tab.search_run.take()
             && self.perf
         {
             let event = if tab.search_error.is_some() {
@@ -1365,7 +1386,7 @@ impl Explorer {
             } else {
                 "search_results"
             };
-            perf_sample(event, started, tab.results.len());
+            perf_sample(event, run.started, tab.results.len());
         }
         if index == self.active {
             self.reset_selection_panes(cx);
@@ -1838,7 +1859,7 @@ impl Explorer {
             self.dismiss_menu();
             self.popup = None;
             self.search.cancel(self.current().id);
-            self.current_mut().search_started = None;
+            self.current_mut().search_run = None;
             self.active = index;
             self.editor = None;
             self.address_edit = false;
@@ -1854,13 +1875,20 @@ impl Explorer {
         cx.notify();
     }
 
-    fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn click_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.settings.0.0.borrow().address_click;
+        self.edit_address(mode, window, cx);
+    }
+
+    fn edit_address(&mut self, mode: AddressClick, window: &mut Window, cx: &mut Context<Self>) {
         self.address_edit = true;
         self.completion.invalidate();
         self.completion.filled = None;
         self.sync_address(cx);
         window.focus(&self.address.read(cx).focus);
-        self.address.update(cx, Input::select_all);
+        if mode == AddressClick::SelectAll {
+            self.address.update(cx, Input::select_all);
+        }
         cx.notify();
     }
 
@@ -2396,7 +2424,7 @@ impl Explorer {
             }
             Refresh => self.refresh_current(cx),
             ChooseFolder => self.choose(window, cx),
-            FocusAddress => self.edit_address(window, cx),
+            FocusAddress => self.edit_address(AddressClick::SelectAll, window, cx),
             Settings => self.toggle_settings(window, cx),
             ToggleDetailsPane | TogglePreviewPane => self.toggle_pane_preference(command, cx),
             FocusSearch => {

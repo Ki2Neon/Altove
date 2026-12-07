@@ -97,7 +97,6 @@ pub enum MenuAction {
     Paste,
     Properties,
     Rename,
-    Altove,
     OpenParent,
 }
 
@@ -795,22 +794,24 @@ fn worker_menu(
         }
     ) {
         use md_icons::outlined::*;
-        icons::BitmapItems::share_check_and_icon_column(popup.0)?;
-        bitmap_items.append(popup.0, 5, "Altove の操作…", ICON_SETTINGS)?;
-        if matches!(request.target, WireTarget::Background(_)) {
-            for (id, label, svg) in [
+        let altove_items: &[(u32, &str, &str)] = match &request.target {
+            WireTarget::Background(_) => &[
                 (1, "表示…", ICON_VIEW_LIST),
                 (2, "並べ替え…", ICON_SORT),
                 (3, "グループ化…", ICON_CATEGORY),
                 (4, "再読み込み", ICON_REFRESH),
-            ] {
+            ],
+            WireTarget::Paths(_) => &[(6, "親フォルダーを開く", ICON_DRIVE_FOLDER_UPLOAD)],
+            WireTarget::Shell(_) => &[],
+        };
+        if !altove_items.is_empty() {
+            icons::BitmapItems::share_check_and_icon_column(popup.0)?;
+            for &(id, label, svg) in altove_items {
                 bitmap_items.append(popup.0, id, label, svg)?;
             }
-        } else if matches!(request.target, WireTarget::Paths(_)) {
-            bitmap_items.append(popup.0, 6, "親フォルダーを開く", ICON_DRIVE_FOLDER_UPLOAD)?;
+            unsafe { AppendMenuW(popup.0, MF_SEPARATOR, 0, PCWSTR::null()) }
+                .map_err(|error| error.to_string())?;
         }
-        unsafe { AppendMenuW(popup.0, MF_SEPARATOR, 0, PCWSTR::null()) }
-            .map_err(|error| error.to_string())?;
     }
     let before = unsafe { GetMenuItemCount(Some(popup.0)) };
     let flags = menu_flags(&request);
@@ -879,7 +880,6 @@ fn worker_menu(
         2 => return finish_menu(WireEvent::AppAction(MenuAction::Sort)),
         3 => return finish_menu(WireEvent::AppAction(MenuAction::Group)),
         4 => return finish_menu(WireEvent::AppAction(MenuAction::Refresh)),
-        5 => return finish_menu(WireEvent::AppAction(MenuAction::Altove)),
         6 => return finish_menu(WireEvent::AppAction(MenuAction::OpenParent)),
         FIRST_NATIVE_ID..=LAST_NATIVE_ID => {}
         _ => return Err("Windows のメニュー項目を認識できない".into()),

@@ -496,6 +496,10 @@ fn list_directories(shared: Arc<Shared>, lane: Lane, sender: flume::Sender<Event
                 entries: entries.into(),
             });
         });
+        #[cfg(feature = "ui-test-visuals")]
+        if !*folders_only {
+            crate::loading_test::pause_path(path);
+        }
         let Listing { entries, warning } = match result {
             Ok(Some(listing)) => listing,
             Err(error) => {

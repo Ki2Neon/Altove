@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::prefs::{Column, DisplayMode, GroupBy, Layout};
 
 use super::super::layout::TOOLBAR_COMMANDS;
-use super::{Choice, Command, Control, Explorer, Location, Options, Toggle};
+use super::{Choice, Command, Control, Explorer, Location, MenuAnchor, Options, Toggle};
 
 impl Control {
     pub(super) fn display_key(&self) -> Option<String> {
@@ -94,7 +94,7 @@ impl Explorer {
     }
 
     pub(super) fn menu_display_items(&self) -> Vec<(String, String)> {
-        let at = gpui::Point::default();
+        let anchor = MenuAnchor::Pointer(gpui::Point::default());
         let mut items = Vec::new();
         for (options, group) in [
             (Options::View, "表示"),
@@ -103,7 +103,7 @@ impl Explorer {
             (Options::Columns, "列の設定"),
         ] {
             items.extend(
-                self.option_choices(options, at)
+                self.option_choices(options, anchor)
                     .into_iter()
                     .filter_map(|choice| {
                         Some((
@@ -114,9 +114,9 @@ impl Explorer {
             );
         }
         for (control, title) in [
-            (Control::Show(Options::View, at), "表示"),
-            (Control::Show(Options::Sort, at), "並べ替え"),
-            (Control::Show(Options::Group, at), "グループ化"),
+            (Control::Show(Options::View, anchor), "表示"),
+            (Control::Show(Options::Sort, anchor), "並べ替え"),
+            (Control::Show(Options::Group, anchor), "グループ化"),
             (Control::Command(Command::Refresh), "更新"),
             (Control::Command(Command::NewFolder), "新しいフォルダー"),
             (Control::Command(Command::Paste), "貼り付け"),
@@ -140,7 +140,7 @@ impl Explorer {
             (Control::Command(Command::DeletePermanently), "完全に削除"),
             (Control::Restore, "元に戻す"),
             (Control::EmptyBin, "ごみ箱を空にする"),
-            (Control::WindowsMenu, "Windows のその他の操作"),
+            (Control::WindowsMenu, "Windows の元のメニュー"),
             (Control::DuplicateTab(0), "タブを複製"),
             (Control::MoveTab(0), "別のウィンドウに移動"),
             (Control::CloseTab(0), "タブを閉じる"),

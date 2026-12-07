@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -114,6 +115,15 @@ namespace Altove.UiTests
                     break;
                 case "PaneToolbar":
                     PaneToolbar(executable, artifactDirectory);
+                    break;
+                case "ToolbarDropdown":
+                    ToolbarDropdown(executable, artifactDirectory);
+                    break;
+                case "AddressClickMode":
+                    AddressClickMode(executable, artifactDirectory);
+                    break;
+                case "LoadingProgress":
+                    LoadingProgress(executable, artifactDirectory);
                     break;
                 case "IconLabels":
                     IconLabels(executable, artifactDirectory);
@@ -546,6 +556,154 @@ namespace Altove.UiTests
             WaitForFrame(owner, artifacts, "toolbar-right-settings", frame =>
                 settingsHeader.Count(frame, DraculaInk, 24) > 18 ? null : "Settings was not reachable at the far right.");
             RequireCleanExit(desktop);
+        }
+
+        private static void ToolbarDropdown(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "dropdown-root")).FullName;
+            string settings = DraculaSettings[..^1] + ",\"appearance\":{\"items\":{"
+                + string.Join(",", new[] { "new-folder", "cut", "copy", "paste", "rename", "delete" }
+                    .Select(key => $"\"toolbar:{key}\":\"hidden\""))
+                + "," + string.Join(",", new[] { "view", "sort", "group" }
+                    .Select(key => $"\"toolbar:{key}\":\"icon_only\"")) + "}}}";
+            using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
+            IntPtr owner = desktop.WaitForWindow("dropdown-root");
+            WaitForWatchedListing(desktop);
+            var scale = new Scale(desktop.Client(owner).Dpi);
+            foreach (var (name, left) in new[] { ("view", 8), ("sort", 60), ("group", 112) })
+            {
+                WindowBounds OpenAt(int x, int y, string capture)
+                {
+                    desktop.Click(owner, scale.Pixels(x), scale.Pixels(y));
+                    IntPtr menu = WaitForThemedMenu(desktop, owner);
+                    WaitForFrame(menu, artifacts, capture, frame =>
+                        frame.CountColor(2, 2, frame.Width - 4, frame.Height - 4, DraculaSurface, 5) > 100
+                            ? null : "The dropdown did not paint.");
+                    WindowBounds bounds = desktop.Bounds(menu);
+                    desktop.Key(owner, Escape);
+                    WaitForState(() => desktop.FindThemedMenu(owner) == IntPtr.Zero,
+                        "Escape did not close the dropdown.");
+                    return bounds;
+                }
+
+                WindowBounds first = OpenAt(left + 6, 105, $"dropdown-{name}-first");
+                WindowBounds second = OpenAt(left + 43, 116, $"dropdown-{name}-second");
+                var buttonBottom = desktop.ScreenCoordinates(owner, scale.Pixels(left), scale.Pixels(123));
+                if (first != second
+                    || Math.Abs(first.X - buttonBottom.X) > scale.Pixels(2)
+                    || Math.Abs(first.Y - buttonBottom.Y) > scale.Pixels(5))
+                    throw new InvalidOperationException(
+                        $"The {name} dropdown did not remain below its button. Expected near {buttonBottom}, got {first} and {second}.");
+            }
+            RequireCleanExit(desktop);
+        }
+
+        private static void AddressClickMode(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "address-click-root")).FullName;
+            const string name = "日本語🚲";
+            Directory.CreateDirectory(Path.Combine(root, name));
+            string settings = DraculaSettings.Insert(1, "\"address_click\":\"end\",");
+            using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
+            IntPtr owner = desktop.WaitForWindow("address-click-root");
+            WaitForWatchedListing(desktop);
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            desktop.Click(owner, client.Width - scale.Pixels(AddressEditButtonFromRight), scale.Pixels(70));
+            var field = new Region(scale.Pixels(118), scale.Pixels(55),
+                client.Width - scale.Pixels(418), scale.Pixels(30));
+            WaitForFrame(owner, artifacts, "address-end-caret", frame =>
+                field.Count(frame, DraculaAccent, 12) >= scale.Pixels(8)
+                && field.Count(frame, DraculaSelected, 5) < scale.Pixels(60)
+                    ? null : "The address editor did not show a caret without a selection.");
+            desktop.TypeText(owner, "\\" + name);
+            desktop.Key(owner, 0x0d);
+            if (desktop.WaitForWindow(name) != owner)
+                throw new InvalidOperationException("Clicking the pencil did not append to the current path.");
+            desktop.Chord(owner, ConsoleModifiers.Control, 'L');
+            WaitForFrame(owner, artifacts, "address-shortcut-selection", frame =>
+                field.Count(frame, DraculaSelected, 5) > scale.Pixels(80)
+                    ? null : "Ctrl+L did not select the address.");
+            desktop.TypeText(owner, root);
+            desktop.Key(owner, 0x0d);
+            if (desktop.WaitForWindow("address-click-root") != owner)
+                throw new InvalidOperationException("Ctrl+L did not replace the entire path in end-caret mode.");
+            RequireCleanExit(desktop);
+        }
+
+        private static void LoadingProgress(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "progress-root")).FullName;
+            string folder = Directory.CreateDirectory(Path.Combine(root, "progress-folder")).FullName;
+            string images = Directory.CreateDirectory(Path.Combine(root, "progress-images")).FullName;
+            const string query = "progress-hit";
+            File.WriteAllText(Path.Combine(folder, query + ".txt"), query);
+            for (int i = 0; i < 3; i++)
+                File.WriteAllText(Path.Combine(folder, $"other-{i:00}.txt"), "");
+            string image = Path.Combine(images, "sample.png");
+            File.WriteAllBytes(image, Convert.FromBase64String(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="));
+
+            void Navigate(PrivateDesktop desktop, IntPtr owner, string path)
+            {
+                desktop.Chord(owner, ConsoleModifiers.Control, 'L');
+                desktop.TypeText(owner, path);
+                desktop.Key(owner, 0x0d);
+            }
+            void Bar(IntPtr owner, Scale scale, string name, bool visible)
+            {
+                WaitForFrame(owner, artifacts, name, frame =>
+                {
+                    var right = new Region(frame.Width - scale.Pixels(92), frame.Height - scale.Pixels(30),
+                        scale.Pixels(89), scale.Pixels(28));
+                    return (right.Count(frame, DraculaAccent, 8) > scale.Pixels(14)) == visible
+                        ? null : $"The status progress bar should be {(visible ? "visible" : "hidden")}.";
+                });
+            }
+
+            string browseCase = Directory.CreateDirectory(Path.Combine(artifacts, "browse-search")).FullName;
+            using (var desktop = new PrivateDesktop(executable, root, browseCase, DraculaSettings,
+                extraEnvironment: new Dictionary<string, string>
+                {
+                    ["ALTOVE_TEST_PROGRESS_PATH"] = folder,
+                    ["ALTOVE_TEST_PROGRESS_QUERY"] = query
+                }))
+            {
+                IntPtr owner = desktop.WaitForWindow("progress-root");
+                var scale = new Scale(desktop.Client(owner).Dpi);
+                WaitForWatchedListing(desktop);
+                Navigate(desktop, owner, folder);
+                Bar(owner, scale, "folder-progress", true);
+                desktop.WaitForWindow("progress-folder");
+                Bar(owner, scale, "folder-finished", false);
+                desktop.Chord(owner, ConsoleModifiers.Control, 'F');
+                desktop.TypeText(owner, query);
+                Bar(owner, scale, "search-progress", true);
+                WaitForState(() => SearchResultCount(desktop, 1) > 0, "The delayed search did not find its item.");
+                Bar(owner, scale, "search-finished", false);
+                RequireCleanExit(desktop);
+            }
+
+            foreach (bool preview in new[] { true, false })
+            {
+                string name = preview ? "preview" : "thumbnail";
+                string imageCase = Directory.CreateDirectory(Path.Combine(artifacts, name)).FullName;
+                string settings = preview
+                    ? DraculaSettings.Insert(1, "\"preview\":true,")
+                    : DraculaSettings.Insert(1, "\"default_view\":{\"layout\":\"icons_large\"},");
+                using var desktop = new PrivateDesktop(executable, preview ? images : root, imageCase, settings,
+                    extraEnvironment: new Dictionary<string, string> { ["ALTOVE_TEST_PROGRESS_PATH"] = image });
+                IntPtr owner = desktop.WaitForWindow(preview ? "progress-images" : "progress-root");
+                var scale = new Scale(desktop.Client(owner).Dpi);
+                WaitForWatchedListing(desktop);
+                if (preview)
+                    desktop.Click(owner, scale.Pixels(114), scale.Pixels(180));
+                else
+                    Navigate(desktop, owner, images);
+                Bar(owner, scale, name + "-progress", true);
+                Bar(owner, scale, name + "-finished", false);
+                RequireCleanExit(desktop);
+            }
         }
 
         private static void IconLabels(string executable, string artifacts)

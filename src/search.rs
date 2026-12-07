@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(windows)]
@@ -26,7 +26,19 @@ use crate::browser::{self, Entry, EntryKind, ListingOptions, RequestKey};
 const RESULT_LIMIT: usize = 100;
 const QUEUE_CAPACITY: usize = 16;
 const DELIVERY_INTERVAL: Duration = Duration::from_millis(25);
-pub struct Event {
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_BATCH: usize = 128;
+
+pub enum Event {
+    Progress {
+        key: RequestKey,
+        query_generation: u64,
+        processed: usize,
+    },
+    Finished(Finished),
+}
+
+pub struct Finished {
     pub key: RequestKey,
     pub query_generation: u64,
     pub entries: Arc<[Entry]>,
@@ -276,16 +288,44 @@ fn classify(shared: &Shared) {
 fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
     let mut matcher = Matcher::new(Config::DEFAULT);
     while let Some(request) = next(shared, lane) {
-        let Some(outcome) = perform(&request, &mut matcher) else {
+        let mut last_progress = Instant::now();
+        #[cfg(feature = "ui-test-visuals")]
+        let mut pause_after = match &request.source {
+            Source::Listing(entries) if crate::loading_test::pause_search(&request.query) => {
+                Some(entries.len().clamp(1, 4))
+            }
+            _ => None,
+        };
+        let Some(outcome) = perform(&request, &mut matcher, |processed| {
+            let report = processed.is_multiple_of(PROGRESS_BATCH)
+                && last_progress.elapsed() >= PROGRESS_INTERVAL;
+            #[cfg(feature = "ui-test-visuals")]
+            let pause = pause_after == Some(processed);
+            #[cfg(feature = "ui-test-visuals")]
+            let report = report || pause;
+            if report {
+                let _ = sender.try_send(Event::Progress {
+                    key: request.key,
+                    query_generation: request.query_generation,
+                    processed,
+                });
+                last_progress = Instant::now();
+            }
+            #[cfg(feature = "ui-test-visuals")]
+            if pause {
+                pause_after = None;
+                thread::sleep(crate::loading_test::DELAY);
+            }
+        }) else {
             continue;
         };
-        let mut event = Event {
+        let mut event = Event::Finished(Finished {
             key: request.key,
             query_generation: request.query_generation,
             entries: outcome.entries.into(),
             warning: outcome.warning,
             invalid_pattern: outcome.invalid_pattern,
-        };
+        });
         while !request.cancelled.load(Ordering::Relaxed) {
             match sender.send_timeout(event, DELIVERY_INTERVAL) {
                 Ok(()) => break,
@@ -303,7 +343,11 @@ struct Outcome {
     invalid_pattern: Option<String>,
 }
 
-fn perform(request: &Request, matcher: &mut Matcher) -> Option<Outcome> {
+fn perform(
+    request: &Request,
+    matcher: &mut Matcher,
+    mut progress: impl FnMut(usize),
+) -> Option<Outcome> {
     if request.cancelled.load(Ordering::Relaxed) {
         return None;
     }
@@ -330,7 +374,10 @@ fn perform(request: &Request, matcher: &mut Matcher) -> Option<Outcome> {
         }
     };
     let (entries, warning) = match &request.source {
-        Source::Listing(entries) => (rank_listing(entries, mode, &request.cancelled)?, None),
+        Source::Listing(entries) => (
+            rank_listing(entries, mode, &request.cancelled, &mut progress)?,
+            None,
+        ),
         Source::Tree { root, options } => walk_tree(root, *options, mode, &request.cancelled)?,
     };
     (!request.cancelled.load(Ordering::Relaxed)).then_some(Outcome {
@@ -344,6 +391,7 @@ fn rank_listing(
     entries: &[Entry],
     mode: MatchMode<'_>,
     cancelled: &AtomicBool,
+    progress: &mut impl FnMut(usize),
 ) -> Option<Vec<Entry>> {
     let mut ranking = Ranking::<usize>::new(mode);
     for (index, entry) in entries.iter().enumerate() {
@@ -353,6 +401,7 @@ fn rank_listing(
         if let Some(rank) = ranking.score(index, &entry.name.to_string_lossy()) {
             ranking.insert(rank, index);
         }
+        progress(index + 1);
     }
     Some(
         ranking
@@ -697,7 +746,7 @@ mod tests {
             },
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        let outcome = perform(&request, &mut matcher).unwrap();
+        let outcome = perform(&request, &mut matcher, |_| {}).unwrap();
         assert!(outcome.invalid_pattern.is_some());
         assert!(outcome.warning.is_none());
         assert!(outcome.entries.is_empty());
@@ -743,9 +792,7 @@ mod tests {
                 Entry::new("current/Notes".into(), "Notes".into(), EntryKind::Directory),
             ]),
         );
-        let event = results
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the worker must return a folder search result");
+        let event = finished(&results);
         assert_eq!(event.key, key);
         assert_eq!(event.query_generation, 12);
         assert_eq!(event.entries.len(), 1);
@@ -767,18 +814,14 @@ mod tests {
             generation: 1,
         };
         search.request_recursive(key, 5, "report".into(), root.clone());
-        let event = results
-            .recv_timeout(Duration::from_secs(5))
-            .expect("recursive response");
+        let event = finished(&results);
         assert_eq!(event.key, key);
         assert_eq!(event.query_generation, 5);
         assert!(event.warning.is_none());
         assert_eq!(event.entries[0].path, nested);
         assert_eq!(event.entries.len(), 1);
         search.request_recursive(key, 6, "report".into(), child.join("missing"));
-        let event = results
-            .recv_timeout(Duration::from_secs(5))
-            .expect("failure response");
+        let event = finished(&results);
         fs::remove_file(nested).unwrap();
         fs::remove_dir(child).unwrap();
         fs::remove_dir(root).unwrap();
@@ -805,6 +848,41 @@ mod tests {
             )])),
             cancelled: Arc::new(AtomicBool::new(true)),
         };
-        assert!(perform(&request, &mut matcher).is_none());
+        assert!(
+            perform(&request, &mut matcher, |_| panic!(
+                "canceled search must not report progress"
+            ))
+            .is_none()
+        );
+    }
+
+    fn finished(events: &flume::Receiver<Event>) -> Finished {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match events
+                .recv_deadline(deadline)
+                .expect("the worker must return a result")
+            {
+                Event::Finished(result) => return result,
+                Event::Progress { .. } => continue,
+            }
+        }
+    }
+
+    #[test]
+    fn listing_progress_counts_processed_entries_including_nonmatches() {
+        let entries = [
+            Entry::new("match.txt".into(), "match.txt".into(), EntryKind::File),
+            Entry::new("other.txt".into(), "other.txt".into(), EntryKind::File),
+        ];
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let mode = MatchMode::new("match", Options::default(), &mut matcher).unwrap();
+        let mut processed = Vec::new();
+        let matches = rank_listing(&entries, mode, &AtomicBool::new(false), &mut |count| {
+            processed.push(count);
+        })
+        .unwrap();
+        assert_eq!(processed, [1, 2]);
+        assert_eq!(matches.len(), 1);
     }
 }

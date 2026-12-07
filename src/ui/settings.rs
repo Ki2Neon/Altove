@@ -8,8 +8,8 @@ use gpui::{
 use crate::{
     input::{Input, InputEvent},
     prefs::{
-        Column, ColumnPrefs, ContextMenuStyle, DisplayMode, NarrowMode, OpenClick, Preferences,
-        Startup, ViewPrefs,
+        AddressClick, Column, ColumnPrefs, ContextMenuStyle, DisplayMode, NarrowMode, OpenClick,
+        Preferences, Startup, ViewPrefs,
         context_layouts::{MenuKey, MenuProfile, MenuSurface},
     },
     theme::{self, ColorTheme, Role, Theme, ThemeChoice, ThemeKind, color, scrim},
@@ -938,6 +938,34 @@ impl Explorer {
                                         ),
                                         Choice::new(label, Control::OpenClick { directory, mode })
                                             .marked(prefs.open_click(directory) == mode),
+                                        cx,
+                                    )
+                                }),
+                            ),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                let address_click_title = "パス欄をクリックしたとき";
+                if includes(&[
+                    address_click_title,
+                    "アドレス すべて選択 末尾 カーソル path address click caret",
+                ]) {
+                    rows.push(
+                        setting_row(
+                            address_click_title,
+                            choices(
+                                [
+                                    (AddressClick::SelectAll, "すべて選択"),
+                                    (AddressClick::End, "末尾にカーソル"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (mode, label))| {
+                                    self.control_button(
+                                        ("address-click-mode", index),
+                                        Choice::new(label, Control::AddressClick(mode))
+                                            .marked(prefs.address_click == mode),
                                         cx,
                                     )
                                 }),

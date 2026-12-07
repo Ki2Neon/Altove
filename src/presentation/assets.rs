@@ -50,6 +50,10 @@ fn imaging_factory() -> windows::core::Result<IWICImagingFactory> {
 }
 
 pub(super) fn icon(target: &AssetTarget, size: u32, thumbnail: bool) -> Result<IconImage, String> {
+    #[cfg(feature = "ui-test-visuals")]
+    if thumbnail && let AssetTarget::Path(path) = target {
+        crate::loading_test::pause_path(path);
+    }
     let limit = size.clamp(16, 256);
     let size = SIZE {
         cx: limit.cast_signed(),
@@ -95,6 +99,9 @@ fn is_offline(path: &Path) -> bool {
 }
 
 pub(super) fn preview(path: &Path, page: u32) -> Result<Preview, String> {
+    #[cfg(feature = "ui-test-visuals")]
+    crate::loading_test::pause_path(path);
+
     let attrs = std::fs::symlink_metadata(path)
         .map_err(|err| err.to_string())?
         .file_attributes();
@@ -108,15 +115,10 @@ pub(super) fn preview(path: &Path, page: u32) -> Result<Preview, String> {
             return Err("リンク先がオフライン".into());
         }
     }
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let extension = extension(path);
     match extension.as_str() {
         "pdf" => pdf(path, page).map_err(|err| err.to_string()),
-        "png" | "jpg" | "jpeg" | "jfif" | "bmp" | "gif" | "ico" | "tif" | "tiff" | "webp"
-        | "heic" | "heif" | "avif" | "jxr" => image(path)
+        ext if image_extension(ext) => image(path)
             .map(Preview::Image)
             .map_err(|err| err.to_string()),
         "txt" | "log" | "md" | "csv" | "tsv" | "json" | "toml" | "xml" | "yaml" | "yml" | "ini"
@@ -126,6 +128,37 @@ pub(super) fn preview(path: &Path, page: u32) -> Result<Preview, String> {
         }
         _ => Err("この形式のプレビューは利用できない".into()),
     }
+}
+
+pub(crate) fn is_image_preview(path: &Path) -> bool {
+    image_extension(&extension(path))
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn image_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "jfif"
+            | "bmp"
+            | "gif"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "webp"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "jxr"
+    )
 }
 
 fn text(path: &Path) -> std::io::Result<String> {

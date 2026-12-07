@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 #[path = "presentation/assets.rs"]
 mod assets;
+pub(crate) use assets::is_image_preview;
 pub(crate) mod devices;
 pub(crate) mod explorer_migration;
 #[path = "presentation/namespace.rs"]

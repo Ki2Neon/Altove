@@ -59,6 +59,15 @@ impl OpenClick {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressClick {
+    End,
+    #[default]
+    #[serde(other)]
+    SelectAll,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextMenuStyle {
@@ -411,6 +420,7 @@ pub struct Preferences {
     file_open_click: Option<OpenClick>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folder_open_click: Option<OpenClick>,
+    pub address_click: AddressClick,
     pub checkboxes: bool,
     pub right_drag_window: bool,
     pub show_extensions: bool,
@@ -470,6 +480,7 @@ impl Default for Preferences {
             legacy_single_click: false,
             file_open_click: None,
             folder_open_click: None,
+            address_click: AddressClick::default(),
             checkboxes: false,
             right_drag_window: false,
             show_extensions: false,
@@ -917,6 +928,28 @@ mod tests {
                 [if directory { 1 } else { 2 }]
             );
         }
+    }
+
+    #[test]
+    fn address_click_defaults_to_select_all_and_persists() {
+        let mut settings: SettingsFile =
+            serde_json::from_str(r#"{"version":1,"show_hidden":true}"#).unwrap();
+        assert_eq!(settings.preferences.address_click, AddressClick::SelectAll);
+        for (mode, value) in [
+            (AddressClick::End, "end"),
+            (AddressClick::SelectAll, "select_all"),
+        ] {
+            settings.preferences.address_click = mode;
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["address_click"], value);
+            let reopened: SettingsFile = serde_json::from_value(saved).unwrap();
+            assert_eq!(reopened.preferences.address_click, mode);
+            assert!(reopened.preferences.show_hidden);
+        }
+
+        let future: SettingsFile =
+            serde_json::from_str(r#"{"version":1,"address_click":"future"}"#).unwrap();
+        assert_eq!(future.preferences.address_click, AddressClick::SelectAll);
     }
 
     #[test]

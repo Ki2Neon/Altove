@@ -1,9 +1,10 @@
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, ExternalPaths, FontWeight, MouseButton,
@@ -20,11 +21,12 @@ use crate::presentation::{AssetTarget, Event, IconImage, ItemDetails, Preview, R
 use crate::theme::{self, Role, color};
 
 use super::columns::{CELL_PADDING, HEADER_BORDER};
-use super::controls::column_label;
+use super::controls::{MenuAnchor, column_label};
 use super::icons::{Icon, action_icon, icon};
 use super::layout::{
     LabelTooltip, NESTED_SEARCH, Splitter, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, font_family,
 };
+use super::loading::{Kind as LoadingKind, ThumbnailView, Work};
 use super::marquee::FileLayout;
 use super::{
     Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TabDrag, action_style,
@@ -62,7 +64,7 @@ struct AssetKey {
 #[derive(Default)]
 pub(super) struct AssetCache {
     images: HashMap<AssetKey, (Option<Arc<RenderImage>>, usize)>,
-    pending: HashMap<u64, AssetKey>,
+    pending: HashMap<AssetKey, (u64, Instant)>,
     order: VecDeque<AssetKey>,
     bytes: usize,
     pub(super) projection: Projection,
@@ -75,9 +77,14 @@ impl AssetCache {
     }
 
     fn load(&mut self, token: u64, result: Result<IconImage, String>, window: &mut Window) -> bool {
-        let Some(key) = self.pending.remove(&token) else {
+        let Some(key) = self
+            .pending
+            .iter()
+            .find_map(|(key, (pending, _))| (*pending == token).then(|| key.clone()))
+        else {
             return false;
         };
+        self.pending.remove(&key);
         let byte_count = result.as_ref().map_or(0, |image| image.bgra.len());
         self.images.insert(
             key.clone(),
@@ -104,11 +111,48 @@ fn render_image(image: IconImage) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
 }
 
+struct VisibleThumbnails {
+    explorer: gpui::WeakEntity<Explorer>,
+    viewport: ThumbnailView,
+}
+
+impl gpui::UniformListDecoration for VisibleThumbnails {
+    fn compute(
+        &self,
+        rows: Range<usize>,
+        _: gpui::Bounds<Pixels>,
+        _: gpui::Point<Pixels>,
+        _: Pixels,
+        _: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        if let Ok(Some((indicator, started))) = self.explorer.read_with(cx, |this, _| {
+            (this.assets.projection.revision() == self.viewport.projection).then(|| {
+                (
+                    this.loading_progress.clone(),
+                    this.visible_thumbnail_start(rows, self.viewport.size),
+                )
+            })
+        }) {
+            let changed = indicator.update(cx, |indicator, _| {
+                indicator.update_thumbnails(self.viewport, started)
+            });
+            if changed {
+                let id = indicator.entity_id();
+                // The status row is already laid out when the list reveals its visible range.
+                window.on_next_frame(move |_, cx| cx.notify(id));
+            }
+        }
+        div().size_0().into_any_element()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panes {
     key: Option<(PathBuf, bool, bool)>,
     details_token: Option<u64>,
-    preview_token: Option<u64>,
+    preview_work: Option<PreviewWork>,
     details: Option<Result<ItemDetails, String>>,
     preview: Option<Result<PreviewDisplay, String>>,
     page: u32,
@@ -116,6 +160,11 @@ pub(super) struct Panes {
     preview_scroll: gpui::ScrollHandle,
     details_wheel: super::scrolling::WheelState,
     preview_wheel: super::scrolling::WheelState,
+}
+
+struct PreviewWork {
+    token: u64,
+    image_started: Option<Instant>,
 }
 
 enum PreviewDisplay {
@@ -350,6 +399,35 @@ fn row_items(row: &DisplayRow) -> Option<&Range<usize>> {
 }
 
 impl Explorer {
+    fn thumbnail_view(&self, metrics: Metrics) -> Option<ThumbnailView> {
+        (metrics.image >= 48 && !self.current().displayed().is_empty()).then(|| ThumbnailView {
+            projection: self.assets.projection.revision(),
+            size: metrics.image,
+        })
+    }
+
+    fn visible_thumbnail_start(&self, rows: Range<usize>, size: u32) -> Option<Instant> {
+        if !self.assets.pending.keys().any(|key| key.thumbnail) {
+            return None;
+        }
+        let items = self.current().displayed();
+        let projection = &self.assets.projection;
+        rows.filter_map(|row| projection.item_slots(row, items.len()))
+            .flatten()
+            .filter_map(|slot| items.get(projection.item_index(slot)))
+            .filter(|item| !item.directory())
+            .filter_map(|item| {
+                let key = AssetKey {
+                    target: item.id().asset(),
+                    size,
+                    thumbnail: true,
+                    version: item.modified(),
+                };
+                self.assets.pending.get(&key).map(|(_, started)| *started)
+            })
+            .min()
+    }
+
     pub(super) fn visible_selection_rows(&self) -> Vec<usize> {
         let tab = self.current();
         let items = tab.displayed();
@@ -463,8 +541,14 @@ impl Explorer {
                 self.panes.details = Some(result);
                 true
             }
-            Event::Preview { token, result } if self.panes.preview_token == Some(token) => {
-                self.panes.preview_token = None;
+            Event::Preview { token, result }
+                if self
+                    .panes
+                    .preview_work
+                    .as_ref()
+                    .is_some_and(|work| work.token == token) =>
+            {
+                self.panes.preview_work = None;
                 self.panes.preview = Some(result.and_then(preview_display));
                 true
             }
@@ -509,8 +593,8 @@ impl Explorer {
             self.panes.details = None;
         }
         if !keep_preview {
-            if let Some(token) = self.panes.preview_token.take() {
-                self.presentation.cancel(token);
+            if let Some(work) = self.panes.preview_work.take() {
+                self.presentation.cancel(work.token);
             }
             self.retire_preview_image();
             self.panes.page = 0;
@@ -534,17 +618,23 @@ impl Explorer {
     }
 
     fn preview_page(&mut self, path: PathBuf, page: u32) {
-        if let Some(previous) = self.panes.preview_token.take() {
-            self.presentation.cancel(previous);
+        if let Some(previous) = self.panes.preview_work.take() {
+            self.presentation.cancel(previous.token);
         }
         let token = self.request_id();
+        let image_started = crate::presentation::is_image_preview(&path).then(Instant::now);
         self.panes.page = page;
         self.retire_preview_image();
         match self
             .presentation
             .try_send(Request::Preview { token, path, page })
         {
-            Ok(()) => self.panes.preview_token = Some(token),
+            Ok(()) => {
+                self.panes.preview_work = Some(PreviewWork {
+                    token,
+                    image_started,
+                });
+            }
             Err(err) => self.panes.preview = Some(Err(err)),
         }
     }
@@ -573,9 +663,7 @@ impl Explorer {
         if let Some((image, _)) = self.assets.images.get(&key) {
             return image.clone();
         }
-        if self.assets.pending.len() < 40
-            && !self.assets.pending.values().any(|pending| pending == &key)
-        {
+        if self.assets.pending.len() < 40 && !self.assets.pending.contains_key(&key) {
             let token = self.request_id();
             let request = Request::Icon {
                 token,
@@ -584,7 +672,7 @@ impl Explorer {
                 thumbnail,
             };
             if self.presentation.try_send(request).is_ok() {
-                self.assets.pending.insert(token, key);
+                self.assets.pending.insert(key, (token, Instant::now()));
             }
         }
         None
@@ -892,7 +980,9 @@ impl Explorer {
                         .h_full()
                         .flex_1()
                         .cursor_text()
-                        .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.click_address(window, cx)),
+                        ),
                 )
                 .child(
                     self.toolbar_button(
@@ -903,7 +993,7 @@ impl Explorer {
                         false,
                     )
                     .flex_shrink_0()
-                    .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.click_address(window, cx))),
                 )
                 .into_any_element()
         };
@@ -1665,7 +1755,7 @@ impl Explorer {
         let pending = tab.pending.is_some();
         let message = if pending {
             "読み込み中…"
-        } else if tab.search_started.is_some() {
+        } else if tab.search_run.is_some() {
             "検索中…"
         } else if tab.search_error.is_some() {
             "正規表現が無効"
@@ -1708,7 +1798,7 @@ impl Explorer {
                 )
             })
             .when(!empty, |region| {
-                region.child(file_list(
+                let list = file_list(
                     tab.id,
                     self.assets.projection.len(tab.displayed().len()),
                     tab.scroll.clone(),
@@ -1762,7 +1852,15 @@ impl Explorer {
                             })
                             .collect()
                     }),
-                ))
+                );
+                region.child(
+                    list.when_some(self.thumbnail_view(metrics), |list, viewport| {
+                        list.with_decoration(VisibleThumbnails {
+                            explorer: cx.weak_entity(),
+                            viewport,
+                        })
+                    }),
+                )
             });
         div()
             .on_children_prepainted(move |bounds, _, _| {
@@ -2038,7 +2136,7 @@ impl Explorer {
                     .p_2()
                     .text_xs()
                     .text_color(color(Role::Muted))
-                    .child(if self.panes.preview_token.is_some() {
+                    .child(if self.panes.preview_work.is_some() {
                         "プレビューを読み込み中…"
                     } else {
                         "プレビュー"
@@ -2110,9 +2208,24 @@ impl Render for Explorer {
         }
         self.update_marquee_layout(metrics.file_layout(), window, cx);
         let tab = &self.tabs[self.active];
+        let loading = tab
+            .pending
+            .as_ref()
+            .map(|pending| Work::indeterminate(LoadingKind::Folder, pending.started))
+            .or_else(|| tab.search_run.map(super::loading::SearchRun::work))
+            .or_else(|| {
+                self.panes
+                    .preview_work
+                    .as_ref()
+                    .and_then(|work| work.image_started)
+                    .map(|started| Work::indeterminate(LoadingKind::Preview, started))
+            });
+        self.loading_progress.update(cx, |progress, cx| {
+            progress.update(loading, self.thumbnail_view(metrics), cx);
+        });
         let status = if let Some(pending) = &tab.pending {
             format!("読み込み中 · {}", pending.location.address())
-        } else if tab.search_started.is_some() {
+        } else if tab.search_run.is_some() {
             "検索中…".into()
         } else if let Some(error) = &tab.search_error {
             format!("正規表現が無効 · {error}")
@@ -2220,7 +2333,6 @@ impl Render for Explorer {
                     .flex()
                     .items_center()
                     .h(px(31.))
-                    .gap_4()
                     .px_3()
                     .text_xs()
                     .text_color(color(Role::Muted))
@@ -2228,8 +2340,16 @@ impl Render for Explorer {
                     .border_color(color(Role::Border))
                     .child(div().flex_1().min_w_0().truncate().child(status))
                     .when_some(self.status.clone(), |row, status| {
-                        row.child(div().max_w(px(520.)).truncate().child(status))
-                    }),
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(520.))
+                                .pl_4()
+                                .truncate()
+                                .child(status),
+                        )
+                    })
+                    .child(self.loading_progress.clone()),
             )
             .when(self.popup.is_some(), |root| {
                 root.child(self.render_popup(window, cx))
@@ -2572,21 +2692,28 @@ impl Explorer {
             })
     }
 
-    fn menu_button(
-        &self,
-        key: &'static str,
-        menu: MenuAction,
-        cx: &Context<Explorer>,
-    ) -> Stateful<Div> {
+    fn menu_button(&self, key: &'static str, menu: MenuAction, cx: &Context<Explorer>) -> Div {
         let &(_, label, symbol) = TOOLBAR_EXTRA.iter().find(|item| item.0 == key).unwrap();
-        self.toolbar_button(key, label, symbol, ButtonState::Off, false)
-            .child(icon(Icon::ExpandMore, px(14.), color(Role::Ink)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    window.focus(&this.list_focus);
-                    this.options_menu(menu, event.position, cx);
-                }),
+        let button_bounds = Rc::new(Cell::new(None));
+        let painted = Rc::clone(&button_bounds);
+        div()
+            .flex_shrink_0()
+            .when(self.toolbar_mode(key) == DisplayMode::Hidden, |wrapper| {
+                wrapper.hidden()
+            })
+            .on_children_prepainted(move |children, _, _| painted.set(children.first().copied()))
+            .child(
+                self.toolbar_button(key, label, symbol, ButtonState::Off, false)
+                    .child(icon(Icon::ExpandMore, px(14.), color(Role::Ink)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(button) = button_bounds.get() {
+                                window.focus(&this.list_focus);
+                                this.options_menu(menu, MenuAnchor::Dropdown(button), cx);
+                            }
+                        }),
+                    ),
             )
     }
 }

@@ -6,9 +6,11 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, Context, FontWeight, HighlightStyle, ObjectFit,
-    Render, RenderImage, Rgba, SharedString, StyledText, UnderlineStyle, Window, WindowBounds,
-    WindowKind, WindowOptions, canvas, div, fill, img, point, prelude::*, px, size,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, Element, ElementId, FontWeight,
+    GlobalElementId, HighlightStyle, InspectorElementId, LayoutId, ObjectFit, Pixels, Point,
+    Position, Render, RenderImage, Rgba, SharedString, Size, Style, StyledText, UnderlineStyle,
+    Window, WindowBounds, WindowKind, WindowOptions, canvas, div, fill, img, point, prelude::*, px,
+    size,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -41,6 +43,7 @@ const SEPARATOR_HEIGHT: f32 = 9.;
 #[derive(Clone, Copy)]
 pub(super) enum Anchor {
     Root(POINT),
+    Dropdown(RECT),
     Cascade(RECT),
 }
 
@@ -198,7 +201,7 @@ impl Model {
     ) -> Option<Geometry> {
         let at = match anchor {
             Anchor::Root(point) => point,
-            Anchor::Cascade(row) => POINT {
+            Anchor::Dropdown(row) | Anchor::Cascade(row) => POINT {
                 x: row.left + (row.right - row.left) / 2,
                 y: row.top + (row.bottom - row.top) / 2,
             },
@@ -275,6 +278,14 @@ fn popup_bounds(work: RECT, anchor: Anchor, width: i32, height: i32, scale: f32)
                 at.y - height
             },
         ),
+        Anchor::Dropdown(button) => {
+            let origin = dropdown_origin(
+                rect_bounds(work),
+                rect_bounds(button),
+                size(px(width as f32), px(height as f32)),
+            );
+            (f32::from(origin.x) as i32, f32::from(origin.y) as i32)
+        }
         Anchor::Cascade(row) => {
             let right = work.right - row.right;
             let left = row.left - work.left;
@@ -294,6 +305,113 @@ fn popup_bounds(work: RECT, anchor: Anchor, width: i32, height: i32, scale: f32)
         top,
         right: left + width,
         bottom: top + height,
+    }
+}
+
+fn rect_bounds(rect: RECT) -> Bounds<Pixels> {
+    Bounds {
+        origin: point(px(rect.left as f32), px(rect.top as f32)),
+        size: size(
+            px((rect.right - rect.left) as f32),
+            px((rect.bottom - rect.top) as f32),
+        ),
+    }
+}
+
+fn dropdown_origin(
+    work: Bounds<Pixels>,
+    button: Bounds<Pixels>,
+    menu: Size<Pixels>,
+) -> Point<Pixels> {
+    let below = work.bottom() - button.bottom();
+    let above = button.top() - work.top();
+    let top = if menu.height <= below || (menu.height > above && below >= above) {
+        button.bottom()
+    } else {
+        button.top() - menu.height
+    };
+    point(
+        button.left().clamp(
+            work.left(),
+            work.left() + (work.size.width - menu.width).max(px(0.)),
+        ),
+        top.clamp(
+            work.top(),
+            work.top() + (work.size.height - menu.height).max(px(0.)),
+        ),
+    )
+}
+
+/// In-window fallback laid out against the button after the menu has been measured.
+pub(super) struct DropdownOverlay {
+    pub button: Bounds<Pixels>,
+    pub menu: AnyElement,
+}
+
+impl IntoElement for DropdownOverlay {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for DropdownOverlay {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, LayoutId) {
+        let menu = self.menu.request_layout(window, cx);
+        let style = Style {
+            position: Position::Absolute,
+            ..Style::default()
+        };
+        (window.request_layout(style, [menu], cx), menu)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        layout: &mut LayoutId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let menu = window.layout_bounds(*layout);
+        let viewport = Bounds {
+            origin: Point::default(),
+            size: window.viewport_size(),
+        };
+        let offset = dropdown_origin(viewport, self.button, menu.size) - menu.origin;
+        window.with_element_offset(offset, |window| self.menu.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut LayoutId,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.menu.paint(window, cx);
     }
 }
 
@@ -784,6 +902,46 @@ impl Render for MenuWindow {
 #[cfg(test)]
 mod tests {
     use super::{Anchor, Fit, RECT, popup_bounds};
+
+    #[test]
+    fn dropdown_fits_below_at_exact_height_and_flips_after_one_pixel() {
+        let work = RECT {
+            left: -600,
+            top: 20,
+            right: 0,
+            bottom: 500,
+        };
+        let button = Anchor::Dropdown(RECT {
+            left: -450,
+            right: -390,
+            top: 270,
+            bottom: 300,
+        });
+        let exact = popup_bounds(work, button, 240, 200, 1.25);
+        assert_eq!((exact.left, exact.top, exact.bottom), (-450, 300, 500));
+        let above = popup_bounds(work, button, 240, 201, 1.25);
+        assert_eq!((above.left, above.top, above.bottom), (-450, 69, 270));
+    }
+
+    #[test]
+    fn dropdown_clamps_horizontal_overflow_and_uses_the_larger_side() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 500,
+            bottom: 300,
+        };
+        let button = Anchor::Dropdown(RECT {
+            left: 300,
+            right: 360,
+            top: 130,
+            bottom: 160,
+        });
+        let exact = popup_bounds(work, button, 200, 140, 1.);
+        assert_eq!((exact.left, exact.right, exact.top), (300, 500, 160));
+        let clamped = popup_bounds(work, button, 201, 160, 1.);
+        assert_eq!((clamped.left, clamped.right, clamped.top), (299, 500, 140));
+    }
 
     #[test]
     fn cascade_flips_at_the_work_area_edge_and_clamps_vertically() {

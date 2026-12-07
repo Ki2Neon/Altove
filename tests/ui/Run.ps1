@@ -8,7 +8,8 @@ param(
         'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', 'MenuKeyboard', 'MenuEditing',
         'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
         'BlankClick', 'SettingsFolderPicker', 'ActionHighlight', 'NestedSearch',
-        'SearchHistory', 'SearchOptions', 'DetailsColumns', 'ExplorerMigration', IgnoreCase = $false)]
+        'SearchHistory', 'SearchOptions', 'DetailsColumns', 'ExplorerMigration', 'ToolbarDropdown',
+        'AddressClickMode', 'LoadingProgress', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -64,6 +65,9 @@ if ($List) {
     'SearchOptions      大文字小文字・単語全体・正規表現の照合と描画を検証'
     'DetailsColumns     列の右クリック切替、幅の調整、自動幅と保存を検証'
     'ExplorerMigration  模擬 Explorer 設定と固定フォルダーの移行、自動案内を検証'
+    'ToolbarDropdown    ツールバーのプルダウンがボタンの下に固定されることを検証'
+    'AddressClickMode   クリック時の末尾入力とショートカットの全選択を検証'
+    'LoadingProgress    フォルダー、検索、画像の進捗バーと完了後の消去を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }
@@ -94,7 +98,7 @@ if ($Binary) {
         throw "Altove の exe が見つからない: $exe"
     }
 } else {
-    $visualFixtures = ($Scenario -contains 'NativeMenu') -or ($Scenario -contains 'ExplorerMigration')
+    $visualFixtures = ($Scenario -contains 'NativeMenu') -or ($Scenario -contains 'ExplorerMigration') -or ($Scenario -contains 'LoadingProgress')
     $targetName = if ($visualFixtures) { 'ui-test-build-native' } else { 'ui-test-build' }
     $buildDirectory = Join-Path $repo "target/$targetName"
     $buildLog = Join-Path $runDirectory 'build.log'

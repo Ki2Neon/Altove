@@ -5,12 +5,12 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, FontWeight, MouseButton, MouseDownEvent,
-    Pixels, Point, RenderImage, SharedString, Window, anchored, deferred, div, img, point,
-    prelude::*, px,
+    AnyElement, Bounds, ClickEvent, ClipboardItem, Context, FontWeight, MouseButton,
+    MouseDownEvent, Pixels, Point, RenderImage, SharedString, Window, anchored, deferred, div, img,
+    point, prelude::*, px,
 };
 use windows::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::ClientToScreen,
 };
 
@@ -21,8 +21,8 @@ use crate::{
         ThemedAction, ThemedContent, ThemedRowKind,
     },
     prefs::{
-        Column, ContextMenuStyle, DisplayMode, GroupBy, Layout, NarrowMode, OpenClick, Preferences,
-        Startup, context_layouts::MenuSurface,
+        AddressClick, Column, ContextMenuStyle, DisplayMode, GroupBy, Layout, NarrowMode,
+        OpenClick, Preferences, Startup, context_layouts::MenuSurface,
     },
     shell,
     theme::{self, Role, ThemeChoice, color},
@@ -227,13 +227,47 @@ enum ShellChoice {
 
 enum PopupKind {
     Context(MenuFallback),
-    Options(Options, Point<Pixels>),
+    Options(Options, MenuAnchor),
     Tab(u64, Point<Pixels>),
     Sidebar {
         location: Location,
         shortcut_id: Option<u64>,
         at: Point<Pixels>,
     },
+}
+
+impl PopupKind {
+    fn anchor(&self) -> MenuAnchor {
+        match self {
+            Self::Context(fallback) => MenuAnchor::Pointer(fallback.at),
+            Self::Options(_, anchor) => *anchor,
+            Self::Tab(_, at) | Self::Sidebar { at, .. } => MenuAnchor::Pointer(*at),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MenuAnchor {
+    Pointer(Point<Pixels>),
+    Dropdown(Bounds<Pixels>),
+}
+
+impl MenuAnchor {
+    fn on_screen(self, owner: isize, window: &Window) -> Option<menu_window::Anchor> {
+        match self {
+            Self::Pointer(at) => screen_position(owner, at, window).map(menu_window::Anchor::Root),
+            Self::Dropdown(button) => {
+                let start = screen_position(owner, button.origin, window)?;
+                let end = screen_position(owner, button.bottom_right(), window)?;
+                Some(menu_window::Anchor::Dropdown(RECT {
+                    left: start.x,
+                    top: start.y,
+                    right: end.x,
+                    bottom: end.y,
+                }))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,7 +355,7 @@ enum Control {
     ShellChoice(ShellChoice),
     MenuPage(usize),
     ContextMenuStyle(ContextMenuStyle),
-    Show(Options, Point<Pixels>),
+    Show(Options, MenuAnchor),
     Settings(bool),
     Theme(ThemeChoice),
     EditCustomTheme(Option<u64>),
@@ -330,6 +364,7 @@ enum Control {
     RequestDeleteTheme(Option<u64>),
     ConfirmDeleteTheme(u64),
     OpenClick { directory: bool, mode: OpenClick },
+    AddressClick(AddressClick),
     Startup(Startup),
     Toggle(Toggle),
     Layout(Layout),
@@ -918,7 +953,7 @@ impl Explorer {
             }
             Ok(NativeOutcome::AppAction(action)) if in_scope => match action {
                 MenuAction::View | MenuAction::Sort | MenuAction::Group => {
-                    self.options_menu(action, fallback.at, cx);
+                    self.options_menu(action, MenuAnchor::Pointer(fallback.at), cx);
                 }
                 MenuAction::Refresh => self.dispatch(Command::Refresh, window, cx),
                 MenuAction::Copy => self.dispatch(Command::Copy, window, cx),
@@ -940,7 +975,6 @@ impl Explorer {
                 MenuAction::Rename => self.dispatch(Command::Rename, window, cx),
                 MenuAction::Properties => self.properties(window, cx),
                 MenuAction::OpenParent => self.open_selection_parent(window, cx),
-                MenuAction::Altove => self.popup = Some(Popup::new(PopupKind::Context(fallback))),
             },
             Ok(NativeOutcome::AppAction(_)) => {
                 self.status = Some("表示先が変わったため操作を取り消した".into());
@@ -989,7 +1023,7 @@ impl Explorer {
     pub(super) fn options_menu(
         &mut self,
         action: MenuAction,
-        at: Point<Pixels>,
+        anchor: MenuAnchor,
         cx: &mut Context<Self>,
     ) {
         let options = match action {
@@ -998,18 +1032,18 @@ impl Explorer {
             MenuAction::Group => Options::Group,
             _ => return,
         };
-        self.open_options_menu(options, at, cx);
+        self.open_options_menu(options, anchor, cx);
     }
 
     pub(super) fn column_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         if self.current().pending.is_none() {
-            self.open_options_menu(Options::Columns, at, cx);
+            self.open_options_menu(Options::Columns, MenuAnchor::Pointer(at), cx);
         }
     }
 
-    fn open_options_menu(&mut self, options: Options, at: Point<Pixels>, cx: &mut Context<Self>) {
+    fn open_options_menu(&mut self, options: Options, anchor: MenuAnchor, cx: &mut Context<Self>) {
         self.dismiss_menu();
-        self.popup = Some(Popup::new(PopupKind::Options(options, at)));
+        self.popup = Some(Popup::new(PopupKind::Options(options, anchor)));
         cx.notify();
     }
 
@@ -1070,10 +1104,11 @@ impl Explorer {
                         .if_enabled(!busy && !tab.displayed().is_empty()),
                 );
             }
+            let anchor = MenuAnchor::Pointer(fallback.at);
             choices.extend([
-                Choice::new("表示", Show(Options::View, fallback.at)),
-                Choice::new("並べ替え", Show(Options::Sort, fallback.at)),
-                Choice::new("グループ化", Show(Options::Group, fallback.at)),
+                Choice::new("表示", Show(Options::View, anchor)),
+                Choice::new("並べ替え", Show(Options::Sort, anchor)),
+                Choice::new("グループ化", Show(Options::Group, anchor)),
                 Choice::new("更新", Dispatch(Command::Refresh)),
                 Choice::new("新しいフォルダー", Dispatch(Command::NewFolder))
                     .if_enabled(pane && !busy),
@@ -1127,23 +1162,16 @@ impl Explorer {
                     .if_enabled(item.is_some() && !busy),
             ]);
         }
-        if self.has_windows_menu_target() {
+        if fallback.themed && self.has_windows_menu_target() {
             choices.push(
-                Choice::new(
-                    if fallback.themed {
-                        "Windows の元のメニュー"
-                    } else {
-                        "Windows のその他の操作"
-                    },
-                    Control::WindowsMenu,
-                )
-                .if_enabled(!busy && !self.native_command_running()),
+                Choice::new("Windows の元のメニュー", Control::WindowsMenu)
+                    .if_enabled(!busy && !self.native_command_running()),
             );
         }
         choices
     }
 
-    fn option_choices(&self, options: Options, at: Point<Pixels>) -> Vec<Choice> {
+    fn option_choices(&self, options: Options, anchor: MenuAnchor) -> Vec<Choice> {
         use Control::{ColumnVisible, Compact, Descending, Group, Layout, Show, Sort};
 
         let view = self.view(self.current());
@@ -1156,7 +1184,7 @@ impl Explorer {
                 })
                 .chain([
                     Choice::new("コンパクト表示", Compact).marked(view.compact),
-                    Choice::new("列の設定", Show(Options::Columns, at)),
+                    Choice::new("列の設定", Show(Options::Columns, anchor)),
                     Choice::new("ナビゲーション", Control::Toggle(Toggle::Sidebar))
                         .marked(prefs.sidebar),
                     Choice::new("詳細ペイン", Control::Toggle(Toggle::Details))
@@ -1200,18 +1228,18 @@ impl Explorer {
         }
     }
 
-    fn popup_choices(&self, popup: &Popup) -> (Point<Pixels>, Vec<Choice>) {
-        let (at, mut choices) = match &popup.kind {
+    fn popup_choices(&self, popup: &Popup) -> (MenuAnchor, Vec<Choice>) {
+        let anchor = popup.kind.anchor();
+        let mut choices = match &popup.kind {
             PopupKind::Context(fallback) => {
-                let choices = if fallback.accepts(self) {
+                if fallback.accepts(self) {
                     self.layout_context_choices(fallback, popup.windows.as_ref())
                 } else {
                     Vec::new()
-                };
-                (fallback.at, choices)
+                }
             }
-            PopupKind::Options(options, at) => (*at, self.option_choices(*options, *at)),
-            PopupKind::Tab(view, at) => {
+            PopupKind::Options(options, _) => self.option_choices(*options, anchor),
+            PopupKind::Tab(view, _) => {
                 let mut choices = vec![
                     Choice::new("タブを閉じる", Control::CloseTab(*view)),
                     Choice::new("他のタブを閉じる", Control::CloseOtherTabs(*view))
@@ -1228,12 +1256,12 @@ impl Explorer {
                     choices.push(Self::popup_divider());
                     choices.push(self.quick_access_choice(path, None));
                 }
-                (*at, choices)
+                choices
             }
             PopupKind::Sidebar {
                 location,
                 shortcut_id,
-                at,
+                ..
             } => {
                 let mut choices = vec![
                     Choice::new("開く", Control::OpenLocation(location.clone())),
@@ -1242,40 +1270,42 @@ impl Explorer {
                 if let Some(path) = location.path() {
                     choices.push(self.quick_access_choice(path, *shortcut_id));
                 }
-                (*at, choices)
+                choices
             }
         };
         choices.retain(|choice| self.choice_mode(choice) != DisplayMode::Hidden);
-        (at, choices)
+        (anchor, choices)
     }
 
     fn append_windows_choices(
         choices: &mut Vec<Choice>,
         windows: &ShellPopup,
         explicit_shell_keys: &[&str],
+        grouped: bool,
     ) {
         let equivalents: Vec<_> = choices
             .iter()
             .filter(|choice| choice.enabled)
             .filter_map(|choice| choice.control.equivalent_shell_action())
             .collect();
-        choices.push(Choice::new("", Control::ShellChoice(ShellChoice::Divider)).if_enabled(false));
         let preview = windows
             .preview
             .as_ref()
             .filter(|_| windows.pending && !windows.failed);
-        let heading = if preview.is_some() {
-            "Windows の項目を確認中…"
-        } else {
-            "Windows の操作"
-        };
-        choices.push(
-            Choice::new(heading.to_owned(), Control::ShellChoice(ShellChoice::Label))
-                .if_enabled(false),
-        );
+        if grouped {
+            choices.push(Self::popup_divider());
+            if preview.is_none() {
+                choices.push(
+                    Choice::new("Windows の操作", Control::ShellChoice(ShellChoice::Label))
+                        .if_enabled(false),
+                );
+            }
+        }
         let message = if windows.failed {
             Some("Windows の項目を読み込めない")
-        } else if windows.pending && preview.is_none() {
+        } else if preview.is_some() {
+            Some("Windows の項目を確認中…")
+        } else if windows.pending {
             Some("Windows の項目を読み込み中…")
         } else {
             None
@@ -1495,7 +1525,7 @@ impl Explorer {
         let Some(popup) = self.popup.as_ref() else {
             return div().absolute().into_any_element();
         };
-        let (at, choices) = self.popup_choices(popup);
+        let (anchor, choices) = self.popup_choices(popup);
         if choices.is_empty() {
             return div().absolute().into_any_element();
         }
@@ -1509,11 +1539,11 @@ impl Explorer {
         let owner = owner_hwnd(window);
         let pane = &popup.cascade.root;
         if owner != 0
-            && let Some(position) = screen_position(owner, at, window)
+            && let Some(screen_anchor) = anchor.on_screen(owner, window)
             && pane.host.show(
                 pane.id,
                 window,
-                menu_window::Anchor::Root(position),
+                screen_anchor,
                 choices
                     .iter()
                     .enumerate()
@@ -1595,37 +1625,45 @@ impl Explorer {
         } else {
             self.cascade_choices(popup, depth)
         };
-        deferred(
-            div().absolute().top_0().left_0().size_full().child(
-                anchored().position(at).child(
-                    div()
-                        .id("action-menu")
-                        .occlude()
-                        .w(px(232.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .p_1()
-                        .rounded_lg()
-                        .shadow_lg()
-                        .bg(color(Role::Surface))
-                        .text_color(color(Role::Ink))
-                        .border_1()
-                        .border_color(color(Role::Border))
-                        .font_family(family)
-                        .text_size(px(font))
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.dismiss_menu();
-                            cx.notify();
-                        }))
-                        .children(choices.into_iter().enumerate().map(|(index, mut choice)| {
-                            choice.focused = focused == Some(index);
-                            self.control_button(("menu-option", index), choice, cx)
-                        })),
-                ),
-            ),
-        )
-        .into_any_element()
+        let menu = div()
+            .id("action-menu")
+            .occlude()
+            .w(px(232.))
+            .when(matches!(anchor, MenuAnchor::Dropdown(_)), |menu| {
+                let viewport = window.viewport_size();
+                menu.max_w(viewport.width)
+                    .max_h(viewport.height)
+                    .overflow_y_scroll()
+            })
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p_1()
+            .rounded_lg()
+            .shadow_lg()
+            .bg(color(Role::Surface))
+            .text_color(color(Role::Ink))
+            .border_1()
+            .border_color(color(Role::Border))
+            .font_family(family)
+            .text_size(px(font))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.dismiss_menu();
+                cx.notify();
+            }))
+            .children(choices.into_iter().enumerate().map(|(index, mut choice)| {
+                choice.focused = focused == Some(index);
+                self.control_button(("menu-option", index), choice, cx)
+            }));
+        let menu = match anchor {
+            MenuAnchor::Pointer(at) => anchored().position(at).child(menu).into_any_element(),
+            MenuAnchor::Dropdown(button) => menu_window::DropdownOverlay {
+                button,
+                menu: menu.into_any_element(),
+            }
+            .into_any_element(),
+        };
+        deferred(div().absolute().top_0().left_0().size_full().child(menu)).into_any_element()
     }
 
     fn popup_window_entry(&self, choice: &Choice, focused: bool) -> menu_window::Entry {
@@ -2075,6 +2113,11 @@ impl Explorer {
                     self.change_preferences(|prefs| prefs.set_open_click(directory, mode), cx);
                 }
             }
+            Control::AddressClick(mode) => {
+                if self.settings.0.0.borrow().address_click != mode {
+                    self.change_preferences(|prefs| prefs.address_click = mode, cx);
+                }
+            }
             Control::Startup(startup) => {
                 self.change_preferences(|prefs| prefs.startup = startup, cx)
             }
@@ -2275,7 +2318,12 @@ mod tests {
                 ],
             }),
         };
-        Explorer::append_windows_choices(&mut choices, &popup, &[]);
+        Explorer::append_windows_choices(&mut choices, &popup, &[], true);
+        assert!(
+            choices
+                .iter()
+                .any(|choice| choice.title.as_ref() == "Windows の操作")
+        );
         assert!(
             !choices
                 .iter()
@@ -2292,6 +2340,15 @@ mod tests {
                 ..
             })
         ) && choice.enabled));
+        let mut windows_only = Vec::new();
+        Explorer::append_windows_choices(&mut windows_only, &popup, &[], false);
+        assert_eq!(
+            windows_only
+                .iter()
+                .map(|choice| choice.title.as_ref())
+                .collect::<Vec<_>>(),
+            ["Windows のコピー", "Windows の切り取り"]
+        );
     }
 
     #[test]
@@ -2347,7 +2404,8 @@ mod tests {
         let mut windows = ShellPopup::new(Some(4));
         windows.preview = Some(cached.content);
         let mut choices = Vec::new();
-        Explorer::append_windows_choices(&mut choices, &windows, &[]);
+        Explorer::append_windows_choices(&mut choices, &windows, &[], false);
+        assert_eq!(choices[0].title.as_ref(), "Windows の項目を確認中…");
         assert!(choices.iter().any(|choice| !choice.enabled
             && matches!(
                 choice.control,

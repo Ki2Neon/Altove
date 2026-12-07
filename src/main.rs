@@ -2,6 +2,8 @@
 
 mod browser;
 mod input;
+#[cfg(feature = "ui-test-visuals")]
+mod loading_test;
 mod native_menu;
 mod prefs;
 mod presentation;

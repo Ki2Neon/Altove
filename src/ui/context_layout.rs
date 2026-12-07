@@ -37,6 +37,8 @@ const RECYCLE: &[&[&str]] = &[
     ],
 ];
 
+const WINDOWS_MENU_KEY: &str = "menu:windows-menu";
+
 fn defaults(profile: MenuProfile, surface: MenuSurface) -> Vec<MenuEntry> {
     let groups = match surface {
         MenuSurface::Selection => SELECTION,
@@ -54,11 +56,11 @@ fn defaults(profile: MenuProfile, surface: MenuSurface) -> Vec<MenuEntry> {
                 .map(|key| MenuEntry::new(MenuKey::Altove(format!("menu:{key}")))),
         );
     }
-    entries.push(MenuEntry::new(MenuKey::Separator(groups.len() as u32)));
     if profile == MenuProfile::Combined {
+        entries.push(MenuEntry::new(MenuKey::Separator(groups.len() as u32)));
         entries.push(MenuEntry::new(MenuKey::WindowsGroup));
+        entries.push(MenuEntry::new(MenuKey::Altove(WINDOWS_MENU_KEY.into())));
     }
-    entries.push(MenuEntry::new(MenuKey::Altove("menu:windows-menu".into())));
     entries
 }
 
@@ -72,6 +74,10 @@ pub(super) fn entries_with_defaults(
     let mut keys = HashSet::new();
     let mut entries = saved
         .iter()
+        .filter(|entry| {
+            profile == MenuProfile::Combined
+                || !matches!(&entry.key, MenuKey::Altove(key) if key == WINDOWS_MENU_KEY)
+        })
         .filter(|entry| keys.insert(entry.key.clone()))
         .cloned()
         .collect::<Vec<_>>();
@@ -120,7 +126,7 @@ impl Explorer {
         if source_order {
             let mut choices = Vec::new();
             if let Some(windows) = windows {
-                Self::append_windows_choices(&mut choices, windows, &[]);
+                Self::append_windows_choices(&mut choices, windows, &[], false);
                 if (windows.failed
                     || windows
                         .content
@@ -173,7 +179,7 @@ impl Explorer {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            Self::append_windows_choices(&mut altove, windows, &explicit_shell_keys);
+            Self::append_windows_choices(&mut altove, windows, &explicit_shell_keys, true);
             native = altove.split_off(count);
             if (windows.failed
                 || windows
@@ -255,6 +261,28 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn altove_layout_omits_the_saved_windows_menu_switch_only() {
+        let switch = MenuEntry::new(MenuKey::Altove(WINDOWS_MENU_KEY.into()));
+        let other = MenuEntry::new(MenuKey::Altove("menu:open".into()));
+        let saved = [switch.clone(), other.clone()];
+        for surface in [
+            MenuSurface::Selection,
+            MenuSurface::Background,
+            MenuSurface::Recycle,
+        ] {
+            for preference in [Some(saved.as_slice()), None] {
+                let altove = entries_with_defaults(MenuProfile::Altove, surface, preference);
+                assert!(!altove.contains(&switch));
+                let combined = entries_with_defaults(MenuProfile::Combined, surface, preference);
+                assert!(combined.contains(&switch));
+            }
+        }
+        let altove =
+            entries_with_defaults(MenuProfile::Altove, MenuSurface::Selection, Some(&saved));
+        assert_eq!(altove[0], other);
+    }
 
     #[test]
     fn explicit_order_persists_visibility_and_does_not_restore_deleted_separators() {

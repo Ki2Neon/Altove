@@ -48,12 +48,15 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `DetailsColumns` は見出し右クリックでの列の切替、境界ドラッグによる手動幅、ダブルクリックによる自動幅への復帰と保存を検証する。
 - `ExplorerMigration` は模擬 Explorer の設定と固定フォルダーを使用し、確認画面、適用、起動時の案内抑止を検証する。
 - `PaneToolbar` は狭幅でもツールバーの右端から詳細・プレビューを独立して切り替え、設定を開けることを検証する。
+- `ToolbarDropdown` は各ツールバーボタンの異なる位置をクリックし、プルダウンの位置がボタンの下端で揃うことを検証する。
+- `AddressClickMode` はパス欄の末尾への日本語入力と、Ctrl+L からのパス全体の置換を検証する。
+- `LoadingProgress` はフォルダー、検索、画像プレビュー、サムネイルを対象に、進捗バーの描画と完了後の消去を検証する。
 - `IconLabels` はアイコン表示4サイズで、日本語や長い名称がアイコンと同時に表示されることを検証する。
 - `BlankClick` は空白へのクリックで選択と入力フォーカスを解除し、検索語と結果を維持することを検証する。
 - `SettingsFolderPicker` は「場所と履歴」で開く Altove のダイアログでフォルダーを選び、クイックアクセスに登録する操作を検証する。
 - `ActionHighlight` は閉じる・削除系のボタンの赤い強調と、無効な操作や最小化ボタンの描画を検証する。
 
-ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu` と `ExplorerMigration` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。`NativeMenu` は指定された非入力デスクトップ上で最前面チェックを省き、Windows のメニューを描画する。通常の Release の最前面制御は、このケースでは未検証。`ExplorerMigration` は同機能で Explorer 設定の模擬入力を受け取る。両ケースで `-Binary` を使う場合も、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
+ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu`、`ExplorerMigration`、`LoadingProgress` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。`NativeMenu` は指定された非入力デスクトップ上で最前面チェックを省き、Windows のメニューを描画する。通常の Release の最前面制御は、このケースでは未検証。`ExplorerMigration` は同機能で Explorer 設定の模擬入力を受け取る。`LoadingProgress` はケースで指定したパスまたは検索語の処理を一時停止し、描画を取得する。これらのケースで `-Binary` を使う場合も、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
 
 ## 証跡と隔離
 

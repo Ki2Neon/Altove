@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use gpui::{Context, RenderImage, Task, Window, point, px};
+use gpui::{Context, RenderImage, Task, Window};
 use windows::Win32::{
     Foundation::{POINT, RECT},
     UI::WindowsAndMessaging::{SPI_GETMENUSHOWDELAY, SystemParametersInfoW},
@@ -234,7 +234,7 @@ impl Explorer {
 
     pub(super) fn child_choices(&self, popup: &Popup, child: &Child) -> Vec<Choice> {
         match child.target {
-            Target::Local(options) => self.option_choices(options, point(px(0.), px(0.))),
+            Target::Local(options) => self.option_choices(options, popup.kind.anchor()),
             Target::Shell { .. } => {
                 let Some(windows) = &popup.windows else {
                     return Vec::new();
