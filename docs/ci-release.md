@@ -23,6 +23,8 @@ git push --atomic origin main v0.1.0
 
 タグのビルドと検証が成功すると、タグが指すコミットの Markdown を本文として GitHub Release を公開する。リリースノートの欠落、空ファイル、有効な見出し内に変更項目がない場合は公開処理が失敗する。成果物は `Altove-v0.1.0-windows-x64.msi`、`Altove-v0.1.0-windows-x64.zip` とそれぞれの `.sha256`。`v0.1.0-rc.1` のようなタグはプレリリースになる。 [GitHub CLI のリリース作成](https://cli.github.com/manual/gh_release_create)
 
+公開済みタグを付け直した場合も、タグのビルドと検証を実行する。公開済みのリリースノートと配布ファイルは保持する。
+
 ## MSI でインストールする
 
 Windows 11 x64 で MSI を開くと、現在のユーザーの `%LOCALAPPDATA%\Programs\Altove` にインストールされ、スタートメニューに Altove が追加される。Windows の「インストールされているアプリ」からアンインストールできる。設定は `%LOCALAPPDATA%\Altove` に保持する。

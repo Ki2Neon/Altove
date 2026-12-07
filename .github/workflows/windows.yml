@@ -134,6 +134,10 @@ jobs:
           archive="Altove-${RELEASE_TAG}-windows-x64.zip"
           installer="Altove-${RELEASE_TAG}-windows-x64.msi"
           sha256sum --check "$archive.sha256" "$installer.sha256"
+          if [[ "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null)" == "false" ]]; then
+            echo "Keeping the published GitHub Release and its assets for $RELEASE_TAG"
+            exit 0
+          fi
           args=(--verify-tag --notes-file "$notes")
           if [[ "$RELEASE_TAG" == *-* ]]; then
             args+=(--prerelease)
