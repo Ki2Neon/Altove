@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -138,6 +139,9 @@ namespace Altove.UiTests
                     break;
                 case "DetailsColumns":
                     DetailsColumns(executable, artifactDirectory);
+                    break;
+                case "DetailsGrid":
+                    DetailsGrid(executable, artifactDirectory);
                     break;
                 case "ExplorerMigration":
                     ExplorerMigration(executable, artifactDirectory);
@@ -503,30 +507,111 @@ namespace Altove.UiTests
         private static void PaneToolbar(string executable, string artifacts)
         {
             string root = Directory.CreateDirectory(Path.Combine(artifacts, "pane-toolbar")).FullName;
-            string settings = DraculaSettings[..^1] + ",\"details\":false,\"preview\":false,\"appearance\":{\"items\":{"
-                + string.Join(",", new[] { "new-folder", "cut", "copy", "paste", "rename", "delete", "view", "sort", "group" }
+            string settings = DraculaSettings[..^1] + ",\"details\":false,\"preview\":false,\"appearance\":{\"text_size\":16,\"items\":{"
+                + "\"toolbar:new-folder\":\"text_only\","
+                + string.Join(",", new[] { "cut", "copy", "paste", "rename", "delete", "view", "sort", "group" }
                     .Select(key => $"\"toolbar:{key}\":\"both\"")) + "}}}";
             using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
             IntPtr owner = desktop.WaitForWindow("pane-toolbar");
+            WaitForWatchedListing(desktop);
             var initial = desktop.Client(owner);
             var scale = new Scale(initial.Dpi);
+
+            (int X, int Y)? FindSeparator(VisualFrame frame)
+            {
+                int top = scale.Pixels(93), bottom = scale.Pixels(129);
+                int x = Enumerable.Range(scale.Pixels(22), scale.Pixels(29)).FirstOrDefault(column =>
+                    frame.CountColor(column, top, 1, bottom - top, DraculaBorder, 8) >= scale.Pixels(11));
+                if (x == 0)
+                    return null;
+                var rows = Enumerable.Range(top, bottom - top)
+                    .Where(row => frame.CountColor(x, row, 1, 1, DraculaBorder, 8) == 1)
+                    .ToArray();
+                return (x, rows[scale.Pixels(7)]);
+            }
+
+            (int SeparatorX, int LabelWidth) CaptureSpacing(string name, Func<int, int, bool> matches)
+            {
+                var measured = (SeparatorX: 0, LabelWidth: 0);
+                WaitForFrame(owner, artifacts, name, frame =>
+                {
+                    if (FindSeparator(frame) is not { } separator)
+                        return "The toolbar separator is missing.";
+                    int top = separator.Y - scale.Pixels(9);
+                    var label = Enumerable.Range(separator.X + scale.Pixels(3), scale.Pixels(145)).Where(x =>
+                        frame.CountColor(x, top, 1, scale.Pixels(18), DraculaInk, 32) > 0).ToArray();
+                    if (label.Length == 0)
+                        return "The text-only New Folder label is missing.";
+                    measured = (separator.X, label[^1] - label[0] + 1);
+                    return matches(measured.SeparatorX, measured.LabelWidth) ? null
+                        : $"Unexpected separator position {measured.SeparatorX} and text width {measured.LabelWidth}.";
+                });
+                return measured;
+            }
+
+            var wide = CaptureSpacing("toolbar-wide", (padding, text) =>
+                padding >= scale.Pixels(42) && text > scale.Pixels(65));
+            desktop.ResizeWindow(owner, scale.Pixels(900), scale.Pixels(560));
+            WaitForState(() => desktop.Client(owner).Width <= scale.Pixels(900), "The toolbar fixture did not reach the intermediate width.");
+            int intermediateWidth = desktop.Client(owner).Width;
+            var tighter = CaptureSpacing("toolbar-smaller-padding", (padding, text) =>
+                padding < wide.SeparatorX - scale.Pixels(2) && padding > scale.Pixels(26)
+                    && Math.Abs(text - wide.LabelWidth) <= scale.Pixels(2));
             desktop.ResizeWindow(owner, scale.Pixels(720), scale.Pixels(560));
-            WaitForState(() => desktop.Client(owner).Width < initial.Width, "The toolbar fixture did not become narrow.");
+            WaitForState(() => desktop.Client(owner).Width < intermediateWidth, "The toolbar fixture did not become narrow.");
+            CaptureSpacing("toolbar-smaller-font", (padding, text) =>
+                Math.Abs(padding - scale.Pixels(24)) <= scale.Pixels(2)
+                    && text < tighter.LabelWidth - scale.Pixels(3));
             int right = desktop.Client(owner).Width;
-            int y = scale.Pixels(111);
-            int details = right - scale.Pixels(92);
-            int preview = right - scale.Pixels(58);
-            int preferences = right - scale.Pixels(24);
-            Region Button(int x) => new Region(x - scale.Pixels(12), y - scale.Pixels(9), scale.Pixels(24), scale.Pixels(18));
+            int y = 0, navigation = 0, details = 0, preview = 0, preferences = 0;
+            Region Button(int x) => new Region(x - scale.Pixels(8), y - scale.Pixels(8), scale.Pixels(16), scale.Pixels(16));
             bool Pressed(VisualFrame frame, int x) => Button(x).Count(frame, DraculaSelected, 10) > Button(x).Area / 2;
-            WaitForFrame(owner, artifacts, "toolbar-right-controls", frame =>
-                new[] { details, preview, preferences }.All(x => Button(x).Count(frame, DraculaInk, 32) > scale.Pixels(8))
-                ? null : "The fixed right controls did not render in the narrow window.");
+            WaitForFrame(owner, artifacts, "toolbar-fixed-controls", frame =>
+            {
+                if (FindSeparator(frame) is not { } separator)
+                    return "A vertical separator did not render beside the navigation control.";
+                y = separator.Y;
+                int iconTop = y - scale.Pixels(8);
+                int iconHeight = scale.Pixels(16);
+                bool HasInk(int x) => frame.CountColor(x, iconTop, 1, iconHeight, DraculaInk, 32) > 0;
+                var navigationPixels = Enumerable.Range(0, separator.X).Where(HasInk).ToArray();
+                if (navigationPixels.Length < scale.Pixels(6))
+                    return "The navigation control did not render at the left of its separator.";
+                navigation = (navigationPixels[0] + navigationPixels[^1]) / 2;
+
+                // Read the control locations after the padding fit instead of assuming a fixed button width.
+                var controls = new List<(int Left, int Right)>();
+                foreach (int x in Enumerable.Range(right - scale.Pixels(115), scale.Pixels(115)).Where(HasInk))
+                {
+                    if (controls.Count == 0 || x - controls[^1].Right > scale.Pixels(4))
+                        controls.Add((x, x));
+                    else
+                        controls[^1] = (controls[^1].Left, x);
+                }
+                if (controls.Count < 3)
+                    return "The three fixed controls did not render on the right of the narrow toolbar.";
+                int Center(int index) => (controls[index].Left + controls[index].Right) / 2;
+                details = Center(controls.Count - 3);
+                preview = Center(controls.Count - 2);
+                preferences = Center(controls.Count - 1);
+                return null;
+            });
             bool Saved(string property, bool value)
             {
                 using var data = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
                 return data.RootElement.TryGetProperty(property, out var actual) && actual.GetBoolean() == value;
             }
+            var sidebar = new Region(scale.Pixels(16), scale.Pixels(210), scale.Pixels(120), scale.Pixels(35));
+            desktop.Click(owner, navigation, y);
+            WaitForState(() => Saved("sidebar", true), "The left navigation control did not save the visible pane.");
+            WaitForFrame(owner, artifacts, "toolbar-navigation-on", frame =>
+                Pressed(frame, navigation) && sidebar.Count(frame, DraculaPanel, 6) > sidebar.Area / 2
+                    ? null : "The navigation pane did not open with a highlighted toolbar button.");
+            desktop.Click(owner, navigation, y);
+            WaitForState(() => Saved("sidebar", false), "The left navigation control did not save the hidden pane.");
+            WaitForFrame(owner, artifacts, "toolbar-navigation-off", frame =>
+                !Pressed(frame, navigation) && sidebar.Count(frame, DraculaPanel, 6) < sidebar.Area / 2
+                    ? null : "The navigation pane did not close with the toolbar button switched off.");
             desktop.Click(owner, details, y);
             WaitForState(() => Saved("details", true) && Saved("preview", false), "Details did not toggle independently.");
             var pane = new Region(right - scale.Pixels(130), scale.Pixels(210), scale.Pixels(90), scale.Pixels(22));
@@ -1612,6 +1697,66 @@ namespace Altove.UiTests
                 leftEdge.Count(frame, DraculaAccent) <= leftEdge.Count(before, DraculaAccent) + scale.Pixels(5)
                     ? null : "The insertion line remained after dropping the column.");
             RequireCleanExit(desktop);
+        }
+
+        private static void DetailsGrid(string executable, string artifacts)
+        {
+            string directory = Directory.CreateDirectory(Path.Combine(artifacts, "details-grid")).FullName;
+            File.WriteAllText(Path.Combine(directory, "data.txt"), "Grid line fixture");
+            const int halfBorder = 0x3f4253; // DraculaBorder at 50% alpha over DraculaSurface.
+            const string columns = """
+                ,"default_view":{"columns":[
+                {"column":"modified","width":130,"visible":false,"automatic":false},
+                {"column":"name","width":180,"visible":true,"automatic":false},
+                {"column":"kind","width":100,"visible":true,"automatic":false},
+                {"column":"size","width":90,"visible":true,"automatic":false},
+                {"column":"created","width":130,"visible":false,"automatic":false}]}
+                """;
+
+            foreach (var (horizontalOpacity, verticalOpacity) in new[] { (0, 0), (50, 100), (100, 50) })
+            {
+                string run = Directory.CreateDirectory(Path.Combine(artifacts, $"grid-{horizontalOpacity}-{verticalOpacity}")).FullName;
+                string appearance = $",\"appearance\":{{\"details_horizontal_border_opacity\":{horizontalOpacity},"
+                    + $"\"details_vertical_border_opacity\":{verticalOpacity}}}";
+                string settings = DraculaSettings[..^1] + columns + appearance + "}";
+                using var desktop = new PrivateDesktop(executable, directory, run, settings);
+                IntPtr owner = desktop.WaitForWindow("details-grid");
+                WaitForWatchedListing(desktop);
+                var scale = new Scale(desktop.Client(owner).Dpi);
+                var header = new Region(scale.Pixels(184), scale.Pixels(133), scale.Pixels(6), scale.Pixels(24));
+                var vertical = new Region(scale.Pixels(184), scale.Pixels(164), scale.Pixels(6), scale.Pixels(17));
+                var hiddenColumnEdge = new Region(scale.Pixels(134), scale.Pixels(164), scale.Pixels(6), scale.Pixels(17));
+                var horizontal = new Region(scale.Pixels(95), scale.Pixels(178), scale.Pixels(40), scale.Pixels(21));
+                var filename = new Region(scale.Pixels(32), scale.Pixels(163), scale.Pixels(55), scale.Pixels(22));
+                bool Stroke(VisualFrame frame, Region probe, int opacity, int length) => opacity switch
+                {
+                    0 => probe.Count(frame, DraculaBorder, 8) == 0 && probe.Count(frame, halfBorder, 8) == 0,
+                    50 => probe.Count(frame, halfBorder, 8) >= scale.Pixels(length)
+                        && probe.Count(frame, DraculaBorder, 8) < scale.Pixels(length),
+                    _ => probe.Count(frame, DraculaBorder, 8) >= scale.Pixels(length),
+                };
+                WaitForFrame(owner, run, "grid-opacity", frame =>
+                {
+                    if (header.Count(frame, DraculaBorder, 8) < scale.Pixels(12)
+                        || filename.Count(frame, DraculaInk, 32) < scale.Pixels(8))
+                        return "The Details header and fixture row did not render.";
+                    if (!Stroke(frame, horizontal, horizontalOpacity, 30))
+                        return $"The row border did not render at {horizontalOpacity}% opacity.";
+                    if (!Stroke(frame, vertical, verticalOpacity, 12) || !Stroke(frame, hiddenColumnEdge, 0, 12))
+                        return $"The {verticalOpacity}% column border did not align with the visible header boundary.";
+                    return null;
+                });
+                if (horizontalOpacity == 100)
+                {
+                    desktop.Click(owner, scale.Pixels(100), scale.Pixels(174));
+                    var selected = new Region(scale.Pixels(95), scale.Pixels(164), scale.Pixels(40), scale.Pixels(17));
+                    WaitForFrame(owner, run, "grid-selected-row", frame =>
+                        selected.Count(frame, DraculaSelected, 8) >= selected.Area / 2
+                            && horizontal.Count(frame, DraculaBorder, 8) >= scale.Pixels(30)
+                            ? null : "Grid lines interfered with row selection or disappeared when the row was selected.");
+                }
+                RequireCleanExit(desktop);
+            }
         }
 
         private static void DetailsColumns(string executable, string artifacts)

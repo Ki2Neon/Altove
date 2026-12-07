@@ -12,11 +12,16 @@ use windows::Win32::{
 };
 
 use crate::{
-    prefs::{Appearance, DisplayMode, NarrowMode, PaneWidths},
+    prefs::{Appearance, DisplayMode, Layout, NarrowMode, PaneWidths, Preferences},
     theme::{Role, color},
 };
 
-use super::{Command, Explorer, icons::Icon};
+use super::{
+    Command, Explorer,
+    columns::{CELL_PADDING, ITEM_GAP},
+    icons::Icon,
+    views::DETAILS_GUTTER,
+};
 
 const PANEL_FLOOR: f32 = 30.;
 const LIST_FLOOR: f32 = 48.;
@@ -76,6 +81,12 @@ pub(super) const TOOLBAR_COMMANDS: &[(Command, &str, &str, Icon)] = &[
         "open-parent",
         "ファイルの場所を開く",
         Icon::FolderOpen,
+    ),
+    (
+        Command::ToggleNavigationPane,
+        "navigation-pane",
+        "ナビゲーション ペイン",
+        Icon::DockLeft,
     ),
     (
         Command::ToggleDetailsPane,
@@ -140,9 +151,18 @@ struct Drag {
 pub(super) struct FittedText {
     pub size: f32,
     pub icons_only: bool,
+    spacing: f32,
 }
 
 impl FittedText {
+    pub fn normal(size: f32) -> Self {
+        Self {
+            size,
+            icons_only: false,
+            spacing: 1.,
+        }
+    }
+
     pub fn mode(self, preferred: DisplayMode) -> DisplayMode {
         if self.icons_only && preferred != DisplayMode::Hidden {
             DisplayMode::IconOnly
@@ -150,64 +170,80 @@ impl FittedText {
             preferred
         }
     }
+
+    pub fn space(self, normal: f32, minimum: f32) -> Pixels {
+        px(minimum + (normal - minimum) * self.spacing)
+    }
 }
 
 #[derive(Clone, Copy)]
-struct TextFit {
-    required: f32,
-    fixed: f32,
-    size: f32,
-    minimum: f32,
-    narrow: NarrowMode,
+pub(super) struct TextFit {
+    pub text: f32,
+    pub fixed: f32,
+    pub spacing: (f32, f32),
 }
 
 impl TextFit {
-    fn measure(window: &Window, label: &str, fixed: f32, appearance: &Appearance) -> Self {
-        let label: SharedString = label.to_owned().into();
-        let size = f32::from(appearance.text_size);
-        let required = window
-            .text_system()
-            .shape_line(
-                label.clone(),
-                px(size),
-                &[TextRun {
-                    len: label.len(),
-                    font: font(font_family(appearance).to_owned()),
-                    color: color(Role::Ink).into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }],
-                None,
-            )
-            .width;
-        Self {
-            required: f32::from(required),
-            fixed,
-            size,
-            minimum: f32::from(appearance.min_text_size),
-            narrow: appearance.narrow,
-        }
+    fn minimum_text_width(self, appearance: &Appearance) -> f32 {
+        self.fixed
+            + self.spacing.1
+            + self.text * f32::from(appearance.min_text_size) / f32::from(appearance.text_size)
     }
 
-    fn minimum_text_width(self) -> f32 {
-        self.fixed + self.required * self.minimum / self.size
-    }
-
-    fn threshold(self, width: f32) -> FittedText {
-        let ratio = (width - self.fixed) / self.required.max(1.);
+    pub fn fit(self, width: f32, appearance: &Appearance) -> FittedText {
+        let base = f32::from(appearance.text_size);
+        let minimum = f32::from(appearance.min_text_size);
+        let text_space = width - self.fixed - self.spacing.1;
+        let reducible = self.spacing.0 - self.spacing.1;
+        let spacing = if reducible > 0. {
+            ((text_space - self.text) / reducible).clamp(0., 1.)
+        } else {
+            1.
+        };
+        let size = if self.text > 0. && text_space < self.text {
+            (base * text_space / self.text).floor().clamp(minimum, base)
+        } else {
+            base
+        };
         FittedText {
-            size: (self.size * ratio).floor().clamp(self.minimum, self.size),
-            icons_only: self.narrow == NarrowMode::Icons && width < self.minimum_text_width(),
+            size,
+            icons_only: self.text > 0.
+                && appearance.narrow == NarrowMode::Icons
+                && width < self.minimum_text_width(appearance),
+            spacing,
         }
     }
 
-    fn floor(self, absolute: f32) -> f32 {
-        match self.narrow {
-            NarrowMode::Stop => self.minimum_text_width().ceil().max(absolute),
+    fn floor(self, absolute: f32, appearance: &Appearance) -> f32 {
+        match appearance.narrow {
+            NarrowMode::Stop => self.minimum_text_width(appearance).ceil().max(absolute),
             NarrowMode::Free | NarrowMode::Icons => absolute,
         }
     }
+}
+
+pub(super) fn measure_text(window: &Window, label: &str, appearance: &Appearance) -> f32 {
+    if label.is_empty() {
+        return 0.;
+    }
+    let label: SharedString = label.to_owned().into();
+    window
+        .text_system()
+        .shape_line(
+            label.clone(),
+            px(appearance.text_size.into()),
+            &[TextRun {
+                len: label.len(),
+                font: font(font_family(appearance).to_owned()),
+                color: color(Role::Ink).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        )
+        .width
+        .into()
 }
 
 pub(super) fn font_family(appearance: &Appearance) -> &str {
@@ -267,9 +303,11 @@ pub(super) struct LayoutState {
     pub list: FittedText,
     pub info: FittedText,
     pub toolbar: FittedText,
+    pub address: FittedText,
     sidebar_width: f32,
     list_width: f32,
     info_width: f32,
+    info_label_width: Pixels,
     details_height: f32,
     sidebar_floor: f32,
     list_floor: f32,
@@ -279,10 +317,7 @@ pub(super) struct LayoutState {
 
 impl LayoutState {
     pub fn new(widths: PaneWidths) -> Self {
-        let text = FittedText {
-            size: 14.,
-            icons_only: false,
-        };
+        let text = FittedText::normal(14.);
         Self {
             widths,
             drag: None,
@@ -290,9 +325,11 @@ impl LayoutState {
             list: text,
             info: text,
             toolbar: text,
+            address: text,
             sidebar_width: 0.,
             list_width: 0.,
             info_width: 0.,
+            info_label_width: px(70.),
             details_height: 0.,
             sidebar_floor: PANEL_FLOOR,
             list_floor: LIST_FLOOR,
@@ -301,26 +338,46 @@ impl LayoutState {
         }
     }
 
-    pub fn resolve(
-        &mut self,
-        appearance: &Appearance,
-        show_sidebar: bool,
-        show_info: bool,
-        window: &Window,
-    ) {
+    pub fn resolve(&mut self, prefs: &Preferences, list_layout: Layout, window: &Window) {
+        let appearance = &prefs.appearance;
+        let show_sidebar = prefs.sidebar;
+        let show_info = prefs.details || prefs.preview;
         let available = window.viewport_size();
-        let sidebar = TextFit::measure(window, "クイック アクセス", 50., appearance);
-        let list = TextFit::measure(window, "ファイル名", 40., appearance);
-        let info = TextFit::measure(window, "プレビュー", 48., appearance);
-        let toolbar = TextFit::measure(
-            window,
-            "新規フォルダー 切り取り コピー 貼り付け 名前変更 削除 表示 並べ替え グループ 詳細ペイン プレビューペイン 設定",
-            300.,
-            appearance,
-        );
-        self.sidebar_floor = sidebar.floor(PANEL_FLOOR);
-        self.list_floor = list.floor(LIST_FLOOR);
-        self.info_floor = info.floor(PANEL_FLOOR);
+        let sidebar = TextFit {
+            text: measure_text(window, "クイックアクセス", appearance),
+            fixed: 32.,
+            spacing: (24., 6.),
+        };
+        let (fixed, spacing) = list_spacing(list_layout, prefs.checkboxes);
+        let list = TextFit {
+            text: measure_text(window, "ファイル名", appearance),
+            fixed,
+            spacing,
+        };
+        let base = f32::from(appearance.text_size);
+        let info_label = if prefs.details {
+            measure_text(window, "更新日時", appearance)
+        } else {
+            0.
+        };
+        let label_at_base = info_label * (base - 2.) / base;
+        let label_spacing = if prefs.details {
+            (70. - label_at_base).max(0.)
+        } else {
+            0.
+        };
+        let info = TextFit {
+            text: measure_text(window, "プレビュー", appearance) + label_at_base,
+            fixed: 1.,
+            spacing: if prefs.details {
+                (24. + label_spacing, 6.)
+            } else {
+                (16., 4.)
+            },
+        };
+        self.sidebar_floor = sidebar.floor(PANEL_FLOOR, appearance);
+        self.list_floor = list.floor(LIST_FLOOR, appearance);
+        self.info_floor = info.floor(PANEL_FLOOR, appearance);
         let usable = (f32::from(available.width)
             - DIVIDER * (u8::from(show_sidebar) + u8::from(show_info)) as f32)
             .max(0.);
@@ -331,10 +388,11 @@ impl LayoutState {
             panel_budget,
         );
         self.list_width = usable - self.sidebar_width - self.info_width;
-        self.sidebar = sidebar.threshold(self.sidebar_width);
-        self.list = list.threshold(self.list_width);
-        self.info = info.threshold(self.info_width);
-        self.toolbar = toolbar.threshold(f32::from(available.width));
+        self.sidebar = sidebar.fit(self.sidebar_width, appearance);
+        self.list = list.fit(self.list_width, appearance);
+        self.info = info.fit(self.info_width, appearance);
+        let label_width = info_label * ((self.info.size - 2.).max(8.)) / base;
+        self.info_label_width = px(label_width.ceil()) + self.info.space(label_spacing, 0.);
         self.details_max = (f32::from(available.height) - 228.).max(DETAILS_FLOOR);
         self.details_height = f32::from(self.widths.details).clamp(DETAILS_FLOOR, self.details_max);
     }
@@ -343,16 +401,16 @@ impl LayoutState {
         self.sidebar_width
     }
 
-    pub fn sidebar_font(&self) -> f32 {
-        self.sidebar.size
-    }
-
     pub fn list_width(&self) -> f32 {
         self.list_width
     }
 
     pub fn info_width(&self) -> f32 {
         self.info_width
+    }
+
+    pub fn info_label_width(&self) -> Pixels {
+        self.info_label_width
     }
 
     pub fn details_height(&self) -> f32 {
@@ -446,6 +504,24 @@ impl LayoutState {
     }
 }
 
+fn list_spacing(layout: Layout, checkboxes: bool) -> (f32, (f32, f32)) {
+    let fixed = if checkboxes { 16. } else { 0. };
+    let gaps = if checkboxes { 2. } else { 1. };
+    match layout {
+        Layout::Details => (
+            fixed + 18.,
+            (
+                2. * CELL_PADDING + DETAILS_GUTTER + ITEM_GAP * gaps,
+                4. + 2. * gaps,
+            ),
+        ),
+        Layout::List => (fixed + 18., (16. + 8. * gaps, 4. + 2. * gaps)),
+        Layout::Tiles => (fixed + 42., (16. + 12. * gaps, 4. + 3. * gaps)),
+        Layout::Content => (fixed + 40., (16. + 12. * gaps, 4. + 3. * gaps)),
+        _ => (0., (4., 2.)),
+    }
+}
+
 fn fit_sides(left: Option<(f32, f32)>, right: Option<(f32, f32)>, budget: f32) -> (f32, f32) {
     let (left_floor, left_wanted) = left.unwrap_or_default();
     let (right_floor, right_wanted) = right.unwrap_or_default();
@@ -469,17 +545,6 @@ fn fit_sides(left: Option<(f32, f32)>, right: Option<(f32, f32)>, budget: f32) -
 }
 
 impl Explorer {
-    pub(super) fn toolbar_mode(&self, key: &str) -> DisplayMode {
-        self.layout.toolbar.mode(
-            self.settings
-                .0
-                .0
-                .borrow()
-                .appearance
-                .item_mode(&format!("toolbar:{key}")),
-        )
-    }
-
     pub(super) fn navigation_mode(&self, key: &str) -> DisplayMode {
         self.layout
             .sidebar
@@ -559,19 +624,56 @@ mod tests {
     #[test]
     fn narrow_text_switches_after_first_pixel_below_minimum() {
         let fit = TextFit {
-            required: 56.,
-            fixed: 32.,
-            size: 14.,
-            minimum: 10.,
-            narrow: NarrowMode::Icons,
+            text: 56.,
+            fixed: 28.,
+            spacing: (12., 4.),
         };
-        assert_eq!(fit.threshold(88.).size, 14.);
-        assert!(!fit.threshold(72.).icons_only);
-        assert!(fit.threshold(71.).icons_only);
-        assert_eq!(fit.threshold(71.).size, 10.);
+        let appearance = Appearance {
+            narrow: NarrowMode::Icons,
+            ..Default::default()
+        };
+        assert!(!fit.fit(72., &appearance).icons_only);
+        assert!(fit.fit(71., &appearance).icons_only);
+        assert_eq!(fit.fit(71., &appearance).size, 10.);
         assert_eq!(
-            fit.threshold(71.).mode(DisplayMode::Hidden),
+            fit.fit(71., &appearance).mode(DisplayMode::Hidden),
             DisplayMode::Hidden
         );
+        assert_eq!(fit.floor(30., &appearance), 30.);
+        assert_eq!(fit.floor(30., &Appearance::default()), 72.);
+    }
+
+    #[test]
+    fn spacing_reaches_its_minimum_before_the_font_shrinks() {
+        let fit = TextFit {
+            text: 56.,
+            fixed: 28.,
+            spacing: (12., 4.),
+        };
+        let appearance = Appearance::default();
+        assert_eq!(fit.fit(96., &appearance).space(12., 4.), px(12.));
+        assert_eq!(fit.fit(95., &appearance).space(12., 4.), px(11.));
+        assert_eq!(fit.fit(95., &appearance).size, 14.);
+        assert_eq!(fit.fit(88., &appearance).space(12., 4.), px(4.));
+        assert_eq!(fit.fit(88., &appearance).size, 14.);
+        assert_eq!(fit.fit(87., &appearance).space(12., 4.), px(4.));
+        assert_eq!(fit.fit(87., &appearance).size, 13.);
+    }
+
+    #[test]
+    fn controls_without_labels_keep_the_base_font() {
+        let fit = TextFit {
+            text: 0.,
+            fixed: 28.,
+            spacing: (12., 4.),
+        };
+        let appearance = Appearance {
+            narrow: NarrowMode::Icons,
+            ..Default::default()
+        };
+        let fitted = fit.fit(28., &appearance);
+        assert_eq!(fitted.space(12., 4.), px(4.));
+        assert_eq!(fitted.size, 14.);
+        assert!(!fitted.icons_only);
     }
 }

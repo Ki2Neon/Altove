@@ -290,6 +290,7 @@ impl Toggle {
 impl Explorer {
     pub(super) fn toggle_pane_preference(&mut self, command: Command, cx: &mut Context<Self>) {
         let toggle = match command {
+            Command::ToggleNavigationPane => Toggle::Sidebar,
             Command::ToggleDetailsPane => Toggle::Details,
             Command::TogglePreviewPane => Toggle::Preview,
             _ => return,
@@ -313,6 +314,7 @@ enum Control {
     Command(Command),
     ItemMode(settings::ItemModeRow, DisplayMode),
     FontSize { minimum: bool, delta: i8 },
+    DetailsBorderOpacity { horizontal: bool, delta: i8 },
     ChooseFont,
     FontFamily(Option<String>),
     Narrow(NarrowMode),
@@ -2003,6 +2005,18 @@ impl Explorer {
                     };
                     *size = size.saturating_add_signed(delta);
                     style.normalize_font();
+                },
+                cx,
+            ),
+            Control::DetailsBorderOpacity { horizontal, delta } => self.change_preferences(
+                |prefs| {
+                    let appearance = &mut prefs.appearance;
+                    let opacity = if horizontal {
+                        &mut appearance.details_horizontal_border_opacity
+                    } else {
+                        &mut appearance.details_vertical_border_opacity
+                    };
+                    *opacity = opacity.saturating_add_signed(delta).min(100);
                 },
                 cx,
             ),

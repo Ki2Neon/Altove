@@ -335,6 +335,8 @@ pub struct Appearance {
     pub font_family: Option<String>,
     pub text_size: u8,
     pub min_text_size: u8,
+    pub details_horizontal_border_opacity: u8,
+    pub details_vertical_border_opacity: u8,
     pub narrow: NarrowMode,
     pub smooth_wheel: bool,
     pub pane_widths: PaneWidths,
@@ -347,6 +349,8 @@ impl Default for Appearance {
             font_family: None,
             text_size: 14,
             min_text_size: 10,
+            details_horizontal_border_opacity: 0,
+            details_vertical_border_opacity: 0,
             narrow: NarrowMode::Stop,
             smooth_wheel: false,
             pane_widths: PaneWidths::default(),
@@ -709,7 +713,12 @@ fn read(path: &Path) -> Preferences {
         eprintln!("Altove settings have an invalid or unsupported format");
         return Preferences::default();
     };
-    preferences.appearance.normalize_font();
+    let appearance = &mut preferences.appearance;
+    appearance.normalize_font();
+    appearance.details_horizontal_border_opacity =
+        appearance.details_horizontal_border_opacity.min(100);
+    appearance.details_vertical_border_opacity =
+        appearance.details_vertical_border_opacity.min(100);
     preferences.normalize_open_clicks();
     preferences.normalize_custom_themes();
     preferences.default_view.normalize();
@@ -858,8 +867,11 @@ mod tests {
         let legacy: SettingsFile =
             serde_json::from_str(r#"{"version":1,"show_hidden":true}"#).unwrap();
         assert!(legacy.preferences.show_hidden);
-        assert_eq!(legacy.preferences.appearance.min_text_size, 10);
-        assert!(!legacy.preferences.appearance.smooth_wheel);
+        let appearance = &legacy.preferences.appearance;
+        assert_eq!(appearance.min_text_size, 10);
+        assert_eq!(appearance.details_horizontal_border_opacity, 0);
+        assert_eq!(appearance.details_vertical_border_opacity, 0);
+        assert!(!appearance.smooth_wheel);
 
         let settings: SettingsFile = serde_json::from_str(
             r#"{"version":1,"show_hidden":true,"appearance":{"narrow":"future","items":{"toolbar:back":"icon_only","menu:open":"future"}}}"#,
@@ -1061,12 +1073,16 @@ mod tests {
         preferences.startup = Startup::ThisPc;
         preferences.theme = ThemeChoice::Preset(Theme::Dracula);
         preferences.right_drag_window = true;
+        preferences.appearance.details_horizontal_border_opacity = 42;
+        preferences.appearance.details_vertical_border_opacity = 150;
         store.save(&preferences);
         drop(store);
         let reopened = read(&path);
         assert_eq!(reopened.startup, Startup::ThisPc);
         assert_eq!(reopened.theme, ThemeChoice::Preset(Theme::Dracula));
         assert!(reopened.right_drag_window);
+        assert_eq!(reopened.appearance.details_horizontal_border_opacity, 42);
+        assert_eq!(reopened.appearance.details_vertical_border_opacity, 100);
         assert!(matches!(
             &reopened.quick_access().entries.last().unwrap().kind,
             ShortcutKind::Folder { path } if path.path() == folder

@@ -22,7 +22,7 @@ pub(super) const HEADER_BORDER: f32 = 1.;
 const HEADER_SORT_ICON: f32 = 14.;
 const HEADER_GAP: f32 = 4.;
 const ITEM_ICON: f32 = 18.;
-const ITEM_GAP: f32 = 8.;
+pub(super) const ITEM_GAP: f32 = 8.;
 const CHECKBOX: f32 = 16.;
 const COLUMNS: usize = 5;
 const MEASUREMENT_BUDGET: Duration = Duration::from_millis(2);
@@ -42,6 +42,9 @@ struct MeasurementKey {
     columns: [bool; COLUMNS],
     font: Font,
     font_size: Pixels,
+    cell_padding: Pixels,
+    header_gap: Pixels,
+    item_gap: Pixels,
     sort: Column,
     checkboxes: bool,
     extensions: bool,
@@ -65,8 +68,8 @@ struct Resize {
     width: u16,
 }
 
-fn auto_width(text: f32, extra: f32) -> u16 {
-    (text + 2. * CELL_PADDING + extra)
+fn auto_width(text: f32, extra: f32, padding: Pixels) -> u16 {
+    (text + 2. * f32::from(padding) + extra)
         .ceil()
         .clamp(0., f32::from(ColumnPrefs::MAX_WIDTH)) as u16
 }
@@ -105,9 +108,10 @@ fn cell_text(item: Item<'_>, column: Column, extensions: bool) -> gpui::SharedSt
     .into()
 }
 
-fn item_padding(column: Column, checkboxes: bool) -> f32 {
+fn item_padding(column: Column, checkboxes: bool, gap: Pixels) -> f32 {
     if column == Column::Name {
-        ITEM_ICON + ITEM_GAP + if checkboxes { CHECKBOX + ITEM_GAP } else { 0. }
+        let gap = f32::from(gap);
+        ITEM_ICON + gap + if checkboxes { CHECKBOX + gap } else { 0. }
     } else {
         0.
     }
@@ -179,6 +183,9 @@ impl Explorer {
             columns: automatic,
             font: font(family.to_owned()),
             font_size: px(self.layout.list.size),
+            cell_padding: self.layout.list.space(CELL_PADDING, 1.),
+            header_gap: self.layout.list.space(HEADER_GAP, 1.),
+            item_gap: self.layout.list.space(ITEM_GAP, 2.),
             sort: view.sort,
             checkboxes: prefs.checkboxes,
             extensions: prefs.show_extensions,
@@ -198,12 +205,12 @@ impl Explorer {
             {
                 let kind = column.column;
                 let arrow = if kind == view.sort {
-                    HEADER_SORT_ICON + HEADER_GAP
+                    HEADER_SORT_ICON + f32::from(key.header_gap)
                 } else {
                     0.
                 };
                 let text = text_width(window, &key, column_label(kind).into());
-                widths[kind as usize] = auto_width(text, HEADER_BORDER + arrow);
+                widths[kind as usize] = auto_width(text, HEADER_BORDER + arrow, key.cell_padding);
             }
             self.details_columns.measurement = Some(Measurement {
                 key,
@@ -230,7 +237,8 @@ impl Explorer {
                     let text = text_width(window, &measurement.key, text);
                     *width = (*width).max(auto_width(
                         text,
-                        item_padding(kind, measurement.key.checkboxes),
+                        item_padding(kind, measurement.key.checkboxes, measurement.key.item_gap),
+                        measurement.key.cell_padding,
                     ));
                 }
             }
@@ -391,9 +399,10 @@ mod tests {
 
     #[test]
     fn widths_round_up_for_content_and_keep_manual_limits() {
-        assert_eq!(auto_width(40.0, 0.), 48);
-        assert_eq!(auto_width(40.1, 0.), 49);
-        assert_eq!(auto_width(2040.1, 0.), 2048);
+        assert_eq!(auto_width(40.0, 0., px(4.)), 48);
+        assert_eq!(auto_width(40.1, 0., px(4.)), 49);
+        assert_eq!(auto_width(2040.1, 0., px(4.)), 2048);
+        assert_eq!(auto_width(40., 0., px(1.)), 42);
         assert_eq!(manual_width(100, px(-90.)), ColumnPrefs::MIN_MANUAL_WIDTH);
         assert_eq!(manual_width(2000, px(70.)), ColumnPrefs::MAX_WIDTH);
     }

@@ -59,6 +59,7 @@ enum Command {
     FocusAddress,
     FocusSearch,
     Settings,
+    ToggleNavigationPane,
     ToggleDetailsPane,
     TogglePreviewPane,
     NewTab,
@@ -2398,7 +2399,9 @@ impl Explorer {
             ChooseFolder => self.choose(window, cx),
             FocusAddress => self.edit_address(window, cx),
             Settings => self.toggle_settings(window, cx),
-            ToggleDetailsPane | TogglePreviewPane => self.toggle_pane_preference(command, cx),
+            ToggleNavigationPane | ToggleDetailsPane | TogglePreviewPane => {
+                self.toggle_pane_preference(command, cx)
+            }
             FocusSearch => {
                 window.focus(&self.query.read(cx).focus);
                 self.query.update(cx, Input::select_all);

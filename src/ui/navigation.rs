@@ -22,6 +22,7 @@ use crate::{
 use super::{
     Explorer, Item, Location, TabDrag, action_style,
     icons::{Icon, action_icon, icon},
+    layout::FittedText,
     scrolling::{WheelState, scrollbars},
     tab_drop,
     views::{FileDrag, workspace_blank},
@@ -511,16 +512,17 @@ impl Explorer {
                 });
             if let ShortcutKind::Group { children, .. } = &item.kind {
                 let row = drop_target(row, ShortcutDrop::Into(id), cx);
-                rows.push(shortcut_drop_row(row, id, depth, px(5.), false, cx));
+                rows.push(shortcut_drop_row(row, id, indent(depth), px(5.), false, cx));
                 rows.extend(self.navigation_settings_rows(children, depth + 1, cx));
             } else {
-                rows.push(shortcut_drop_row(row, id, depth, px(5.), false, cx));
+                rows.push(shortcut_drop_row(row, id, indent(depth), px(5.), false, cx));
             }
         }
         rows
     }
 
     pub(super) fn sidebar(&mut self, cx: &Context<Self>, _: &mut Window) -> impl IntoElement {
+        let fit = self.layout.sidebar;
         let (items, smooth) = {
             let prefs = self.settings.0.0.borrow();
             (
@@ -543,11 +545,12 @@ impl Explorer {
                 wheel.handle(event, Some(scroll.clone()), None, view, window, app);
             })
             .bg(color(Role::Panel))
-            .p_1()
+            .px(fit.space(4., 1.))
+            .py_1()
             .flex()
             .flex_col()
             .gap(px(2.))
-            .text_size(px(self.layout.sidebar_font()));
+            .text_size(px(fit.size));
         let explorer_navigation = self.settings.0.0.borrow().explorer_navigation;
         let destinations = fixed_destinations();
         let top = if explorer_navigation {
@@ -557,6 +560,7 @@ impl Explorer {
         };
         panel = self.sidebar_destinations(panel, top, cx);
         let edit = nav_action("quick-edit", "クイックアクセスを編集", Icon::Settings)
+            .px(fit.space(4., 1.))
             .on_click(cx.listener(|this, _, window, cx| this.open_navigation_settings(window, cx)));
         let rows = self.navigation_rows(&items, 0, cx);
         let geometry_rows = rows.iter().map(|(row, _)| *row).collect::<Vec<_>>();
@@ -592,7 +596,7 @@ impl Explorer {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(section_label("クイックアクセス").flex_1())
+                        .child(section_label("クイックアクセス", fit).flex_1())
                         .child(edit),
                 )
                 .children(rows.into_iter().map(|(_, element)| element))
@@ -606,7 +610,7 @@ impl Explorer {
         if explorer_navigation {
             panel = self.sidebar_destinations(panel, &destinations[1..2], cx);
         }
-        panel = panel.child(section_label("デバイス"));
+        panel = panel.child(section_label("デバイス", fit));
         for device in devices::snapshot().iter() {
             if let Some(location) = Item::Shell(device).location() {
                 let mut id = DefaultHasher::new();
@@ -702,15 +706,24 @@ impl Explorer {
                     .items_center()
                     .child(div().h(px(1.)).w_full().bg(color(Role::Border)))
             } else {
-                nav_row(("shortcut", id as usize), label, icon, None, mode, false)
+                nav_row(
+                    ("shortcut", id as usize),
+                    label,
+                    icon,
+                    None,
+                    mode,
+                    false,
+                    self.layout.sidebar,
+                )
             };
             let current_depth = if mode == DisplayMode::IconOnly {
                 0
             } else {
                 depth
             };
+            let inset = indent(current_depth) - px(4.) + self.layout.sidebar.space(4., 1.);
             let row = row
-                .pl(indent(current_depth))
+                .pl(inset)
                 .on_drag(ShortcutDrag(id), move |_, _, _, app| {
                     app.new(|_| NavigationLabel(drag_label.clone()))
                 });
@@ -739,9 +752,9 @@ impl Explorer {
                         id,
                         group: true,
                         edge: px(5.),
-                        indent: indent(current_depth),
+                        indent: inset,
                     },
-                    shortcut_drop_row(row, id, current_depth, px(5.), true, cx),
+                    shortcut_drop_row(row, id, inset, px(5.), true, cx),
                 ));
                 if expanded {
                     rows.extend(self.navigation_rows(children, depth + 1, cx));
@@ -753,9 +766,9 @@ impl Explorer {
                         id,
                         group: false,
                         edge,
-                        indent: indent(current_depth),
+                        indent: inset,
                     },
-                    shortcut_drop_row(row, id, current_depth, edge, true, cx),
+                    shortcut_drop_row(row, id, inset, edge, true, cx),
                 ));
             }
         }
@@ -787,30 +800,38 @@ impl Explorer {
         };
         let menu_location = location.clone();
         let background_location = location.clone();
-        nav_row(id, label, fallback, image, mode, active)
-            .on_click(cx.listener(move |this, _, _, cx| this.visit_location(location.clone(), cx)))
-            .when(background_location.path().is_some(), |row| {
-                row.on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.add_background_tab(background_location.clone(), cx);
-                    }),
-                )
-            })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+        nav_row(
+            id,
+            label,
+            fallback,
+            image,
+            mode,
+            active,
+            self.layout.sidebar,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.visit_location(location.clone(), cx)))
+        .when(background_location.path().is_some(), |row| {
+            row.on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.sidebar_menu(
-                        menu_location.clone(),
-                        shortcut_id,
-                        event.position,
-                        window,
-                        cx,
-                    );
+                    this.add_background_tab(background_location.clone(), cx);
                 }),
             )
+        })
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.sidebar_menu(
+                    menu_location.clone(),
+                    shortcut_id,
+                    event.position,
+                    window,
+                    cx,
+                );
+            }),
+        )
     }
 }
 
@@ -818,13 +839,13 @@ fn indent(depth: usize) -> gpui::Pixels {
     px(4. + 10. * depth.min(12) as f32)
 }
 
-fn section_label(label: &'static str) -> Div {
+fn section_label(label: &'static str, fit: FittedText) -> Div {
     div()
         .flex()
         .min_w_0()
-        .px_1()
+        .px(fit.space(4., 1.))
         .pt_1()
-        .text_xs()
+        .text_size(px((fit.size - 2.).max(8.)))
         .text_color(color(Role::Muted))
         .child(div().min_w_0().truncate().child(label))
 }
@@ -836,6 +857,7 @@ fn nav_row(
     image: Option<Arc<RenderImage>>,
     mode: DisplayMode,
     selected: bool,
+    fit: FittedText,
 ) -> Stateful<Div> {
     let foreground = if selected {
         Role::SelectionText
@@ -848,8 +870,8 @@ fn nav_row(
         .flex()
         .items_center()
         .min_w_0()
-        .gap_1()
-        .px_1()
+        .gap(fit.space(4., 1.))
+        .px(fit.space(4., 1.))
         .min_h(px(32.))
         .flex_shrink_0()
         .rounded_md()
@@ -918,7 +940,7 @@ fn styled_nav_action(
 fn shortcut_drop_row(
     row: Stateful<Div>,
     id: u64,
-    depth: usize,
+    inset: Pixels,
     edge: gpui::Pixels,
     sidebar: bool,
     cx: &Context<Explorer>,
@@ -928,7 +950,7 @@ fn shortcut_drop_row(
             div()
                 .id((label, id as usize))
                 .absolute()
-                .left(indent(depth))
+                .left(inset)
                 .right_0()
                 .h(edge)
                 .when(top, |line| line.top_0())
