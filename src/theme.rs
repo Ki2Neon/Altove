@@ -547,8 +547,12 @@ pub(crate) fn set_active(theme: ColorTheme) {
 }
 
 pub(crate) fn color(role: Role) -> Rgba {
+    rgb(color_value(role))
+}
+
+fn color_value(role: Role) -> u32 {
     use Role::*;
-    let value = match ACTIVE.get() {
+    match ACTIVE.get() {
         ColorTheme::Preset(theme) => theme.palette().color(role),
         ColorTheme::Custom(palette) => palette.color(role),
         ColorTheme::Contrast => system_color(match role {
@@ -560,8 +564,30 @@ pub(crate) fn color(role: Role) -> Rgba {
             Selected => COLOR_HIGHLIGHT,
             SelectionText => COLOR_HIGHLIGHTTEXT,
         }),
-    };
-    rgb(value)
+    }
+}
+
+pub(crate) fn action_highlight() -> (Rgba, Rgba) {
+    if matches!(ACTIVE.get(), ColorTheme::Contrast) {
+        return (color(Role::Selected), color(Role::SelectionText));
+    }
+    let ink = color_value(Role::Ink);
+    let background = action_background(ink);
+    (rgb(background), rgb(ink))
+}
+
+fn action_background(ink: u32) -> u32 {
+    // Labels keep their theme ink when hovered. Pick a red that contrasts with it.
+    [0xc42b1c, 0xffc8c2, 0x771911, 0xfff1ef, 0x360906]
+        .into_iter()
+        .find(|background| contrast(*background, ink) >= 4.5)
+        .unwrap_or_else(|| {
+            if contrast(0x170000, ink) >= contrast(0xfffefe, ink) {
+                0x170000
+            } else {
+                0xfffefe
+            }
+        })
 }
 
 pub(crate) fn scrim() -> Rgba {
@@ -579,6 +605,23 @@ fn system_color(index: SYS_COLOR_INDEX) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn red_action_highlight_contrasts_with_every_preset_ink() {
+        for theme in Theme::ALL {
+            let ink = theme.palette().ink;
+            assert!(contrast(action_background(ink), ink) >= 4.5, "{theme:?}");
+        }
+        assert_eq!(action_background(0xf8f8f2), 0xc42b1c);
+        assert_eq!(action_background(0x183036), 0xffc8c2);
+
+        let previous = ACTIVE.replace(ColorTheme::Contrast);
+        assert_eq!(
+            action_highlight(),
+            (color(Role::Selected), color(Role::SelectionText))
+        );
+        ACTIVE.set(previous);
+    }
 
     #[test]
     fn windows_contrast_takes_precedence_and_system_follows_appearance() {

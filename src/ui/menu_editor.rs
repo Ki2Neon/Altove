@@ -15,6 +15,7 @@ use crate::{
     },
     theme::{Role, color},
     ui::{
+        action_style,
         icons::{Icon, icon},
         layout::LabelTooltip,
     },
@@ -343,7 +344,8 @@ impl Explorer {
         edit: Edit,
         cx: &Context<Self>,
     ) -> Stateful<gpui::Div> {
-        button(id, title, false, true).on_click(cx.listener(move |this, _, _, cx| {
+        let red = matches!(edit, Edit::DeleteSeparator(_) | Edit::Reset);
+        styled_button(id, title, false, true, red).on_click(cx.listener(move |this, _, _, cx| {
             this.edit_menu_layout(edit.clone(), cx);
         }))
     }
@@ -645,6 +647,16 @@ fn button(
     active: bool,
     enabled: bool,
 ) -> Stateful<gpui::Div> {
+    styled_button(id, title, active, enabled, false)
+}
+
+fn styled_button(
+    id: impl Into<gpui::ElementId>,
+    title: &'static str,
+    active: bool,
+    enabled: bool,
+    red: bool,
+) -> Stateful<gpui::Div> {
     div()
         .id(id)
         .px_2()
@@ -664,9 +676,13 @@ fn button(
             button
                 .tab_index(0)
                 .cursor_pointer()
-                .focus(|button| button.border_color(color(Role::Accent)))
-                .when(!active, |button| {
-                    button.hover(|button| button.bg(color(Role::Hover)))
+                .when(red, action_style::highlight)
+                .when(!red, |button| {
+                    button
+                        .focus(|button| button.border_color(color(Role::Accent)))
+                        .when(!active, |button| {
+                            button.hover(|button| button.bg(color(Role::Hover)))
+                        })
                 })
         })
         .child(title)

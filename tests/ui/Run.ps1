@@ -6,7 +6,8 @@ param(
         'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', 'TitleBar',
         'QuickAccessMenu', 'QuickAccessPins', 'MenuCascade', 'MenuTiming', 'WindowDrag', 'FolderSizes',
         'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', 'MenuKeyboard', 'MenuEditing',
-        'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels', IgnoreCase = $false)]
+        'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
+        'BlankClick', 'SettingsFolderPicker', 'ActionHighlight', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -54,6 +55,9 @@ if ($List) {
     'DescendantAddress  配下の候補とファイル候補からの親フォルダー移動を検証'
     'PaneToolbar        狭幅での詳細・プレビュー切替と右端の配置を検証'
     'IconLabels         日本語・長い名前を含む4サイズのアイコン表示を検証'
+    'BlankClick         空白クリックによる選択と入力の解除、検索の維持を検証'
+    'SettingsFolderPicker  設定内でのフォルダー選択、追加、入力エラー、キャンセルを検証'
+    'ActionHighlight    ライト・ダークでの赤い強調と無効・通常ボタンの描画を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }

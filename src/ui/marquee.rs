@@ -1,9 +1,10 @@
 use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc};
 
 use gpui::{
-    App, Bounds, Context, DispatchPhase, Div, Element, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Rgba, ScrollHandle, Style, Styled, WeakEntity, Window, div, point, px,
+    App, Bounds, ClickEvent, Context, DispatchPhase, Div, Element, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollHandle, Style, Styled, WeakEntity,
+    Window, div, point, px,
 };
 
 use crate::theme::{Role, color};
@@ -11,6 +12,21 @@ use crate::theme::{Role, color};
 use super::{Explorer, ItemId, Items, Tab, window_chrome};
 
 const EDGE: Pixels = px(24.);
+
+fn crosses_drag_threshold(distance: Point<Pixels>, threshold: Point<Pixels>) -> bool {
+    distance.x.abs() >= threshold.x || distance.y.abs() >= threshold.y
+}
+
+pub(super) fn blank_click(event: &ClickEvent, window: &Window) -> bool {
+    let ClickEvent::Mouse(event) = event else {
+        return false;
+    };
+    event.up.button == MouseButton::Left
+        && !crosses_drag_threshold(
+            event.up.position - event.down.position,
+            window_chrome::marquee_threshold(window),
+        )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FileLayout {
@@ -179,8 +195,15 @@ struct Gesture {
     original_cursor: Option<usize>,
     original_anchor: Option<usize>,
     span: Span,
-    active: bool,
+    allow_drag: bool,
+    past_threshold: bool,
     frame_queued: bool,
+}
+
+impl Gesture {
+    fn active(&self) -> bool {
+        self.allow_drag && self.past_threshold
+    }
 }
 
 #[derive(Default)]
@@ -289,10 +312,9 @@ impl Explorer {
         drag.data == Data::of(self.current())
             && self.marquee.layout == Some(drag.layout)
             && drag.projection == self.assets.projection.revision()
-            && self.current().pending.is_none()
             && self.popup.is_none()
             && !self.modal_settings
-            && self.editor.is_none()
+            && (!drag.allow_drag || (self.current().pending.is_none() && self.editor.is_none()))
     }
 
     fn marquee_geometry(&self) -> Option<Geometry> {
@@ -327,12 +349,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.popup.is_some()
-            || self.modal_settings
-            || self.editor.is_some()
-            || self.current().pending.is_some()
-            || self.current().displayed().is_empty()
-        {
+        if self.popup.is_some() || self.modal_settings || self.current().displayed().is_empty() {
             return;
         }
         let Some(geometry) = self.marquee_geometry() else {
@@ -363,11 +380,11 @@ impl Explorer {
             original_cursor: tab.cursor,
             original_anchor: tab.anchor,
             span: Span::default(),
-            active: false,
+            allow_drag: tab.pending.is_none() && self.editor.is_none(),
+            past_threshold: false,
             frame_queued: false,
         });
         window_chrome::set_marquee_capture(window, Some(id));
-        window.focus(&self.list_focus);
         cx.stop_propagation();
     }
 
@@ -404,28 +421,28 @@ impl Explorer {
         if event.pressed_button != Some(MouseButton::Left) || !self.same_marquee_view(drag) {
             return self.cancel_marquee(window, cx);
         }
-        if self.update_marquee_pointer(event.position) {
+        if self.update_marquee_pointer(event.position, window) {
             self.queue_marquee_frame(window, cx);
         }
         true
     }
 
-    fn update_marquee_pointer(&mut self, position: Point<Pixels>) -> bool {
+    fn update_marquee_pointer(&mut self, position: Point<Pixels>, window: &mut Window) -> bool {
         let Some(drag) = self.marquee.gesture.as_mut() else {
             return false;
         };
         drag.pointer = position;
-        let distance = position - drag.start;
-        if !drag.active
-            && (distance.x.abs() >= drag.threshold.x || distance.y.abs() >= drag.threshold.y)
-        {
-            drag.active = true;
-            if matches!(drag.mode, Mode::Replace) {
-                self.current_mut().clear_selection();
+        if !drag.past_threshold && crosses_drag_threshold(position - drag.start, drag.threshold) {
+            drag.past_threshold = true;
+            if drag.allow_drag {
+                window.focus(&self.list_focus);
+                if matches!(drag.mode, Mode::Replace) {
+                    self.current_mut().clear_selection();
+                }
+                return true;
             }
-            return true;
         }
-        drag.active
+        drag.active()
     }
 
     pub(super) fn finish_marquee(
@@ -443,12 +460,22 @@ impl Explorer {
         if !self.same_marquee_view(drag) {
             return self.cancel_marquee(window, cx);
         }
-        if self.update_marquee_pointer(event.position) {
+        if self.update_marquee_pointer(event.position, window) {
             self.step_marquee(window, cx, false);
         }
-        self.marquee.gesture = None;
+        let clicked_blank = self.marquee.gesture.take().is_some_and(|drag| {
+            !drag.past_threshold
+                && self.marquee_geometry().is_some_and(|geometry| {
+                    geometry.viewport.contains(&event.position)
+                        && !self.marquee_hit_item(geometry.content_point(event.position), geometry)
+                })
+        });
         window_chrome::set_marquee_capture(window, None);
-        cx.notify();
+        if clicked_blank {
+            self.clear_workspace_click(window, cx);
+        } else {
+            cx.notify();
+        }
         true
     }
 
@@ -457,7 +484,7 @@ impl Explorer {
             return false;
         };
         window_chrome::set_marquee_capture(window, None);
-        if drag.active
+        if drag.active()
             && let Some(tab) = self.tabs.iter_mut().find(|tab| drag.data == Data::of(tab))
         {
             tab.selected = drag.baseline;
@@ -585,7 +612,7 @@ impl Explorer {
     }
 
     pub(super) fn marquee_overlay(&self) -> Option<Div> {
-        let drag = self.marquee.gesture.as_ref().filter(|drag| drag.active)?;
+        let drag = self.marquee.gesture.as_ref().filter(|drag| drag.active())?;
         let geometry = self.marquee_geometry()?;
         let clip_origin = self.marquee.viewport.get()?.origin;
         let anchor = geometry.origin + drag.anchor;
@@ -647,6 +674,14 @@ fn scroll_offset(handle: &ScrollHandle, delta: Point<Pixels>) -> Point<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_click_stops_at_either_drag_threshold() {
+        let threshold = point(px(4.), px(6.));
+        assert!(!crosses_drag_threshold(point(px(3.), px(-5.)), threshold));
+        assert!(crosses_drag_threshold(point(px(4.), px(0.)), threshold));
+        assert!(crosses_drag_threshold(point(px(0.), px(-6.)), threshold));
+    }
 
     #[test]
     fn marquee_slots_exclude_touching_edges_gaps_and_blank_rows() {

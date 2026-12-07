@@ -25,10 +25,13 @@ use windows::Win32::{
     },
 };
 
-use crate::theme::{Role, color};
+use crate::theme::{self, Role, color};
 
 use super::{Control, Explorer, icon, owner_hwnd, screen_position};
-use crate::ui::icons::Icon;
+use crate::ui::{
+    action_style,
+    icons::{Icon, action_icon},
+};
 
 const COLUMN_WIDTH: f32 = 248.;
 const PADDING: f32 = 4.;
@@ -81,6 +84,7 @@ pub(super) struct ActionItem {
     pub bold: bool,
     pub enabled: bool,
     pub focused: bool,
+    pub red: bool,
 }
 
 pub(super) struct Entry {
@@ -106,6 +110,7 @@ struct Palette {
     hover: Rgba,
     selected: Rgba,
     selection_text: Rgba,
+    action_highlight: (Rgba, Rgba),
 }
 
 impl Palette {
@@ -118,6 +123,7 @@ impl Palette {
             hover: color(Role::Hover),
             selected: color(Role::Selected),
             selection_text: color(Role::SelectionText),
+            action_highlight: theme::action_highlight(),
         }
     }
 }
@@ -562,8 +568,13 @@ fn row(entry: &Entry, index: usize, m: &Model) -> AnyElement {
         }
         EntryKind::Action(item) => item,
     };
+    let (focused_bg, focused_fg) = if item.red {
+        m.colors.action_highlight
+    } else {
+        (m.colors.selected, m.colors.selection_text)
+    };
     let fg = if item.focused {
-        m.colors.selection_text
+        focused_fg
     } else if item.enabled {
         m.colors.ink
     } else {
@@ -574,12 +585,17 @@ fn row(entry: &Entry, index: usize, m: &Model) -> AnyElement {
         .rounded_md()
         .gap_2()
         .text_color(fg)
-        .when(item.focused, |row| row.bg(m.colors.selected));
+        .when(item.focused, |row| row.bg(focused_bg));
     if item.enabled {
         let control = item.control.clone();
         row = row
             .cursor_pointer()
-            .when(!item.focused, |row| row.hover(move |row| row.bg(bg)))
+            .when(item.red, |row| {
+                action_style::highlight_with(row, m.colors.action_highlight)
+            })
+            .when(!item.red && !item.focused, |row| {
+                row.hover(move |row| row.bg(bg))
+            })
             .on_click(move |_, _, app| owner_action(owner, id, Some(index), control.clone(), app));
     }
     if item.reserve_icon || item.bitmap.is_some() || item.icon.is_some() {
@@ -591,7 +607,11 @@ fn row(entry: &Entry, index: usize, m: &Model) -> AnyElement {
                     slot.child(img(image).size(px(16.)).object_fit(ObjectFit::Contain))
                 })
                 .when_some(item.icon, |slot, glyph| {
-                    slot.child(icon(glyph, px(16.), fg))
+                    if item.red {
+                        slot.child(action_icon(glyph, px(16.)))
+                    } else {
+                        slot.child(icon(glyph, px(16.), fg))
+                    }
                 }),
         );
     }
@@ -609,7 +629,7 @@ fn row(entry: &Entry, index: usize, m: &Model) -> AnyElement {
         row.child(
             div()
                 .flex_shrink_0()
-                .text_color(m.colors.muted)
+                .when(!item.red, |text| text.text_color(m.colors.muted))
                 .child(shortcut),
         )
     })

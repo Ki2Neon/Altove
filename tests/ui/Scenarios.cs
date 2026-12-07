@@ -117,9 +117,85 @@ namespace Altove.UiTests
                 case "IconLabels":
                     IconLabels(executable, artifactDirectory);
                     break;
+                case "BlankClick":
+                    BlankClick(executable, artifactDirectory);
+                    break;
+                case "SettingsFolderPicker":
+                    SettingsFolderPicker(executable, artifactDirectory);
+                    break;
+                case "ActionHighlight":
+                    ActionHighlight(executable, artifactDirectory);
+                    break;
                 default:
                     throw new ArgumentException("Unknown UI scenario: " + name, nameof(name));
             }
+        }
+
+        private static void ActionHighlight(string executable, string artifacts)
+        {
+            const int red = 0xc42b1c;
+            string folder = Directory.CreateDirectory(Path.Combine(artifacts, "action-highlight")).FullName;
+            File.WriteAllText(Path.Combine(folder, "highlight-fixture.txt"), "Action highlight fixture");
+            const string layout = ",\"context_layouts\":{\"altove_selection\":["
+                + "{\"key\":{\"altove\":\"menu:copy\"},\"visible\":true},"
+                + "{\"key\":{\"altove\":\"menu:delete\"},\"visible\":true}]}";
+            string settings = DraculaSettings.Insert(DraculaSettings.Length - 1, layout);
+            using var desktop = new PrivateDesktop(executable, folder, artifacts, settings);
+            IntPtr owner = desktop.WaitForWindow("action-highlight");
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            WaitForWatchedListing(desktop);
+
+            Region Button(int x, int y) => new Region(x - scale.Pixels(10), y - scale.Pixels(9),
+                scale.Pixels(20), scale.Pixels(18));
+            int titleY = scale.Pixels(TabCenterY);
+            int closeX = client.Width - scale.Pixels(CaptionButtonWidth / 2);
+            int minimizeX = client.Width - scale.Pixels(CaptionButtonWidth * 5 / 2);
+            var close = Button(closeX, titleY);
+            var minimize = Button(minimizeX, titleY);
+            desktop.MovePointer(owner, closeX, titleY);
+            WaitForFrame(owner, artifacts, "red-window-close", frame =>
+                close.Count(frame, red, 5) > close.Area / 2
+                    && close.Count(frame, DraculaInk, 24) >= 4
+                    ? null : "The window close button did not show its red highlight and glyph.");
+            desktop.MovePointer(owner, minimizeX, titleY);
+            WaitForFrame(owner, artifacts, "neutral-minimize", frame =>
+                close.Count(frame, red, 5) == 0 && minimize.Count(frame, red, 5) == 0
+                    ? null : "Hovering minimize was treated as a close action.");
+
+            int deleteX = scale.Pixels(194);
+            int toolbarY = scale.Pixels(111);
+            var delete = Button(deleteX, toolbarY);
+            var firstRow = new Region(scale.Pixels(30), scale.Pixels(170), scale.Pixels(155), scale.Pixels(10));
+            desktop.Click(owner, scale.Pixels(96), scale.Pixels(175));
+            WaitForFrame(owner, artifacts, "highlight-item-selected", frame =>
+                firstRow.Count(frame, DraculaSelected, 7) > firstRow.Area / 2
+                    ? null : "The fixture was not selected before testing Delete.");
+            desktop.MovePointer(owner, deleteX, toolbarY);
+            WaitForFrame(owner, artifacts, "red-toolbar-delete", frame =>
+                delete.Count(frame, red, 5) > delete.Area / 2
+                    ? null : "Enabled toolbar Delete did not highlight.");
+            desktop.Key(owner, Escape);
+            WaitForFrame(owner, artifacts, "muted-disabled-delete", frame =>
+                delete.Count(frame, red, 5) == 0 && delete.Count(frame, DraculaMuted, 24) >= 4
+                    && firstRow.Count(frame, DraculaSelected, 7) == 0
+                    ? null : "Disabled toolbar Delete did not return to its muted state.");
+
+            desktop.Click(owner, scale.Pixels(96), scale.Pixels(175), right: true);
+            IntPtr menu = WaitForThemedMenu(desktop, owner);
+            var first = new Region(scale.Pixels(118), scale.Pixels(10), scale.Pixels(60), scale.Pixels(15));
+            var second = new Region(scale.Pixels(118), scale.Pixels(37), scale.Pixels(60), scale.Pixels(15));
+            desktop.Key(owner, 0x24); // Home selects Copy.
+            WaitForFrame(menu, artifacts, "neutral-menu-copy", frame =>
+                first.Count(frame, DraculaSelected, 7) > first.Area / 2 && first.Count(frame, red, 5) == 0
+                    ? null : "The Copy item did not keep the regular keyboard focus highlight.");
+            desktop.Key(owner, 0x28); // Down selects Delete.
+            WaitForFrame(menu, artifacts, "red-menu-delete-focus", frame =>
+                second.Count(frame, red, 5) > second.Area / 2
+                    ? null : "Keyboard focus on the Delete menu item was not red.");
+            desktop.Key(owner, Escape);
+            WaitForState(() => desktop.ThemedMenus(owner).Count == 0, "Escape did not dismiss the menu.");
+            RequireCleanExit(desktop);
         }
 
         private static void MenuKeyboard(string executable, string artifacts)
@@ -345,6 +421,105 @@ namespace Altove.UiTests
             RequireCleanExit(narrow);
         }
 
+        private static void BlankClick(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "blank-click")).FullName;
+            string child = Directory.CreateDirectory(Path.Combine(root, "candidate-folder")).FullName;
+            File.WriteAllText(Path.Combine(root, "find-target.txt"), "Blank click fixture");
+            using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
+            IntPtr owner = desktop.WaitForWindow("blank-click");
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            WaitForWatchedListing(desktop);
+
+            var selection = new Region(scale.Pixels(315), scale.Pixels(168), scale.Pixels(42), scale.Pixels(12));
+            bool Selected(VisualFrame frame) => selection.Count(frame, DraculaSelected, 8) > selection.Area / 2;
+            void ClickListSpace() => desktop.Click(owner, scale.Pixels(270), scale.Pixels(395));
+
+            desktop.Click(owner, scale.Pixels(220), scale.Pixels(174));
+            WaitForFrame(owner, artifacts, "blank-before-selection", frame => Selected(frame) ? null : "The file row was not selected.");
+            ClickListSpace();
+            WaitForFrame(owner, artifacts, "blank-after-selection", frame => !Selected(frame) ? null : "The blank list click left a row selected.");
+
+            desktop.Click(owner, scale.Pixels(220), scale.Pixels(174));
+            desktop.Key(owner, 0x71); // F2
+            var renameInput = new Region(scale.Pixels(130), scale.Pixels(132), scale.Pixels(270), scale.Pixels(24));
+            WaitForFrame(owner, artifacts, "blank-rename-start", frame =>
+                renameInput.Count(frame, DraculaSelected, 5) > scale.Pixels(60) ? null : "The rename field did not select its initial value.");
+            desktop.TypeText(owner, "unsaved-rename");
+            ClickListSpace();
+            WaitForFrame(owner, artifacts, "blank-rename-canceled", frame =>
+                !Selected(frame) && renameInput.Count(frame, DraculaSelected, 5) == 0 ? null : "Blank click did not close the rename editor.");
+            if (!Directory.Exists(child) || Directory.Exists(Path.Combine(root, "unsaved-rename")))
+                throw new InvalidOperationException("Blank click applied an unconfirmed rename.");
+
+            var address = new Region(scale.Pixels(151), scale.Pixels(55), scale.Pixels(400), scale.Pixels(28));
+            var suggestion = new Region(scale.Pixels(410), scale.Pixels(87), scale.Pixels(270), scale.Pixels(7));
+            VisualFrame breadcrumbs = WaitForFrame(owner, artifacts, "blank-breadcrumbs", _ => null);
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x4c); // Ctrl+L
+            desktop.TypeText(owner, "candidate");
+            WaitForFrame(owner, artifacts, "blank-address-draft", frame =>
+                suggestion.Count(frame, DraculaBorder, 12) > scale.Pixels(100) ? null : "The draft did not produce an address suggestion.");
+            ClickListSpace();
+            WaitForFrame(owner, artifacts, "blank-address-canceled", frame =>
+                suggestion.Count(frame, DraculaBorder, 12) < scale.Pixels(20)
+                && address.CountDifferent(breadcrumbs, frame, 8) < scale.Pixels(10)
+                    ? null : "Blank click did not restore the breadcrumbs and hide address suggestions.");
+
+            var query = new Region(client.Width - scale.Pixels(203), scale.Pixels(54), scale.Pixels(145), scale.Pixels(30));
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x46); // Ctrl+F
+            desktop.TypeText(owner, "find-target");
+            WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf search_results [\d.]+ 1"),
+                "The focused search did not find its fixture.");
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x41); // Ctrl+A
+            VisualFrame selectedQuery = WaitForFrame(owner, artifacts, "blank-search-focused", frame =>
+                query.Count(frame, DraculaSelected, 5) > scale.Pixels(45) ? null : "The search text was not selected.");
+            desktop.Click(owner, scale.Pixels(260), client.Height - scale.Pixels(15));
+            WaitForFrame(owner, artifacts, "blank-search-unfocused", frame =>
+                query.Count(frame, DraculaSelected, 5) == 0 && query.Count(frame, DraculaAccent, 5) == 0
+                    ? null : "The status bar blank click left search focused.");
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
+            WaitForFrame(owner, artifacts, "blank-search-unchanged", frame =>
+                query.CountDifferent(selectedQuery, frame, 8) < scale.Pixels(10) ? null : "Defocus changed the active search query.");
+            desktop.TypeText(owner, "no-matching-file-name-847");
+            WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf search_results [\d.]+ 0"),
+                "The search did not reach an empty file list.");
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x41);
+            WaitForFrame(owner, artifacts, "blank-empty-search-focused", frame =>
+                query.Count(frame, DraculaSelected, 5) > scale.Pixels(45) ? null : "The empty search text was not selected.");
+            ClickListSpace();
+            WaitForFrame(owner, artifacts, "blank-empty-search-unfocused", frame =>
+                query.Count(frame, DraculaSelected, 5) == 0 ? null : "Clicking the empty list left search focused.");
+
+            desktop.Click(owner, client.Width - scale.Pixels(28), scale.Pixels(108));
+            int left = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(840)) / 2);
+            int top = scale.Pixels(TabRowHeight) + Math.Max(scale.Pixels(16), (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
+            var settingsTitle = new Region(left + scale.Pixels(10), top + scale.Pixels(8), scale.Pixels(62), scale.Pixels(32));
+            var settingsQuery = new Region(left + scale.Pixels(75), top + scale.Pixels(12), scale.Pixels(370), scale.Pixels(26));
+            WaitForFrame(owner, artifacts, "blank-settings-open", frame =>
+                settingsTitle.Count(frame, DraculaInk, 25) > 10 ? null : "Settings did not open.");
+            desktop.TypeText(owner, "no-matching-settings-847");
+            desktop.Key(owner, 0x24); // Home is queued after the text messages.
+            var settingsCaretStart = new Region(left + scale.Pixels(99), top + scale.Pixels(18), scale.Pixels(9), scale.Pixels(22));
+            WaitForFrame(owner, artifacts, "blank-settings-typed", frame =>
+                settingsQuery.Count(frame, DraculaInk, 24) > scale.Pixels(80)
+                && settingsCaretStart.Count(frame, DraculaAccent, 10) > scale.Pixels(8)
+                    ? null : "The settings query and caret did not reach the ready state.");
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x41);
+            VisualFrame settingsFocused = WaitForFrame(owner, artifacts, "blank-settings-focused", frame =>
+                settingsQuery.Count(frame, DraculaSelected, 5) > scale.Pixels(45) ? null : "The settings query was not selected.");
+            desktop.Click(owner, left + scale.Pixels(34), top + scale.Pixels(520));
+            WaitForFrame(owner, artifacts, "blank-settings-unfocused", frame =>
+                settingsQuery.Count(frame, DraculaSelected, 5) < scale.Pixels(20) && settingsQuery.Count(frame, DraculaAccent, 5) == 0
+                && settingsTitle.Count(frame, DraculaInk, 25) > 10
+                    ? null : "Settings blank click did not remove focus without closing the panel.");
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
+            WaitForFrame(owner, artifacts, "blank-settings-unchanged", frame =>
+                settingsQuery.CountDifferent(settingsFocused, frame, 8) < scale.Pixels(10)
+                    ? null : "Blank click removed the settings search value.");
+            RequireCleanExit(desktop);
+        }
+
         private static void MarqueeSelection(string executable, string artifacts)
         {
             string root = Directory.CreateDirectory(Path.Combine(artifacts, "marquee-folder")).FullName;
@@ -393,6 +568,104 @@ namespace Altove.UiTests
                         leadingName.Count(frame, DraculaInk, 25) < listScale.Pixels(8)
                             ? null : "Holding the rectangle near the lower edge did not move the list."));
             RequireCleanExit(large);
+        }
+
+        private static void SettingsFolderPicker(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "picker-root")).FullName;
+            string folder = Directory.CreateDirectory(Path.Combine(root, "01-picker-child-文書")).FullName;
+            string file = Path.Combine(root, "02-picker-rejected.txt");
+            File.WriteAllText(file, "Folder picker fixture");
+            string settings = DraculaSettings[..^1] + ",\"quick_access\":{\"entries\":[],\"next_id\":1}}";
+            using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
+            IntPtr owner = desktop.WaitForWindow("picker-root");
+            WaitForWatchedListing(desktop);
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            int left = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(840)) / 2);
+            int top = scale.Pixels(TabRowHeight) + Math.Max(scale.Pixels(16),
+                (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
+            int pickerLeft = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(620)) / 2);
+            int pickerTop = Math.Max(scale.Pixels(16), (client.Height - scale.Pixels(440)) / 2);
+            int pickerRight = client.Width - pickerLeft;
+            int pickerBottom = client.Height - pickerTop;
+            int addX = pickerRight - scale.Pixels(91);
+            int addY = pickerBottom - scale.Pixels(31);
+            var header = new Region(pickerLeft + scale.Pixels(17), pickerTop + scale.Pixels(13),
+                scale.Pixels(230), scale.Pixels(30));
+            var edge = new Region(pickerLeft, pickerTop + scale.Pixels(42), scale.Pixels(2), scale.Pixels(65));
+            var addBorder = new Region(addX - scale.Pixels(35), addY - scale.Pixels(16),
+                scale.Pixels(70), scale.Pixels(32));
+            var message = new Region(pickerLeft + scale.Pixels(17), addY - scale.Pixels(17),
+                scale.Pixels(180), scale.Pixels(34));
+            bool Picker(VisualFrame frame) => header.Count(frame, DraculaInk, 25) > scale.Pixels(70)
+                && edge.Count(frame, DraculaBorder, 12) > scale.Pixels(45);
+            bool AddEnabled(VisualFrame frame) => addBorder.Count(frame, DraculaAccent, 12) > scale.Pixels(25);
+
+            desktop.Click(owner, client.Width - scale.Pixels(28), scale.Pixels(108));
+            WaitForFrame(owner, artifacts, "picker-settings-before", frame =>
+                new Region(left + scale.Pixels(10), top + scale.Pixels(8), scale.Pixels(62), scale.Pixels(32))
+                    .Count(frame, DraculaInk, 25) > 10 ? null : "Settings did not open.");
+            desktop.TypeText(owner, "クイックアクセス ショートカット");
+            var launcher = new Region(left + scale.Pixels(170), top + scale.Pixels(96),
+                scale.Pixels(127), scale.Pixels(34));
+            VisualFrame ready = WaitForFrame(owner, artifacts, "picker-launcher", frame =>
+                launcher.FindFirstRow(frame, DraculaInk) >= 0 ? null : "The folder picker launcher was not drawn.");
+            desktop.Click(owner, left + scale.Pixels(228), launcher.FindFirstRow(ready, DraculaInk) + scale.Pixels(4));
+            WaitForFrame(owner, artifacts, "picker-open", frame => Picker(frame) && AddEnabled(frame)
+                ? null : "The app-owned picker did not open at the current folder.");
+            int firstRowY = pickerTop + scale.Pixels(99);
+            var firstRow = new Region(pickerLeft + scale.Pixels(43), firstRowY,
+                scale.Pixels(180), scale.Pixels(24));
+            var secondRow = new Region(pickerLeft + scale.Pixels(43), firstRowY + scale.Pixels(29),
+                scale.Pixels(180), scale.Pixels(24));
+            WaitForFrame(owner, artifacts, "picker-directories-only", frame =>
+                firstRow.Count(frame, DraculaInk, 25) > scale.Pixels(32)
+                && secondRow.Count(frame, DraculaInk, 25) < scale.Pixels(10)
+                    ? null : "The picker did not show exactly the fixture directory.");
+
+            desktop.TypeText(owner, file);
+            desktop.Key(owner, 0x0d);
+            WaitForFrame(owner, artifacts, "picker-reject-file", frame =>
+                Picker(frame) && !AddEnabled(frame) && message.Count(frame, DraculaMuted, 25) > scale.Pixels(35)
+                    ? null : "A typed file did not show an inline error and disable Add.");
+            if (ReadPinned(desktop.PreferencesPath, file, null) != 0)
+                throw new InvalidOperationException("A file was added to Quick Access.");
+            desktop.Key(owner, Escape);
+            WaitForFrame(owner, artifacts, "picker-cancelled", frame => !Picker(frame)
+                && launcher.FindFirstRow(frame, DraculaInk) >= 0
+                    ? null : "Escape did not return to the settings launcher.");
+            desktop.Key(owner, 0x0d); // Focus returned to the launcher.
+            WaitForFrame(owner, artifacts, "picker-reopened", frame => Picker(frame) && AddEnabled(frame)
+                ? null : "The restored launcher could not be activated with Enter.");
+
+            desktop.Click(owner, pickerLeft + scale.Pixels(105), firstRowY + scale.Pixels(10));
+            desktop.Key(owner, 0x0d); // The selected directory opens inside the picker.
+            WaitForFrame(owner, artifacts, "picker-child-open", frame => Picker(frame) && AddEnabled(frame)
+                && firstRow.Count(frame, DraculaInk, 25) < scale.Pixels(10)
+                    ? null : "Enter on the folder row did not open the empty child directory.");
+            desktop.Click(owner, addX, addY);
+            WaitForState(() => ReadPinned(desktop.PreferencesPath, folder, null) == 1,
+                "Choosing the folder did not persist it in Quick Access.");
+            WaitForFrame(owner, artifacts, "picker-added", frame => !Picker(frame)
+                ? null : "Adding the folder did not return to settings.");
+
+            desktop.Key(owner, 0x0d);
+            WaitForFrame(owner, artifacts, "picker-duplicate-open", frame => Picker(frame) && AddEnabled(frame)
+                ? null : "The picker did not reopen after adding a folder.");
+            desktop.TypeText(owner, folder);
+            desktop.Key(owner, 0x0d);
+            WaitForFrame(owner, artifacts, "picker-duplicate-ready", frame => Picker(frame) && AddEnabled(frame)
+                && firstRow.Count(frame, DraculaInk, 25) < scale.Pixels(10)
+                    ? null : "A manually entered folder path did not become selectable.");
+            desktop.Click(owner, addX, addY);
+            WaitForFrame(owner, artifacts, "picker-duplicate", frame => Picker(frame)
+                && message.Count(frame, DraculaMuted, 25) > scale.Pixels(35)
+                    ? null : "A duplicate folder did not produce an inline message.");
+            if (ReadPinned(desktop.PreferencesPath, folder, null) != 1)
+                throw new InvalidOperationException("The duplicate folder was persisted.");
+            desktop.Key(owner, Escape);
+            RequireCleanExit(desktop);
         }
 
         private static void MenuEditing(string executable, string artifacts)

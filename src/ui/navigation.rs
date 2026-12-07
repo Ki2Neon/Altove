@@ -8,8 +8,8 @@ use std::{
 
 use gpui::{
     AnyElement, Bounds, Context, Div, ElementId, Entity, ExternalPaths, MouseButton,
-    MouseDownEvent, PathPromptOptions, Pixels, Point, Render, RenderImage, Stateful, Window, div,
-    img, point, prelude::*, px, size,
+    MouseDownEvent, Pixels, Point, Render, RenderImage, Stateful, Window, div, img, point,
+    prelude::*, px, size,
 };
 
 use crate::{
@@ -20,11 +20,11 @@ use crate::{
 };
 
 use super::{
-    Explorer, Item, Location, TabDrag,
-    icons::{Icon, icon},
+    Explorer, Item, Location, TabDrag, action_style,
+    icons::{Icon, action_icon, icon},
     scrolling::{WheelState, scrollbars},
     tab_drop,
-    views::FileDrag,
+    views::{FileDrag, workspace_blank},
     window_chrome,
 };
 
@@ -348,31 +348,6 @@ impl Explorer {
         .detach();
     }
 
-    fn pick_navigation_folder(&self, window: &Window, cx: &mut Context<Self>) {
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("クイックアクセスに追加するフォルダー".into()),
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = prompt.await;
-            let _ = view.update_in(cx, |this, _, cx| match result {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.first() {
-                        this.add_quick_access(path, cx);
-                    }
-                }
-                Ok(Err(error)) => {
-                    this.status = Some(format!("フォルダー選択に失敗 · {error}"));
-                    cx.notify();
-                }
-                _ => {}
-            });
-        })
-        .detach();
-    }
-
     fn save_navigation_group(&mut self, cx: &mut Context<Self>) {
         let label = self.navigation.name.read(cx).value().trim().to_owned();
         if label.is_empty() {
@@ -440,8 +415,10 @@ impl Explorer {
                     .gap_1()
                     .child(
                         nav_action("quick-add-folder", "フォルダーを追加", Icon::FolderAdd)
+                            .track_focus(&self.folder_picker.launcher)
+                            .focus(|button| button.bg(color(Role::Hover)))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_navigation_folder(window, cx)
+                                this.open_folder_picker(window, cx)
                             })),
                     )
                     .child(
@@ -524,9 +501,10 @@ impl Explorer {
                     )
                 })
                 .child(
-                    nav_action(("quick-remove", id as usize), "削除", Icon::Close).on_click(
-                        cx.listener(move |this, _, _, cx| this.remove_navigation_item(id, cx)),
-                    ),
+                    styled_nav_action(("quick-remove", id as usize), "削除", Icon::Close, true)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.remove_navigation_item(id, cx)),
+                        ),
                 )
                 .on_drag(ShortcutDrag(id), move |_, _, _, app| {
                     app.new(|_| NavigationLabel(drag_label.clone()))
@@ -658,7 +636,7 @@ impl Explorer {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(panel)
+            .child(panel.child(workspace_blank("sidebar-empty", cx).min_h_0().flex_1()))
             .child(scrollbars(Some(self.sidebar_scroll.clone()), None))
     }
 
@@ -879,6 +857,15 @@ fn nav_row(
 }
 
 fn nav_action(id: impl Into<ElementId>, title: &'static str, symbol: Icon) -> Stateful<Div> {
+    styled_nav_action(id, title, symbol, false)
+}
+
+fn styled_nav_action(
+    id: impl Into<ElementId>,
+    title: &'static str,
+    symbol: Icon,
+    red: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -889,8 +876,17 @@ fn nav_action(id: impl Into<ElementId>, title: &'static str, symbol: Icon) -> St
         .rounded_md()
         .cursor_pointer()
         .tab_index(0)
-        .hover(|row| row.bg(color(Role::Hover)))
-        .child(icon(symbol, px(16.), color(Role::Ink)))
+        .text_color(color(Role::Ink))
+        .when(red, |row| {
+            action_style::highlight(row).child(action_icon(symbol, px(16.)))
+        })
+        .when(!red, |row| {
+            row.hover(|row| row.bg(color(Role::Hover))).child(icon(
+                symbol,
+                px(16.),
+                color(Role::Ink),
+            ))
+        })
         .when(title != "クイックアクセスを編集", |row| {
             row.child(title)
         })

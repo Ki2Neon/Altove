@@ -20,12 +20,12 @@ use crate::presentation::{AssetTarget, Event, IconImage, ItemDetails, Preview, R
 use crate::theme::{self, Role, color};
 
 use super::controls::column_label;
-use super::icons::{Icon, icon};
+use super::icons::{Icon, action_icon, icon};
 use super::layout::{LabelTooltip, Splitter, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, font_family};
 use super::marquee::FileLayout;
 use super::{
-    Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TabDrag, model::ItemId,
-    window_chrome,
+    Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TabDrag, action_style,
+    model::ItemId, window_chrome,
 };
 
 const ASSET_LIMIT: usize = 16 * 1024 * 1024;
@@ -560,12 +560,13 @@ impl Explorer {
         enabled: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let red = action_style::for_command(command);
         let control = TOOLBAR_COMMANDS
             .iter()
             .find(|(candidate, _, _, _)| *candidate == command)
             .map_or_else(
-                || button(label, label, enabled),
-                |&(_, key, _, symbol)| self.toolbar_button(key, label, symbol, enabled),
+                || button_frame(label, enabled, red, false).child(label),
+                |&(_, key, _, symbol)| self.toolbar_button(key, label, symbol, enabled, red),
             );
         control.on_click(cx.listener(move |this, _, window, cx| {
             if enabled {
@@ -689,11 +690,15 @@ impl Explorer {
                                         this.switch_to(index, window, cx)
                                     })),
                             )
-                            .child(icon_button(("tab-close", id), Icon::Close, true).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.close_tab(index, window, cx)
-                                }),
-                            ))
+                            .child(
+                                button_frame(("tab-close", id), true, true, false)
+                                    .flex()
+                                    .items_center()
+                                    .child(action_icon(Icon::Close, px(16.)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.close_tab(index, window, cx)
+                                    })),
+                            )
                     })),
             )
             .child(
@@ -749,22 +754,30 @@ impl Explorer {
                     .w(CAPTION_BUTTONS_WIDTH)
                     .children(
                         [
-                            (WindowControlArea::Min, Icon::Remove),
-                            (WindowControlArea::Max, maximize_icon),
-                            (WindowControlArea::Close, Icon::Close),
+                            ("caption-minimize", WindowControlArea::Min, Icon::Remove),
+                            ("caption-maximize", WindowControlArea::Max, maximize_icon),
+                            ("caption-close", WindowControlArea::Close, Icon::Close),
                         ]
-                        .map(|(area, symbol)| {
+                        .map(|(id, area, symbol)| {
+                            let close = area == WindowControlArea::Close;
                             div()
+                                .id(id)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .w(px(CAPTION_BUTTON_WIDTH))
                                 .h(TAB_HEIGHT)
                                 .when(!native_chrome, |button| button.window_control_area(area))
-                                .when(window.is_window_hovered(), |button| {
+                                .when(close, |button| {
+                                    action_style::highlight(button.text_color(caption_ink))
+                                        .child(action_icon(symbol, px(16.)))
+                                })
+                                .when(!close && window.is_window_hovered(), |button| {
                                     button.hover(|style| style.bg(color(Role::Hover)))
                                 })
-                                .child(icon(symbol, px(16.), caption_ink))
+                                .when(!close, |button| {
+                                    button.child(icon(symbol, px(16.), caption_ink))
+                                })
                         }),
                     ),
             )
@@ -832,7 +845,7 @@ impl Explorer {
                         .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
                 )
                 .child(
-                    self.toolbar_button("edit-address", "パス", Icon::Edit, true)
+                    self.toolbar_button("edit-address", "パス", Icon::Edit, true, false)
                         .flex_shrink_0()
                         .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
                 )
@@ -894,7 +907,7 @@ impl Explorer {
             )
             .when(tab.path().is_some(), |row| {
                 row.child(
-                    self.toolbar_button("recursive-search", "配下", Icon::Search, true)
+                    self.toolbar_button("recursive-search", "配下", Icon::Search, true, false)
                         .when(tab.recursive, |row| {
                             row.child(icon(Icon::Check, px(14.), color(Role::Accent)))
                         })
@@ -980,6 +993,8 @@ impl Explorer {
             && tab.pending.is_none()
             && available;
         let one = tab.selected.len() == 1 && files;
+        let mut empty = workspace_blank("toolbar-empty", cx).flex_1().min_w_0();
+        empty.style().align_self = Some(gpui::AlignSelf::Stretch);
         let operations = div()
             .id("command-bar-operations")
             .flex()
@@ -1030,7 +1045,8 @@ impl Explorer {
             })
             .child(self.menu_button("view", MenuAction::View, cx))
             .child(self.menu_button("sort", MenuAction::Sort, cx))
-            .child(self.menu_button("group", MenuAction::Group, cx));
+            .child(self.menu_button("group", MenuAction::Group, cx))
+            .child(empty);
         let right_controls = [
             Command::ToggleDetailsPane,
             Command::TogglePreviewPane,
@@ -1155,7 +1171,7 @@ impl Explorer {
                                     }
                                 }))
                         };
-                        button_frame(("column", kind as usize), true)
+                        button_frame(("column", kind as usize), true, false, false)
                             .relative()
                             .flex()
                             .items_center()
@@ -1577,7 +1593,7 @@ impl Explorer {
             })
             .when(empty, |region| {
                 region.child(
-                    div()
+                    workspace_blank("files-empty", cx)
                         .flex_1()
                         .flex()
                         .items_center()
@@ -1813,6 +1829,8 @@ impl Explorer {
                 div()
                     .id("detail-content")
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .overflow_y_scroll()
                     .track_scroll(&details_scroll)
                     .when(preview, |rows| {
@@ -1825,7 +1843,8 @@ impl Explorer {
                     .when(self.layout.info.icons_only, |rows| {
                         rows.child(icon(Icon::Description, px(16.), color(Role::Muted)))
                     })
-                    .when(!self.layout.info.icons_only, |rows| rows.child(detail)),
+                    .when(!self.layout.info.icons_only, |rows| rows.child(detail))
+                    .child(workspace_blank("details-empty", cx).min_h_0().flex_1()),
             );
         }
         pane = pane.when(details && preview, |pane| {
@@ -1908,13 +1927,18 @@ impl Explorer {
                     .text_xs()
                     .text_color(color(Role::Muted))
                     .child(err.clone()),
-                None => scroll.p_2().text_xs().text_color(color(Role::Muted)).child(
-                    if self.panes.preview_token.is_some() {
+                None => scroll
+                    .flex()
+                    .flex_col()
+                    .p_2()
+                    .text_xs()
+                    .text_color(color(Role::Muted))
+                    .child(if self.panes.preview_token.is_some() {
                         "プレビューを読み込み中…"
                     } else {
                         "プレビュー"
-                    },
-                ),
+                    })
+                    .child(workspace_blank("preview-empty", cx).min_h_0().flex_1()),
             });
         }
         pane
@@ -2067,7 +2091,7 @@ impl Render for Explorer {
                     }),
             )
             .child(
-                div()
+                workspace_blank("status-bar", cx)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -2089,7 +2113,20 @@ impl Render for Explorer {
             .when(self.modal_settings, |root| {
                 root.child(self.settings_panel(TAB_ROW_HEIGHT, cx))
             })
+            .when(self.folder_picker.is_open(), |root| {
+                root.child(self.render_folder_picker(cx))
+            })
     }
+}
+
+pub(super) fn workspace_blank(id: &'static str, cx: &Context<Explorer>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+            if super::marquee::blank_click(event, window) {
+                this.clear_workspace_click(window, cx);
+            }
+        }))
 }
 
 const DETAILS_GUTTER: f32 = 8.;
@@ -2295,25 +2332,40 @@ fn button(
     label: impl Into<gpui::SharedString>,
     enabled: bool,
 ) -> Stateful<Div> {
-    button_frame(id, enabled).child(label.into())
+    button_frame(id, enabled, false, false).child(label.into())
 }
 
-fn button_frame(id: impl Into<gpui::ElementId>, enabled: bool) -> Stateful<Div> {
+fn button_frame(
+    id: impl Into<gpui::ElementId>,
+    enabled: bool,
+    red: bool,
+    pressed: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .px_2()
         .py_1()
         .rounded_md()
-        .text_color(color(if enabled { Role::Ink } else { Role::Muted }))
+        .text_color(color(if pressed {
+            Role::SelectionText
+        } else if enabled {
+            Role::Ink
+        } else {
+            Role::Muted
+        }))
+        .when(pressed, |style| style.bg(color(Role::Selected)))
         .when(enabled, |style| {
             style
                 .cursor_pointer()
-                .hover(|style| style.bg(color(Role::Hover)))
+                .when(red, action_style::highlight)
+                .when(!red && !pressed, |style| {
+                    style.hover(|style| style.bg(color(Role::Hover)))
+                })
         })
 }
 
 fn icon_button(id: impl Into<gpui::ElementId>, symbol: Icon, enabled: bool) -> Stateful<Div> {
-    button_frame(id, enabled)
+    button_frame(id, enabled, false, false)
         .flex()
         .items_center()
         .gap_1()
@@ -2331,6 +2383,7 @@ impl Explorer {
         label: &'static str,
         symbol: Icon,
         enabled: bool,
+        red: bool,
     ) -> Stateful<Div> {
         let mode = self.toolbar_mode(key);
         let pressed = match key {
@@ -2345,20 +2398,19 @@ impl Explorer {
         } else {
             Role::Muted
         });
-        button_frame(key, enabled)
+        button_frame(key, enabled, red, pressed)
             .flex()
             .items_center()
             .gap_1()
             .flex_shrink_0()
             .whitespace_nowrap()
-            .when(pressed, |row| {
-                row.bg(color(Role::Selected))
-                    .text_color(foreground)
-                    .hover(|style| style.bg(color(Role::Selected)))
-            })
             .when(mode == DisplayMode::Hidden, |row| row.hidden())
             .when(mode.icons(), |row| {
-                row.child(icon(symbol, px(16.), foreground))
+                if red {
+                    row.child(action_icon(symbol, px(16.)))
+                } else {
+                    row.child(icon(symbol, px(16.), foreground))
+                }
             })
             .when(mode.label(), |row| row.child(label))
             .when(mode == DisplayMode::IconOnly, |row| {
@@ -2373,7 +2425,7 @@ impl Explorer {
         cx: &Context<Explorer>,
     ) -> Stateful<Div> {
         let &(_, label, symbol) = TOOLBAR_EXTRA.iter().find(|item| item.0 == key).unwrap();
-        self.toolbar_button(key, label, symbol, true)
+        self.toolbar_button(key, label, symbol, true, false)
             .child(icon(Icon::ExpandMore, px(14.), color(Role::Ink)))
             .on_mouse_down(
                 MouseButton::Left,

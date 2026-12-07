@@ -1,5 +1,7 @@
+mod action_style;
 mod address;
 mod controls;
+mod folder_picker;
 pub(crate) mod icons;
 mod layout;
 mod marquee;
@@ -522,6 +524,7 @@ pub struct Explorer {
     editor: Option<NameEdit>,
     list_focus: FocusHandle,
     settings_panel: SettingsPanel,
+    folder_picker: folder_picker::FolderPicker,
     menu_editor: MenuEditor,
     browser: Browser,
     search: Search,
@@ -569,6 +572,7 @@ impl Explorer {
         let query = cx.new(|cx| Input::new("フォルダー内を検索", cx));
         let name = cx.new(|cx| Input::new("名前", cx));
         let settings_panel = SettingsPanel::new(window, cx);
+        let folder_picker = folder_picker::FolderPicker::new(window, cx);
         let navigation = NavigationPanel::new(window, cx);
 
         cx.subscribe_in(&address, window, Self::address_event)
@@ -638,6 +642,7 @@ impl Explorer {
             editor: None,
             list_focus: cx.focus_handle(),
             settings_panel,
+            folder_picker,
             menu_editor: MenuEditor::default(),
             browser,
             search,
@@ -727,6 +732,22 @@ impl Explorer {
     fn sync_query(&self, cx: &mut Context<Self>) {
         let text = self.current().query.clone();
         self.query.update(cx, |input, cx| input.set(text, cx));
+    }
+
+    fn clear_workspace_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_settings || self.popup.is_some() || self.folder_picker.is_open() {
+            return;
+        }
+        if std::mem::take(&mut self.address_edit) {
+            self.completion.invalidate();
+            self.completion.filled = None;
+            self.sync_address(cx);
+        }
+        self.editor = None;
+        self.current_mut().clear_selection();
+        self.reset_selection_panes(cx);
+        window.focus(&self.list_focus);
+        cx.notify();
     }
 
     fn sync_caption(&mut self, window: &mut Window) {
@@ -909,6 +930,10 @@ impl Explorer {
             | browser::Event::Failed { key, .. } => *key,
             browser::Event::Changed { .. } => unreachable!(),
         };
+        if key.view == folder_picker::VIEW_ID {
+            self.folder_picker_event(event, key, cx);
+            return;
+        }
         let Some(index) = self.find_tab(key.view) else {
             return;
         };
@@ -2127,6 +2152,9 @@ impl Explorer {
     }
 
     fn dispatch(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_picker.is_open() {
+            return;
+        }
         if command == Command::ClearSelection
             && (self.cancel_marquee(window, cx) || self.cancel_tab_drag(window, cx))
         {

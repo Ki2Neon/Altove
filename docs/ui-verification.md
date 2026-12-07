@@ -44,6 +44,9 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `DescendantAddress` は配下の候補、監視による再読込後の候補の復元、ファイル候補から親フォルダーへの移動を検証する。
 - `PaneToolbar` は狭幅でもツールバーの右端から詳細・プレビューを独立して切り替え、設定を開けることを検証する。
 - `IconLabels` はアイコン表示4サイズで、日本語や長い名称がアイコンと同時に表示されることを検証する。
+- `BlankClick` は空白へのクリックで選択と入力フォーカスを解除し、検索語と結果を維持することを検証する。
+- `SettingsFolderPicker` は「場所と履歴」で開く Altove のダイアログでフォルダーを選び、クイックアクセスに登録する操作を検証する。
+- `ActionHighlight` は閉じる・削除系のボタンの赤い強調と、無効な操作や最小化ボタンの描画を検証する。
 
 ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。このビルドでは、テストランナーが指定した非入力デスクトップ上でのみ最前面チェックを省き、Windows のメニューを実際に描画する。通常の Release の最前面制御は、このケースでは未検証。`-Binary` と `NativeMenu` を併用するなら、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
 

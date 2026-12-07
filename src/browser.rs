@@ -161,6 +161,7 @@ struct Request {
     path: PathBuf,
     cancelled: Arc<AtomicBool>,
     options: ListingOptions,
+    folders_only: bool,
 }
 
 struct SizeWork {
@@ -327,6 +328,20 @@ impl Browser {
     }
 
     pub fn request_ordered(&self, key: RequestKey, path: PathBuf, options: ListingOptions) {
+        self.request_listing(key, path, options, false);
+    }
+
+    pub(crate) fn request_folders(&self, key: RequestKey, path: PathBuf, options: ListingOptions) {
+        self.request_listing(key, path, options, true);
+    }
+
+    fn request_listing(
+        &self,
+        key: RequestKey,
+        path: PathBuf,
+        options: ListingOptions,
+        folders_only: bool,
+    ) {
         let lane = route(&path, self.system_drive);
         let mut state = self.shared.state.lock().unwrap();
         state.cancel(key.view);
@@ -337,6 +352,7 @@ impl Browser {
             path,
             cancelled,
             options,
+            folders_only,
         });
         self.shared.pending.notify_all();
     }
@@ -471,8 +487,9 @@ fn list_directories(shared: Arc<Shared>, lane: Lane, sender: flume::Sender<Event
             path,
             cancelled,
             options,
+            folders_only,
         } = &request;
-        let result = read_entries(path, *options, cancelled, |entries| {
+        let result = read_entries(path, *options, *folders_only, cancelled, |entries| {
             let _ = sender.try_send(Event::Preview {
                 key: *key,
                 path: path.clone(),
@@ -485,7 +502,11 @@ fn list_directories(shared: Arc<Shared>, lane: Lane, sender: flume::Sender<Event
                 let event = Event::Failed {
                     key: *key,
                     path: path.clone(),
-                    message: error.to_string(),
+                    message: if *folders_only {
+                        folder_error(path, &error)
+                    } else {
+                        error.to_string()
+                    },
                 };
                 if !deliver(&sender, event, cancelled) {
                     break;
@@ -504,10 +525,11 @@ fn list_directories(shared: Arc<Shared>, lane: Lane, sender: flume::Sender<Event
         if !deliver(&sender, event, cancelled) {
             break;
         }
-        if entries
-            .iter()
-            .take_while(|entry| entry.kind == EntryKind::Directory)
-            .any(|entry| !entry.metadata.is_reparse_point())
+        if !*folders_only
+            && entries
+                .iter()
+                .take_while(|entry| entry.kind == EntryKind::Directory)
+                .any(|entry| !entry.metadata.is_reparse_point())
         {
             let mut state = shared.state.lock().unwrap();
             if !state.shutdown && !cancelled.load(Ordering::Relaxed) {
@@ -563,6 +585,7 @@ fn measure_folders(shared: Arc<Shared>, lane: Lane, sender: flume::Sender<Event>
             path,
             cancelled,
             options,
+            ..
         } = request;
         if cancelled.load(Ordering::Relaxed) {
             continue;
@@ -674,6 +697,7 @@ struct Listing {
 fn read_entries(
     path: &Path,
     options: ListingOptions,
+    folders_only: bool,
     cancelled: &AtomicBool,
     mut publish_preview: impl FnMut(Vec<Entry>),
 ) -> std::io::Result<Option<Listing>> {
@@ -700,7 +724,9 @@ fn read_entries(
                         Entry::new(item.path(), item.file_name(), EntryKind::Other)
                     }
                 };
-                if options.is_visible(&entry) {
+                if (!folders_only || entry.kind == EntryKind::Directory)
+                    && options.is_visible(&entry)
+                {
                     entries.push(entry);
                 }
             }
@@ -727,6 +753,21 @@ fn read_entries(
     sort_entries(&mut entries, options);
     let warning = first_error.map(|error| format!("Failed to read {error_count} item(s): {error}"));
     Ok(Some(Listing { entries, warning }))
+}
+
+fn folder_error(path: &Path, error: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+
+    if error.kind() == ErrorKind::NotADirectory
+        || fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir())
+    {
+        return "ファイルは選択できません。フォルダーを指定してください".into();
+    }
+    match error.kind() {
+        ErrorKind::NotFound => "フォルダーが見つかりません".into(),
+        ErrorKind::PermissionDenied => "フォルダーへのアクセスが拒否されました".into(),
+        _ => format!("フォルダーを開けません · {error}"),
+    }
 }
 
 fn is_directory(kind: fs::FileType) -> bool {
@@ -1030,14 +1071,21 @@ mod tests {
             let cancelled = AtomicBool::new(false);
             let options = ListingOptions::default();
             let Listing { entries, warning } =
-                read_entries(&root, options, &cancelled, |_| {})?.unwrap();
+                read_entries(&root, options, false, &cancelled, |_| {})?.unwrap();
             assert!(warning.is_none());
             let names: Vec<_> = entries.iter().map(|entry| entry.name.as_os_str()).collect();
             assert_eq!(names, ["folder", "alpha.txt", "zeta.txt"]);
             assert_eq!(entries[0].kind, EntryKind::Directory);
-            assert!(read_entries(&root.join("missing"), options, &cancelled, |_| {}).is_err());
+            let folders = read_entries(&root, options, true, &cancelled, |_| {})?.unwrap();
+            assert_eq!(folders.entries, [entries[0].clone()]);
+            let file = root.join("alpha.txt");
+            let error = fs::read_dir(&file).unwrap_err();
+            assert!(folder_error(&file, &error).starts_with("ファイルは選択できません"));
+            assert!(
+                read_entries(&root.join("missing"), options, false, &cancelled, |_| {}).is_err()
+            );
             cancelled.store(true, Ordering::Relaxed);
-            assert!(read_entries(&root, options, &cancelled, |_| {})?.is_none());
+            assert!(read_entries(&root, options, false, &cancelled, |_| {})?.is_none());
             Ok::<_, std::io::Error>(())
         })();
         fs::remove_file(root.join("zeta.txt")).unwrap();

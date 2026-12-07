@@ -1,8 +1,8 @@
-use std::{ops::RangeInclusive, rc::Rc};
+use std::{cell::Cell, ops::RangeInclusive, rc::Rc};
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, MouseButton, MouseMoveEvent, Pixels, ScrollHandle,
-    Window, deferred, div, point, prelude::*, px,
+    AnyElement, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, MouseButton, MouseMoveEvent,
+    Pixels, ScrollHandle, Stateful, Window, deferred, div, point, prelude::*, px,
 };
 
 use crate::{
@@ -14,8 +14,10 @@ use crate::{
     },
     theme::{self, ColorTheme, Role, Theme, ThemeChoice, ThemeKind, color, scrim},
     ui::{
-        icons::{Icon, icon},
+        action_style,
+        icons::{Icon, action_icon, icon},
         layout::{TOOLBAR_COMMANDS, TOOLBAR_EXTRA, installed_font_families},
+        marquee::blank_click,
         scrolling::{WheelState, scrollbars_with_wheel},
     },
 };
@@ -364,6 +366,7 @@ impl Explorer {
         if show {
             self.focus_settings_search(window, cx);
         } else {
+            self.close_folder_picker();
             self.settings_panel.theme_editor = None;
             self.settings_panel.theme_delete = None;
             self.settings_panel.clear_query(cx);
@@ -411,6 +414,24 @@ impl Explorer {
                 InputEvent::Commit => {}
             }
         }
+    }
+
+    fn clear_settings_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_settings && !self.folder_picker.is_open() {
+            self.reset_item_mode_selection();
+            window.focus(&self.settings_panel.focus);
+            cx.notify();
+        }
+    }
+
+    fn settings_blank(id: &'static str, cx: &Context<Self>) -> Stateful<Div> {
+        div()
+            .id(id)
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if blank_click(event, window) {
+                    this.clear_settings_click(window, cx);
+                }
+            }))
     }
 
     pub(in crate::ui) fn settings_panel(
@@ -513,9 +534,19 @@ impl Explorer {
                         .child("一致する設定がない"),
                 )
             })
-            .children(groups);
+            .children(groups)
+            .child(
+                Self::settings_blank("settings-empty", cx)
+                    .min_h_0()
+                    .flex_1(),
+            );
+        let sheet = Rc::new(Cell::<Option<Bounds<Pixels>>>::new(None));
+        let painted_sheet = sheet.clone();
         deferred(
             div()
+                .on_children_prepainted(move |bounds, _, _| {
+                    painted_sheet.set(bounds.first().copied());
+                })
                 .id("settings-backdrop")
                 .track_focus(&panel.focus)
                 .tab_group()
@@ -530,6 +561,17 @@ impl Explorer {
                     MouseButton::Left,
                     cx.listener(|this, _, _, _| this.finish_item_mode_paint()),
                 )
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if blank_click(event, window)
+                        && let ClickEvent::Mouse(click) = event
+                        && sheet.get().is_some_and(|bounds| {
+                            !bounds.contains(&click.down.position)
+                                && !bounds.contains(&click.up.position)
+                        })
+                    {
+                        this.clear_settings_click(window, cx);
+                    }
+                }))
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
                         "escape" => this.revert_settings_search(window, cx),
@@ -594,27 +636,22 @@ impl Explorer {
                                         .child(div().flex_1().min_w_0().child(panel.query.clone()))
                                         .when(filter.searching(), |row| {
                                             row.child(
-                                                div()
-                                                    .id("clear-settings-search")
-                                                    .tab_index(0)
-                                                    .cursor_pointer()
-                                                    .p_1()
-                                                    .rounded_md()
-                                                    .focus(|row| row.bg(color(Role::Selected)))
-                                                    .hover(|row| row.bg(color(Role::Hover)))
-                                                    .child(icon(
-                                                        Icon::Close,
-                                                        px(18.),
-                                                        color(Role::Ink),
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.reset_item_mode_selection();
-                                                            this.settings_panel.clear_query(cx);
-                                                            this.focus_settings_search(window, cx);
-                                                            cx.notify();
-                                                        },
-                                                    )),
+                                                action_style::highlight(
+                                                    div()
+                                                        .id("clear-settings-search")
+                                                        .tab_index(0)
+                                                        .cursor_pointer()
+                                                        .p_1()
+                                                        .rounded_md()
+                                                        .text_color(color(Role::Ink)),
+                                                )
+                                                .child(action_icon(Icon::Close, px(18.)))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.reset_item_mode_selection();
+                                                    this.settings_panel.clear_query(cx);
+                                                    this.focus_settings_search(window, cx);
+                                                    cx.notify();
+                                                })),
                                             )
                                         }),
                                 )
@@ -643,7 +680,12 @@ impl Explorer {
                                         .bg(color(Role::Panel))
                                         .border_r_1()
                                         .border_color(color(Role::Border))
-                                        .children(categories),
+                                        .children(categories)
+                                        .child(
+                                            Self::settings_blank("settings-category-empty", cx)
+                                                .min_h_0()
+                                                .flex_1(),
+                                        ),
                                 )
                                 .child(
                                     div()

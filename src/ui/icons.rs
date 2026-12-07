@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use gpui::{AssetSource, Pixels, Result, Rgba, SharedString, Styled, Svg, svg};
+use gpui::{AssetSource, Canvas, Pixels, Result, Rgba, SharedString, Styled, Svg, canvas, svg};
 use md_icons::outlined;
 
 macro_rules! icons {
@@ -97,6 +97,24 @@ pub(crate) fn icon(symbol: Icon, size: Pixels, tint: Rgba) -> Svg {
         .size(size)
         .flex_shrink_0()
         .text_color(tint)
+}
+
+pub(super) fn action_icon(symbol: Icon, size: Pixels) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| {
+            // GPUI's Svg takes a fixed tint, but action buttons change their text color live.
+            let _ = window.paint_svg(
+                bounds,
+                symbol.path().into(),
+                Default::default(),
+                window.text_style().color,
+                cx,
+            );
+        },
+    )
+    .size(size)
+    .flex_shrink_0()
 }
 
 pub(crate) struct MaterialAssets;

@@ -25,12 +25,12 @@ use crate::{
         Startup, context_layouts::MenuSurface,
     },
     shell,
-    theme::{Role, ThemeChoice, color},
+    theme::{self, Role, ThemeChoice, color},
 };
 
 use super::{
-    Command, Explorer,
-    icons::{Icon, icon},
+    Command, Explorer, action_style,
+    icons::{Icon, action_icon, icon},
     layout::{LabelTooltip, font_family},
     model::{Item, ItemId, Location},
     owner_hwnd,
@@ -490,6 +490,31 @@ impl Choice {
     fn force_visible(mut self) -> Self {
         self.force_visible = true;
         self
+    }
+
+    fn action_highlight(&self) -> bool {
+        self.enabled
+            && match &self.control {
+                Control::Command(command) => action_style::for_command(*command),
+                Control::Settings(false)
+                | Control::CancelCustomTheme
+                | Control::RequestDeleteTheme(_)
+                | Control::ConfirmDeleteTheme(_)
+                | Control::ResetFolder
+                | Control::ResetViews
+                | Control::ClearRecents
+                | Control::QuickAccessRemove(_)
+                | Control::EmptyBin
+                | Control::CloseTab(_)
+                | Control::CloseOtherTabs(_) => true,
+                Control::ShellChoice(ShellChoice::Action { .. }) => {
+                    matches!(
+                        self.native_key.as_deref(),
+                        Some("delete" | "emptyrecyclebin")
+                    )
+                }
+                _ => false,
+            }
     }
 
     fn glyphs(&self, menu: bool) -> (Option<Icon>, bool) {
@@ -1596,6 +1621,7 @@ impl Explorer {
     fn popup_window_entry(&self, choice: &Choice, focused: bool) -> menu_window::Entry {
         use menu_window::{ActionItem, Entry, EntryKind};
         let mode = self.choice_mode(choice);
+        let red = choice.action_highlight();
         let mut title = choice.title.clone();
         let kind = match &choice.control {
             Control::ShellChoice(ShellChoice::Divider) => EntryKind::Separator,
@@ -1624,6 +1650,7 @@ impl Explorer {
                 bold: *default_item,
                 enabled: choice.enabled,
                 focused,
+                red,
             })),
             control => {
                 let (glyph, check) = choice.glyphs(true);
@@ -1642,6 +1669,7 @@ impl Explorer {
                     bold: false,
                     enabled: choice.enabled,
                     focused,
+                    red,
                 }))
             }
         };
@@ -1664,6 +1692,7 @@ impl Explorer {
             self.choice_mode(&choice)
         };
         let (leading, check_at_end) = choice.glyphs(!self.modal_settings);
+        let red = choice.action_highlight();
         let Choice {
             title,
             control,
@@ -1685,6 +1714,11 @@ impl Explorer {
         let handles_mouse_press = item_mode.is_some();
         let highlighted = marked || focused;
         let submenu = matches!(control, Control::Show(..));
+        let (highlight_fill, highlight_ink) = if red {
+            theme::action_highlight()
+        } else {
+            (color(Role::Selected), color(Role::SelectionText))
+        };
         let foreground = color(if highlighted {
             Role::SelectionText
         } else if enabled {
@@ -1701,22 +1735,30 @@ impl Explorer {
             .min_h(px(if self.modal_settings { 26. } else { 24. }))
             .px_2()
             .rounded_md()
-            .text_color(foreground)
-            .when(highlighted, |row| row.bg(color(Role::Selected)))
+            .text_color(if highlighted {
+                highlight_ink
+            } else {
+                foreground
+            })
+            .when(highlighted, |row| row.bg(highlight_fill))
             .when(enabled, |row| {
                 row.cursor_pointer()
-                    .when(self.modal_settings, |row| {
-                        row.tab_index(0).focus(|row| {
+                    .when(self.modal_settings, |row| row.tab_index(0))
+                    .when(red, action_style::highlight)
+                    .when(self.modal_settings && !red, |row| {
+                        row.focus(|row| {
                             row.bg(color(Role::Selected))
                                 .text_color(color(Role::SelectionText))
                         })
                     })
-                    .hover(move |row| {
-                        row.bg(color(if highlighted {
-                            Role::Selected
-                        } else {
-                            Role::Hover
-                        }))
+                    .when(!red, |row| {
+                        row.hover(move |row| {
+                            row.bg(color(if highlighted {
+                                Role::Selected
+                            } else {
+                                Role::Hover
+                            }))
+                        })
                     })
                     .when_some(item_mode, |row, (item, mode)| {
                         row.on_mouse_down(
@@ -1742,7 +1784,11 @@ impl Explorer {
                             .w(px(16.))
                             .flex_shrink_0()
                             .when_some(leading, |row, glyph| {
-                                row.child(icon(glyph, px(16.), foreground))
+                                if red {
+                                    row.child(action_icon(glyph, px(16.)))
+                                } else {
+                                    row.child(icon(glyph, px(16.), foreground))
+                                }
                             }),
                     )
                 },
@@ -1765,7 +1811,7 @@ impl Explorer {
                 row.child(
                     div()
                         .flex_shrink_0()
-                        .text_color(color(Role::Muted))
+                        .when(!red, |text| text.text_color(color(Role::Muted)))
                         .child(shortcut),
                 )
             })
@@ -1794,6 +1840,7 @@ impl Explorer {
         cx: &Context<Self>,
     ) -> AnyElement {
         let mode = choice.display_mode.unwrap_or(DisplayMode::Both);
+        let red = choice.action_highlight();
         let Choice {
             title,
             control,
@@ -1839,6 +1886,11 @@ impl Explorer {
             ThemedAction::Invoke { .. } => None,
         };
         let show_title = mode.label() || image.is_none();
+        let (highlight_fill, highlight_ink) = if red {
+            theme::action_highlight()
+        } else {
+            (color(Role::Selected), color(Role::SelectionText))
+        };
         let foreground = color(if focused {
             Role::SelectionText
         } else if enabled {
@@ -1854,12 +1906,15 @@ impl Explorer {
             .min_h(px(26.))
             .px_2()
             .rounded_md()
-            .text_color(foreground)
-            .when(focused, |row| row.bg(color(Role::Selected)))
+            .text_color(if focused { highlight_ink } else { foreground })
+            .when(focused, |row| row.bg(highlight_fill))
             .when(enabled, |row| {
                 row.cursor_pointer()
-                    .hover(move |row| {
-                        row.bg(color(if focused { Role::Selected } else { Role::Hover }))
+                    .when(red, action_style::highlight)
+                    .when(!red, |row| {
+                        row.hover(move |row| {
+                            row.bg(color(if focused { Role::Selected } else { Role::Hover }))
+                        })
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
@@ -1892,7 +1947,7 @@ impl Explorer {
                 row.child(
                     div()
                         .flex_shrink_0()
-                        .text_color(color(Role::Muted))
+                        .when(!red, |text| text.text_color(color(Role::Muted)))
                         .child(key),
                 )
             })
@@ -2130,6 +2185,27 @@ fn screen_position(owner: isize, at: Point<Pixels>, window: &Window) -> Option<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_highlight_is_semantic_and_excludes_disabled_controls() {
+        let command = |command| Choice::new("操作", Control::Command(command));
+        assert!(command(Command::Delete).action_highlight());
+        assert!(command(Command::DisconnectNetworkDrive).action_highlight());
+        assert!(Choice::new("閉じる", Control::Settings(false)).action_highlight());
+        assert!(Choice::new("解除", Control::QuickAccessRemove(3)).action_highlight());
+        assert!(
+            !command(Command::Delete)
+                .if_enabled(false)
+                .action_highlight()
+        );
+        assert!(!command(Command::Copy).action_highlight());
+        assert!(!Choice::new("設定", Control::Settings(true)).action_highlight());
+        assert!(
+            !Choice::new("縮小", Control::ColumnWidth(Column::Name, -24))
+                .leading(Icon::Remove)
+                .action_highlight()
+        );
+    }
 
     #[test]
     fn context_menu_rows_use_action_icons_without_hiding_the_checked_state() {
