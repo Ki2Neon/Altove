@@ -21,7 +21,9 @@ use crate::theme::{self, Role, color};
 
 use super::controls::column_label;
 use super::icons::{Icon, action_icon, icon};
-use super::layout::{LabelTooltip, Splitter, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, font_family};
+use super::layout::{
+    LabelTooltip, NESTED_SEARCH, Splitter, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, font_family,
+};
 use super::marquee::FileLayout;
 use super::{
     Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TabDrag, action_style,
@@ -906,8 +908,9 @@ impl Explorer {
                     .when(tab.path().is_some(), |row| row.child(self.query.clone())),
             )
             .when(tab.path().is_some(), |row| {
+                let (key, label, symbol) = NESTED_SEARCH;
                 row.child(
-                    self.toolbar_button("recursive-search", "配下", Icon::Search, true, false)
+                    self.toolbar_button(key, label, symbol, true, false)
                         .when(tab.recursive, |row| {
                             row.child(icon(Icon::Check, px(14.), color(Role::Accent)))
                         })

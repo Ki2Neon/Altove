@@ -126,9 +126,42 @@ namespace Altove.UiTests
                 case "ActionHighlight":
                     ActionHighlight(executable, artifactDirectory);
                     break;
+                case "NestedSearch":
+                    NestedSearch(executable, artifactDirectory);
+                    break;
                 default:
                     throw new ArgumentException("Unknown UI scenario: " + name, nameof(name));
             }
+        }
+
+        private static void NestedSearch(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "nested-search")).FullName;
+            string child = Directory.CreateDirectory(Path.Combine(root, "child", "deep")).FullName;
+            File.WriteAllText(Path.Combine(child, "z-match.txt"), "Nested search fixture");
+            using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
+            IntPtr owner = desktop.WaitForWindow("nested-search");
+            WaitForWatchedListing(desktop);
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            var rootNode = new Region(client.Width - scale.Pixels(31), scale.Pixels(63),
+                scale.Pixels(6), scale.Pixels(6));
+            var childNode = new Region(client.Width - scale.Pixels(22), scale.Pixels(72),
+                scale.Pixels(6), scale.Pixels(6));
+            WaitForFrame(owner, artifacts, "nested-search-icon", frame =>
+                rootNode.Count(frame, DraculaInk, 50) >= 3 && childNode.Count(frame, DraculaInk, 50) >= 3
+                    ? null : "The folder hierarchy icon was not drawn next to the search field.");
+
+            int Results(int count) => Regex.Matches(desktop.ReadStandardError(), $@"altove_perf search_results [\d.]+ {count}\b").Count;
+            desktop.Chord(owner, ConsoleModifiers.Control, 0x46); // Ctrl+F
+            desktop.TypeText(owner, "z");
+            WaitForState(() => Results(0) > 0, "The initial search included a descendant.");
+            desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
+            WaitForState(() => Results(1) > 0, "Nested search did not find the descendant.");
+            int directSearches = Results(0);
+            desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
+            WaitForState(() => Results(0) > directSearches, "Turning off nested search did not restore the original scope.");
+            RequireCleanExit(desktop);
         }
 
         private static void ActionHighlight(string executable, string artifacts)

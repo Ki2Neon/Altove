@@ -29,6 +29,7 @@ macro_rules! icons {
 }
 
 icons! {
+    AccountTree => "account_tree", ICON_ACCOUNT_TREE;
     Add => "add", ICON_ADD;
     AddLink => "add_link", ICON_ADD_LINK;
     ArrowDown => "arrow_downward", ICON_ARROW_DOWNWARD;

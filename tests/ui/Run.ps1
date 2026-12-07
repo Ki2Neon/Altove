@@ -7,7 +7,7 @@ param(
         'QuickAccessMenu', 'QuickAccessPins', 'MenuCascade', 'MenuTiming', 'WindowDrag', 'FolderSizes',
         'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', 'MenuKeyboard', 'MenuEditing',
         'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
-        'BlankClick', 'SettingsFolderPicker', 'ActionHighlight', IgnoreCase = $false)]
+        'BlankClick', 'SettingsFolderPicker', 'ActionHighlight', 'NestedSearch', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -58,6 +58,7 @@ if ($List) {
     'BlankClick         空白クリックによる選択と入力の解除、検索の維持を検証'
     'SettingsFolderPicker  設定内でのフォルダー選択、追加、入力エラー、キャンセルを検証'
     'ActionHighlight    ライト・ダークでの赤い強調と無効・通常ボタンの描画を検証'
+    'NestedSearch       階層アイコンの表示とネスト検索の切替を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }

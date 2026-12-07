@@ -92,9 +92,12 @@ pub(super) const TOOLBAR_COMMANDS: &[(Command, &str, &str, Icon)] = &[
     (Command::Settings, "settings", "設定", Icon::Settings),
 ];
 
+pub(super) const NESTED_SEARCH: (&str, &str, Icon) =
+    ("recursive-search", "ネスト検索", Icon::AccountTree);
+
 pub(super) const TOOLBAR_EXTRA: &[(&str, &str, Icon)] = &[
     ("edit-address", "パス", Icon::Edit),
-    ("recursive-search", "配下", Icon::Search),
+    NESTED_SEARCH,
     ("view", "表示", Icon::ViewList),
     ("sort", "並べ替え", Icon::Sort),
     ("group", "グループ", Icon::Workspaces),
