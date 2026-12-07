@@ -563,12 +563,25 @@ impl Explorer {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let red = action_style::for_command(command);
+        let state = if enabled {
+            match command {
+                Command::ToggleDetailsPane => {
+                    ButtonState::toggle(self.settings.0.0.borrow().details)
+                }
+                Command::TogglePreviewPane => {
+                    ButtonState::toggle(self.settings.0.0.borrow().preview)
+                }
+                _ => ButtonState::Off,
+            }
+        } else {
+            ButtonState::Disabled
+        };
         let control = TOOLBAR_COMMANDS
             .iter()
             .find(|(candidate, _, _, _)| *candidate == command)
             .map_or_else(
-                || button_frame(label, enabled, red, false).child(label),
-                |&(_, key, _, symbol)| self.toolbar_button(key, label, symbol, enabled, red),
+                || button_frame(label, state, red).child(label),
+                |&(_, key, _, symbol)| self.toolbar_button(key, label, symbol, state, red),
             );
         control.on_click(cx.listener(move |this, _, window, cx| {
             if enabled {
@@ -693,7 +706,7 @@ impl Explorer {
                                     })),
                             )
                             .child(
-                                button_frame(("tab-close", id), true, true, false)
+                                button_frame(("tab-close", id), ButtonState::Off, true)
                                     .flex()
                                     .items_center()
                                     .child(action_icon(Icon::Close, px(16.)))
@@ -847,9 +860,15 @@ impl Explorer {
                         .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
                 )
                 .child(
-                    self.toolbar_button("edit-address", "パス", Icon::Edit, true, false)
-                        .flex_shrink_0()
-                        .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
+                    self.toolbar_button(
+                        "edit-address",
+                        "パス",
+                        Icon::Edit,
+                        ButtonState::Off,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
                 )
                 .into_any_element()
         };
@@ -910,13 +929,16 @@ impl Explorer {
             .when(tab.path().is_some(), |row| {
                 let (key, label, symbol) = NESTED_SEARCH;
                 row.child(
-                    self.toolbar_button(key, label, symbol, true, false)
-                        .when(tab.recursive, |row| {
-                            row.child(icon(Icon::Check, px(14.), color(Role::Accent)))
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_recursive(!this.current().recursive, cx)
-                        })),
+                    self.toolbar_button(
+                        key,
+                        label,
+                        symbol,
+                        ButtonState::toggle(tab.recursive),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_recursive(!this.current().recursive, cx)
+                    })),
                 )
             })
     }
@@ -1174,7 +1196,7 @@ impl Explorer {
                                     }
                                 }))
                         };
-                        button_frame(("column", kind as usize), true, false, false)
+                        button_frame(("column", kind as usize), ButtonState::Off, false)
                             .relative()
                             .flex()
                             .items_center()
@@ -2335,48 +2357,61 @@ fn button(
     label: impl Into<gpui::SharedString>,
     enabled: bool,
 ) -> Stateful<Div> {
-    button_frame(id, enabled, false, false).child(label.into())
+    button_frame(id, ButtonState::from_enabled(enabled), false).child(label.into())
 }
 
-fn button_frame(
-    id: impl Into<gpui::ElementId>,
-    enabled: bool,
-    red: bool,
-    pressed: bool,
-) -> Stateful<Div> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonState {
+    Disabled,
+    Off,
+    On,
+}
+
+impl ButtonState {
+    fn from_enabled(enabled: bool) -> Self {
+        if enabled { Self::Off } else { Self::Disabled }
+    }
+
+    fn toggle(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+
+    fn ink(self) -> Role {
+        match self {
+            Self::Disabled => Role::Muted,
+            Self::Off => Role::Ink,
+            Self::On => Role::SelectionText,
+        }
+    }
+}
+
+fn button_frame(id: impl Into<gpui::ElementId>, state: ButtonState, red: bool) -> Stateful<Div> {
     div()
         .id(id)
         .px_2()
         .py_1()
         .rounded_md()
-        .text_color(color(if pressed {
-            Role::SelectionText
-        } else if enabled {
-            Role::Ink
-        } else {
-            Role::Muted
-        }))
-        .when(pressed, |style| style.bg(color(Role::Selected)))
-        .when(enabled, |style| {
+        .text_color(color(state.ink()))
+        .when(state == ButtonState::On, |style| {
+            style.bg(color(Role::Selected))
+        })
+        .when(state != ButtonState::Disabled, |style| {
             style
                 .cursor_pointer()
                 .when(red, action_style::highlight)
-                .when(!red && !pressed, |style| {
+                .when(!red && state == ButtonState::Off, |style| {
                     style.hover(|style| style.bg(color(Role::Hover)))
                 })
         })
 }
 
 fn icon_button(id: impl Into<gpui::ElementId>, symbol: Icon, enabled: bool) -> Stateful<Div> {
-    button_frame(id, enabled, false, false)
+    let state = ButtonState::from_enabled(enabled);
+    button_frame(id, state, false)
         .flex()
         .items_center()
         .gap_1()
-        .child(icon(
-            symbol,
-            px(16.),
-            color(if enabled { Role::Ink } else { Role::Muted }),
-        ))
+        .child(icon(symbol, px(16.), color(state.ink())))
 }
 
 impl Explorer {
@@ -2385,23 +2420,12 @@ impl Explorer {
         key: &'static str,
         label: &'static str,
         symbol: Icon,
-        enabled: bool,
+        state: ButtonState,
         red: bool,
     ) -> Stateful<Div> {
         let mode = self.toolbar_mode(key);
-        let pressed = match key {
-            "details-pane" => self.settings.0.0.borrow().details,
-            "preview-pane" => self.settings.0.0.borrow().preview,
-            _ => false,
-        };
-        let foreground = color(if pressed {
-            Role::SelectionText
-        } else if enabled {
-            Role::Ink
-        } else {
-            Role::Muted
-        });
-        button_frame(key, enabled, red, pressed)
+        let foreground = color(state.ink());
+        button_frame(key, state, red)
             .flex()
             .items_center()
             .gap_1()
@@ -2428,7 +2452,7 @@ impl Explorer {
         cx: &Context<Explorer>,
     ) -> Stateful<Div> {
         let &(_, label, symbol) = TOOLBAR_EXTRA.iter().find(|item| item.0 == key).unwrap();
-        self.toolbar_button(key, label, symbol, true, false)
+        self.toolbar_button(key, label, symbol, ButtonState::Off, false)
             .child(icon(Icon::ExpandMore, px(14.), color(Role::Ink)))
             .on_mouse_down(
                 MouseButton::Left,

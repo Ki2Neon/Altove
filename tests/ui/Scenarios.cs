@@ -148,9 +148,17 @@ namespace Altove.UiTests
                 scale.Pixels(6), scale.Pixels(6));
             var childNode = new Region(client.Width - scale.Pixels(22), scale.Pixels(72),
                 scale.Pixels(6), scale.Pixels(6));
-            WaitForFrame(owner, artifacts, "nested-search-icon", frame =>
-                rootNode.Count(frame, DraculaInk, 50) >= 3 && childNode.Count(frame, DraculaInk, 50) >= 3
-                    ? null : "The folder hierarchy icon was not drawn next to the search field.");
+            var buttonPadding = new Region(client.Width - scale.Pixels(38), scale.Pixels(64),
+                scale.Pixels(5), scale.Pixels(12));
+            void ExpectToggle(string capture, int background)
+            {
+                desktop.MovePointer(owner, scale.Pixels(260), scale.Pixels(130));
+                WaitForFrame(owner, artifacts, capture, frame =>
+                    rootNode.Count(frame, DraculaInk, 50) >= 3 && childNode.Count(frame, DraculaInk, 50) >= 3
+                    && buttonPadding.Count(frame, background, 8) > buttonPadding.Area / 2
+                        ? null : "The nest toggle did not preserve its icon position and show the expected background.");
+            }
+            ExpectToggle("nested-search-off", DraculaPanel);
 
             int Results(int count) => Regex.Matches(desktop.ReadStandardError(), $@"altove_perf search_results [\d.]+ {count}\b").Count;
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46); // Ctrl+F
@@ -158,9 +166,11 @@ namespace Altove.UiTests
             WaitForState(() => Results(0) > 0, "The initial search included a descendant.");
             desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
             WaitForState(() => Results(1) > 0, "Nested search did not find the descendant.");
+            ExpectToggle("nested-search-on", DraculaSelected);
             int directSearches = Results(0);
             desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
             WaitForState(() => Results(0) > directSearches, "Turning off nested search did not restore the original scope.");
+            ExpectToggle("nested-search-off-again", DraculaPanel);
             RequireCleanExit(desktop);
         }
 
