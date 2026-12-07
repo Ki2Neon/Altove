@@ -1,6 +1,6 @@
 # Windows CI と GitHub Release
 
-GitHub Actions は `main` への push、`main` 向けの Pull Request、手動実行で Windows x64 MSVC の Release ビルドを作る。Actions の成果物 `Altove-windows-x64` に、ポータブル ZIP、MSI インストーラー、両方の SHA-256 ファイルを保存する。それぞれに Altove 本体と Material Symbols のライセンスを含める。
+GitHub Actions は `main` 向けの Pull Request、`v*` タグのプッシュ、手動実行で Windows x64 MSVC の Release ビルドを作る。Actions の成果物 `Altove-windows-x64` に、ポータブル ZIP、MSI インストーラー、両方の SHA-256 ファイルを保存する。それぞれに Altove 本体と Material Symbols のライセンスを含める。
 
 ビルドには `rust-toolchain.toml` と `Cargo.lock` を使う。Windows SDK から x64 の `fxc.exe` を選び、GPUI のシェーダーをコンパイルする。Visual C++ のランタイムは静的にリンクする。 [Windows ランナーの SDK](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md#installed-windows-sdks) · [GPUI のビルド処理](https://docs.rs/crate/gpui/0.2.2/source/build.rs)
 
@@ -21,7 +21,7 @@ git tag -a v0.1.0 -m "Altove 0.1.0"
 git push --atomic origin main v0.1.0
 ```
 
-タグのビルドと検証が成功すると、タグが指すコミットの Markdown を本文として GitHub Release を公開する。リリースノートの欠落、空ファイル、有効な見出し内に変更項目がない場合は公開処理が失敗する。成果物は `Altove-v0.1.0-windows-x64.msi`、`Altove-v0.1.0-windows-x64.zip` とそれぞれの `.sha256`。`v0.1.0-rc.1` のようなタグはプレリリースになる。通常の push・Pull Request・手動実行では Actions の成果物を生成する。 [GitHub CLI のリリース作成](https://cli.github.com/manual/gh_release_create)
+タグのビルドと検証が成功すると、タグが指すコミットの Markdown を本文として GitHub Release を公開する。リリースノートの欠落、空ファイル、有効な見出し内に変更項目がない場合は公開処理が失敗する。成果物は `Altove-v0.1.0-windows-x64.msi`、`Altove-v0.1.0-windows-x64.zip` とそれぞれの `.sha256`。`v0.1.0-rc.1` のようなタグはプレリリースになる。 [GitHub CLI のリリース作成](https://cli.github.com/manual/gh_release_create)
 
 ## MSI でインストールする
 
