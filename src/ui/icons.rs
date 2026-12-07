@@ -51,6 +51,7 @@ icons! {
     DensitySmall => "density_small", ICON_DENSITY_SMALL;
     Description => "description", ICON_DESCRIPTION;
     DockLeft => "dock_to_left", ICON_DOCK_TO_LEFT;
+    DragIndicator => "drag_indicator", ICON_DRAG_INDICATOR;
     Edit => "edit", ICON_EDIT;
     ExpandMore => "expand_more", ICON_EXPAND_MORE;
     FilterNone => "filter_none", ICON_FILTER_NONE;

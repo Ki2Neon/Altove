@@ -63,6 +63,12 @@ namespace Altove.UiTests
                 case "MenuCascade":
                     MenuCascade(executable, artifactDirectory);
                     break;
+                case "MenuKeyboard":
+                    MenuKeyboard(executable, artifactDirectory);
+                    break;
+                case "MenuEditing":
+                    MenuEditing(executable, artifactDirectory);
+                    break;
                 case "WorkspaceLayout":
                     WorkspaceLayout(executable, artifactDirectory);
                     break;
@@ -99,9 +105,339 @@ namespace Altove.UiTests
                 case "ExplorerMouse":
                     ExplorerMouse(executable, artifactDirectory);
                     break;
+                case "MarqueeSelection":
+                    MarqueeSelection(executable, artifactDirectory);
+                    break;
+                case "DescendantAddress":
+                    DescendantAddress(executable, artifactDirectory);
+                    break;
+                case "PaneToolbar":
+                    PaneToolbar(executable, artifactDirectory);
+                    break;
+                case "IconLabels":
+                    IconLabels(executable, artifactDirectory);
+                    break;
                 default:
                     throw new ArgumentException("Unknown UI scenario: " + name, nameof(name));
             }
+        }
+
+        private static void MenuKeyboard(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "menu-keys")).FullName;
+            File.WriteAllText(Path.Combine(root, "property-fixture.txt"), "Menu keyboard fixture");
+            using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
+            IntPtr owner = desktop.WaitForWindow("menu-keys");
+            var scale = new Scale(desktop.Client(owner).Dpi);
+            WaitForWatchedListing(desktop);
+            desktop.Click(owner, scale.Pixels(96), scale.Pixels(175));
+            var firstRow = new Region(scale.Pixels(30), scale.Pixels(170), scale.Pixels(155), scale.Pixels(10));
+            WaitForFrame(owner, artifacts, "keyboard-selected-item", frame =>
+                firstRow.Count(frame, DraculaSelected, 7) > firstRow.Area / 2
+                    ? null : "The property fixture was not selected before the menu key.");
+            desktop.Key(owner, 0x5d); // VK_APPS
+            IntPtr menu = WaitForThemedMenu(desktop, owner);
+            WaitForFrame(menu, artifacts, "keyboard-item-border", VerifyMenuEdges);
+            desktop.Key(owner, Escape);
+            WaitForState(() => desktop.ThemedMenus(owner).Count == 0, "Escape did not close the keyboard-opened popup.");
+
+            desktop.Click(owner, scale.Pixels(330), scale.Pixels(235), right: true);
+            menu = WaitForThemedMenu(desktop, owner);
+            WaitForFrame(menu, artifacts, "keyboard-root-border", VerifyMenuEdges);
+            desktop.Key(owner, 'V');
+            IntPtr child = IntPtr.Zero;
+            WaitForState(() =>
+            {
+                child = desktop.ThemedMenus(owner).FirstOrDefault(candidate => candidate != menu);
+                return child != IntPtr.Zero;
+            }, "The View access key did not open its submenu.");
+            WaitForFrame(child, artifacts, "keyboard-submenu-border", VerifyMenuEdges);
+            desktop.Key(owner, Escape);
+            WaitForState(() => desktop.ThemedMenus(owner).Count == 1, "Escape did not return to the parent menu.");
+            desktop.Chord(owner, ConsoleModifiers.Alt, 'V');
+            WaitForState(() => desktop.ThemedMenus(owner).Count == 2, "Alt+V did not open the View submenu.");
+            desktop.Key(owner, Escape);
+            WaitForState(() => desktop.ThemedMenus(owner).Count == 1, "Escape did not return to the parent menu.");
+            int before = Regex.Matches(desktop.ReadStandardError(), "altove_perf browse_sorted ").Count;
+            desktop.Key(owner, 0x74); // F5
+            WaitForState(() => desktop.ThemedMenus(owner).Count == 0
+                && Regex.Matches(desktop.ReadStandardError(), "altove_perf browse_sorted ").Count > before,
+                "F5 did not run the open menu's Refresh action.");
+
+            RequireCleanExit(desktop);
+        }
+
+        private static string? VerifyMenuEdges(VisualFrame frame)
+        {
+            int height = frame.Height - 20;
+            int width = frame.Width - 20;
+            if (height < 10 || width < 10)
+                return "The popup is too small for independent edge checks.";
+            var edges = new[]
+            {
+                ("left", new Region(0, 10, 1, height)),
+                ("right", new Region(frame.Width - 1, 10, 1, height)),
+                ("top", new Region(10, 0, width, 1)),
+                ("bottom", new Region(10, frame.Height - 1, width, 1))
+            };
+            foreach (var (name, edge) in edges)
+                if (edge.Count(frame, DraculaBorder, 3) < edge.Area * 9 / 10)
+                    return "The popup border did not paint its " + name + " edge.";
+            return null;
+        }
+
+        private static void DescendantAddress(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "descendant-address")).FullName;
+            string documents = Directory.CreateDirectory(Path.Combine(root, "Users", "FixtureProfile", "Documents")).FullName;
+            File.WriteAllText(Path.Combine(documents, "unique-notice-178.txt"), "Descendant address fixture");
+            using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
+            IntPtr owner = desktop.WaitForWindow("descendant-address");
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            var field = new Region(scale.Pixels(266), scale.Pixels(55), scale.Pixels(425), scale.Pixels(30));
+            var filledField = new Region(scale.Pixels(478), scale.Pixels(59), scale.Pixels(235), scale.Pixels(22));
+            var popupTop = new Region(scale.Pixels(410), scale.Pixels(87), scale.Pixels(270), scale.Pixels(7));
+            var candidateName = new Region(scale.Pixels(176), scale.Pixels(96), scale.Pixels(77), scale.Pixels(23));
+            var candidateParent = new Region(scale.Pixels(258), scale.Pixels(96), scale.Pixels(270), scale.Pixels(23));
+            WaitForWatchedListing(desktop);
+
+            bool CandidateVisible(VisualFrame frame) => popupTop.Count(frame, DraculaBorder, 12) > scale.Pixels(100)
+                && candidateName.Count(frame, DraculaInk, 32) > scale.Pixels(22)
+                && candidateParent.Count(frame, DraculaMuted, 32) > scale.Pixels(40);
+
+            void HighlightCandidate(string capture)
+            {
+                desktop.Key(owner, 0x28); // Down
+                WaitForFrame(owner, artifacts, capture + "-highlight", frame =>
+                    candidateParent.Count(frame, DraculaSelected, 8) > scale.Pixels(150)
+                        ? null : "The descendant candidate did not receive keyboard selection.");
+            }
+
+            void Candidate(string query, string capture)
+            {
+                desktop.Click(owner, client.Width - scale.Pixels(343), scale.Pixels(70));
+                WaitForFrame(owner, artifacts, capture + "-selected", frame =>
+                    field.Count(frame, DraculaSelected, 5) > scale.Pixels(100)
+                        ? null : "The full path was not selected for replacement.");
+                desktop.TypeText(owner, query);
+                WaitForFrame(owner, artifacts, capture, frame =>
+                    CandidateVisible(frame) ? null : "The descendant candidate and its path did not render.");
+                HighlightCandidate(capture);
+            }
+
+            Candidate("user doc", "folder-result");
+            const string Listing = "altove_perf browse_sorted ";
+            int listings = Regex.Matches(desktop.ReadStandardError(), Listing).Count;
+            Directory.CreateDirectory(Path.Combine(root, "watcher-refresh-fixture"));
+            WaitForState(() => Regex.Matches(desktop.ReadStandardError(), Listing).Count > listings,
+                "The fixture change did not trigger a listing refresh.");
+            WaitForFrame(owner, artifacts, "folder-result-refreshed", frame =>
+                CandidateVisible(frame) && candidateParent.Count(frame, DraculaSelected, 8) < scale.Pixels(150)
+                    ? null : "The current address query was not restored after refreshing the listing.");
+            HighlightCandidate("folder-refreshed");
+            desktop.Key(owner, 0x0d);
+            if (desktop.WaitForWindow("Documents") != owner)
+                throw new InvalidOperationException("The matching folder did not open in the existing tab.");
+            desktop.NavigationButton(owner, scale.Pixels(320), scale.Pixels(250), forward: false);
+            desktop.WaitForWindow("descendant-address");
+            Candidate("fixtureprofile unique-notice-178.txt", "file-result");
+            desktop.Key(owner, 0x0d);
+            if (desktop.WaitForWindow("Documents") != owner || desktop.ExplorerWindows().Count != 1)
+                throw new InvalidOperationException("The file candidate did not open its parent in the existing tab.");
+            desktop.NavigationButton(owner, scale.Pixels(320), scale.Pixels(250), forward: false);
+            desktop.WaitForWindow("descendant-address");
+            Candidate("fixtureprofile unique-notice-178.txt", "file-fill-result");
+            desktop.Key(owner, 0x09); // Tab fills the containing directory, then recreates suggestions there.
+            WaitForFrame(owner, artifacts, "file-filled-parent", frame =>
+                popupTop.Count(frame, DraculaBorder, 12) < scale.Pixels(100)
+                    && filledField.Count(frame, DraculaInk, 32) > scale.Pixels(95)
+                    ? null : "The file candidate did not fill the destination folder into the address field.");
+            desktop.Key(owner, 0x0d);
+            if (desktop.WaitForWindow("Documents") != owner)
+                throw new InvalidOperationException("The filled file destination was not its parent folder.");
+            RequireCleanExit(desktop);
+        }
+
+        private static void PaneToolbar(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "pane-toolbar")).FullName;
+            string settings = DraculaSettings[..^1] + ",\"details\":false,\"preview\":false,\"appearance\":{\"items\":{"
+                + string.Join(",", new[] { "new-folder", "cut", "copy", "paste", "rename", "delete", "view", "sort", "group" }
+                    .Select(key => $"\"toolbar:{key}\":\"both\"")) + "}}}";
+            using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
+            IntPtr owner = desktop.WaitForWindow("pane-toolbar");
+            var initial = desktop.Client(owner);
+            var scale = new Scale(initial.Dpi);
+            desktop.ResizeWindow(owner, scale.Pixels(720), scale.Pixels(560));
+            WaitForState(() => desktop.Client(owner).Width < initial.Width, "The toolbar fixture did not become narrow.");
+            int right = desktop.Client(owner).Width;
+            int y = scale.Pixels(111);
+            int details = right - scale.Pixels(92);
+            int preview = right - scale.Pixels(58);
+            int preferences = right - scale.Pixels(24);
+            Region Button(int x) => new Region(x - scale.Pixels(12), y - scale.Pixels(9), scale.Pixels(24), scale.Pixels(18));
+            bool Pressed(VisualFrame frame, int x) => Button(x).Count(frame, DraculaSelected, 10) > Button(x).Area / 2;
+            WaitForFrame(owner, artifacts, "toolbar-right-controls", frame =>
+                new[] { details, preview, preferences }.All(x => Button(x).Count(frame, DraculaInk, 32) > scale.Pixels(8))
+                ? null : "The fixed right controls did not render in the narrow window.");
+            bool Saved(string property, bool value)
+            {
+                using var data = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                return data.RootElement.TryGetProperty(property, out var actual) && actual.GetBoolean() == value;
+            }
+            desktop.Click(owner, details, y);
+            WaitForState(() => Saved("details", true) && Saved("preview", false), "Details did not toggle independently.");
+            var pane = new Region(right - scale.Pixels(130), scale.Pixels(210), scale.Pixels(90), scale.Pixels(22));
+            WaitForFrame(owner, artifacts, "toolbar-details-on", frame =>
+                Pressed(frame, details) && !Pressed(frame, preview) && pane.Count(frame, DraculaPanel, 6) > pane.Area / 2
+                    ? null : "Details did not open or its button did not reflect the active pane.");
+            desktop.Click(owner, preview, y);
+            WaitForState(() => Saved("details", true) && Saved("preview", true), "Preview did not toggle independently.");
+            WaitForFrame(owner, artifacts, "toolbar-both-on", frame => Pressed(frame, details) && Pressed(frame, preview)
+                ? null : "The toolbar did not indicate both enabled panes.");
+            desktop.Click(owner, details, y);
+            WaitForState(() => Saved("details", false) && Saved("preview", true), "Details could not be disabled with Preview open.");
+            WaitForFrame(owner, artifacts, "toolbar-preview-on", frame => !Pressed(frame, details) && Pressed(frame, preview)
+                ? null : "The toolbar did not indicate Preview remaining enabled.");
+            desktop.Click(owner, preferences, y);
+            var settingsHeader = new Region(scale.Pixels(18), scale.Pixels(63), scale.Pixels(75), scale.Pixels(34));
+            WaitForFrame(owner, artifacts, "toolbar-right-settings", frame =>
+                settingsHeader.Count(frame, DraculaInk, 24) > 18 ? null : "Settings was not reachable at the far right.");
+            RequireCleanExit(desktop);
+        }
+
+        private static void IconLabels(string executable, string artifacts)
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(artifacts, "icon-labels")).FullName;
+            Directory.CreateDirectory(Path.Combine(folder, "01-日本語の長いフォルダー名連続表示確認テスト"));
+            File.WriteAllText(Path.Combine(folder, "02-LongUnbrokenFileNameForIconWrapping.txt"), "Icon labels");
+            foreach (var (layout, image) in new[] { ("icons_small", 20), ("icons_medium", 40), ("icons_large", 84), ("icons_extra_large", 140) })
+            {
+                string directory = Directory.CreateDirectory(Path.Combine(artifacts, layout)).FullName;
+                string settings = DraculaSettings[..^1] + $",\"default_view\":{{\"layout\":\"{layout}\"}},\"appearance\":{{\"text_size\":20,\"narrow\":\"icons\"}}}}";
+                using var desktop = new PrivateDesktop(executable, folder, directory, settings);
+                IntPtr owner = desktop.WaitForWindow("icon-labels");
+                var scale = new Scale(desktop.Client(owner).Dpi);
+                int cell = Math.Max(90, image + 4);
+                Region Name(int column) => new Region(scale.Pixels(3 + column * (cell + 2)),
+                    scale.Pixels(132 + image), scale.Pixels(cell - 6), scale.Pixels(layout == "icons_small" ? 26 : 50));
+                WaitForFrame(owner, directory, "icon-labels", frame =>
+                    Name(0).Count(frame, DraculaInk, 25) > scale.Pixels(18)
+                    && Name(1).Count(frame, DraculaInk, 25) > scale.Pixels(18)
+                        ? null : $"A {layout} folder or file label was missing under its icon.");
+                RequireCleanExit(desktop);
+            }
+
+            string narrowDirectory = Directory.CreateDirectory(Path.Combine(artifacts, "narrow")).FullName;
+            string narrowSettings = DraculaSettings.Replace("\"sidebar\":false", "\"sidebar\":true")[..^1]
+                + ",\"details\":true,\"default_view\":{\"layout\":\"icons_large\"},\"appearance\":{"
+                + "\"text_size\":20,\"narrow\":\"icons\",\"pane_widths\":{\"sidebar\":600,\"info\":600}}}";
+            using var narrow = new PrivateDesktop(executable, folder, narrowDirectory, narrowSettings);
+            IntPtr narrowOwner = narrow.WaitForWindow("icon-labels");
+            var narrowClient = narrow.Client(narrowOwner);
+            var narrowScale = new Scale(narrowClient.Dpi);
+            var narrowName = new Region(narrowClient.Width / 2 - narrowScale.Pixels(19),
+                narrowScale.Pixels(176), narrowScale.Pixels(38), narrowScale.Pixels(22));
+            WaitForFrame(narrowOwner, narrowDirectory, "narrow-icon-label", frame =>
+                narrowName.Count(frame, DraculaInk, 25) > narrowScale.Pixels(12)
+                    ? null : "The explicitly selected icon view dropped its label at the narrow fallback boundary.");
+            RequireCleanExit(narrow);
+        }
+
+        private static void MarqueeSelection(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "marquee-folder")).FullName;
+            for (int i = 0; i < 4; i++)
+                File.WriteAllText(Path.Combine(root, $"sample-{i}.txt"), "Marquee fixture");
+            using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
+            IntPtr owner = desktop.WaitForWindow("marquee-folder");
+            var scale = new Scale(desktop.Client(owner).Dpi);
+            Region Cell(int index) => new Region(scale.Pixels(315), scale.Pixels(168 + index * 31), scale.Pixels(42), scale.Pixels(12));
+            bool Selected(VisualFrame frame, int index) => Cell(index).Count(frame, DraculaSelected, 12) > Cell(index).Area / 2;
+            WaitForWatchedListing(desktop);
+            desktop.Drag(owner, scale.Pixels(290), scale.Pixels(327), scale.Pixels(30), scale.Pixels(212));
+            WaitForFrame(owner, artifacts, "marquee-reverse", frame =>
+                !Selected(frame, 0) && Selected(frame, 1) && Selected(frame, 2) && Selected(frame, 3)
+                    ? null : "The reverse drag did not select the three intersected rows.");
+            desktop.Drag(owner, scale.Pixels(272), scale.Pixels(323), scale.Pixels(55), scale.Pixels(165), () =>
+            {
+                var outline = new Region(scale.Pixels(61), scale.Pixels(165), scale.Pixels(200), scale.Pixels(2));
+                WaitForFrame(owner, artifacts, "marquee-while-held", frame =>
+                    Selected(frame, 0) && outline.Count(frame, DraculaAccent, 12) > scale.Pixels(100)
+                        ? null : "The active rectangle was missing or did not update selection.");
+                desktop.Key(owner, Escape);
+                WaitForFrame(owner, artifacts, "marquee-cancel", frame =>
+                    !Selected(frame, 0) && Selected(frame, 1) && Selected(frame, 2) && Selected(frame, 3)
+                        ? null : "Escape did not restore the selection at the start of the gesture.");
+            });
+            RequireCleanExit(desktop);
+
+            string scrolling = Directory.CreateDirectory(Path.Combine(artifacts, "scrolling")).FullName;
+            string longList = Directory.CreateDirectory(Path.Combine(scrolling, "long-list")).FullName;
+            File.WriteAllText(Path.Combine(longList, "000-" + new string('W', 65) + ".txt"), "First visible row");
+            for (int i = 1; i <= 55; i++)
+                File.WriteAllText(Path.Combine(longList, $"row-{i:000}.txt"), "Scrolling fixture");
+            using var large = new PrivateDesktop(executable, longList, scrolling, DraculaSettings);
+            IntPtr listOwner = large.WaitForWindow("long-list");
+            WaitForWatchedListing(large);
+            var listClient = large.Client(listOwner);
+            var listScale = new Scale(listClient.Dpi);
+            var leadingName = new Region(listScale.Pixels(185), listScale.Pixels(164), listScale.Pixels(150), listScale.Pixels(25));
+            WaitForFrame(listOwner, scrolling, "before-edge-scroll", frame =>
+                leadingName.Count(frame, DraculaInk, 25) > listScale.Pixels(70)
+                    ? null : "The leading long name was not visible before scrolling.");
+            large.Drag(listOwner, listScale.Pixels(4), listScale.Pixels(175),
+                listScale.Pixels(110), listClient.Height - listScale.Pixels(35), () =>
+                    WaitForFrame(listOwner, scrolling, "edge-autoscroll", frame =>
+                        leadingName.Count(frame, DraculaInk, 25) < listScale.Pixels(8)
+                            ? null : "Holding the rectangle near the lower edge did not move the list."));
+            RequireCleanExit(large);
+        }
+
+        private static void MenuEditing(string executable, string artifacts)
+        {
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "menu-editing")).FullName;
+            string settings = DraculaSettings[..^1] + ",\"context_layouts\":{\"altove_selection\":["
+                + "{\"key\":{\"altove\":\"menu:open\"},\"visible\":true},"
+                + "{\"key\":{\"separator\":27},\"visible\":true},"
+                + "{\"key\":{\"altove\":\"menu:copy\"},\"visible\":true}]}}";
+            using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
+            IntPtr owner = desktop.WaitForWindow("menu-editing");
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            int left = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(840)) / 2);
+            int top = scale.Pixels(TabRowHeight) + Math.Max(scale.Pixels(16), (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
+            desktop.Click(owner, client.Width - scale.Pixels(28), scale.Pixels(108));
+            var title = new Region(left + scale.Pixels(10), top + scale.Pixels(8), scale.Pixels(62), scale.Pixels(32));
+            WaitForFrame(owner, artifacts, "settings-open", frame => title.Count(frame, DraculaInk, 25) > 10 ? null : "Settings did not open.");
+            desktop.TypeText(owner, "メニュー 項目 並べ替え");
+            WaitForFrame(owner, artifacts, "menu-editor-before", frame =>
+                new Region(left + scale.Pixels(160), top + scale.Pixels(205), scale.Pixels(200), scale.Pixels(120)).Count(frame, DraculaInk, 22) > 50
+                    ? null : "The context menu editor did not render.");
+            var insert = new Region(left + scale.Pixels(160), top + scale.Pixels(220), scale.Pixels(595), scale.Pixels(166));
+            desktop.Drag(owner, left + scale.Pixels(181), top + scale.Pixels(267),
+                left + scale.Pixels(390), top + scale.Pixels(361), () =>
+                    WaitForFrame(owner, artifacts, "menu-editor-insertion", frame =>
+                        insert.Count(frame, DraculaAccent, 10) > scale.Pixels(270)
+                            ? null : "The drag destination did not show its insertion line."));
+            bool HasOrder()
+            {
+                using var data = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                var rows = data.RootElement.GetProperty("context_layouts").GetProperty("altove_selection");
+                return rows[0].GetProperty("key").TryGetProperty("separator", out _)
+                    && rows[1].GetProperty("key").TryGetProperty("altove", out var copy) && copy.GetString() == "menu:copy"
+                    && rows[2].GetProperty("key").TryGetProperty("altove", out var open) && open.GetString() == "menu:open";
+            }
+            WaitForState(HasOrder, "Dragging the first item after the third did not persist the order.");
+            desktop.Click(owner, left + scale.Pixels(704), top + scale.Pixels(308));
+            WaitForState(() =>
+            {
+                using var data = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                var copy = data.RootElement.GetProperty("context_layouts").GetProperty("altove_selection")[1];
+                return copy.TryGetProperty("display_mode", out var value) && value.GetString() == "text_only";
+            }, "The moved item's text-only control did not persist the mode in this layout.");
+            RequireCleanExit(desktop);
         }
 
         private static void JapaneseInput(string executable, string artifacts)
@@ -351,8 +687,7 @@ namespace Altove.UiTests
                 IntPtr window = desktop.WaitForWindow("themed-folder");
                 var client = desktop.Client(window);
                 var scale = new Scale(client.Dpi);
-                WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
-                    "Fixture folder listing was not ready.");
+                WaitForWatchedListing(desktop);
                 desktop.Click(window, client.Width - scale.Pixels(25), client.Height - scale.Pixels(36), right: true);
                 IntPtr menu = WaitForThemedMenu(desktop, window);
                 WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf themed_menu_rows [1-9]\d*"),
@@ -445,8 +780,7 @@ namespace Altove.UiTests
             using var desktop = new PrivateDesktop(executable, folder, artifacts, DraculaSettings);
             IntPtr owner = desktop.WaitForWindow("cascade-root");
             var scale = new Scale(desktop.Client(owner).Dpi);
-            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
-                "The cascade fixture did not finish its initial listing.");
+            WaitForWatchedListing(desktop);
             desktop.Click(owner, scale.Pixels(350), scale.Pixels(185), right: true);
             IntPtr root = WaitForThemedMenu(desktop, owner);
             WaitForFrame(root, artifacts, "cascade-root", frame =>
@@ -506,8 +840,7 @@ namespace Altove.UiTests
             using var desktop = new PrivateDesktop(executable, folder, artifacts, settings);
             IntPtr owner = desktop.WaitForWindow("cascade-root");
             var scale = new Scale(desktop.Client(owner).Dpi);
-            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
-                "The Windows submenu fixture did not finish its initial listing.");
+            WaitForWatchedListing(desktop);
             desktop.Click(owner, scale.Pixels(350), scale.Pixels(185), right: true);
             IntPtr root = WaitForThemedMenu(desktop, owner);
             WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf themed_menu_rows [1-9]\d*"),
@@ -554,6 +887,13 @@ namespace Altove.UiTests
             WaitForState(() => desktop.ThemedMenus(owner).Count == 0,
                 "Escape did not close the Windows-themed parent.");
             RequireCleanExit(desktop);
+        }
+
+        private static void WaitForWatchedListing(PrivateDesktop desktop)
+        {
+            // Installing the watcher schedules a reconciliation listing before gestures are stable.
+            WaitForState(() => Regex.Matches(desktop.ReadStandardError(), "altove_perf browse_sorted ").Count >= 2,
+                "The fixture did not finish reconciling its initial listing.");
         }
 
         private static void WorkspaceLayout(string executable, string artifacts)
@@ -667,18 +1007,17 @@ namespace Altove.UiTests
             IntPtr window = desktop.WaitForWindow("address-root");
             var client = desktop.Client(window);
             var scale = new Scale(client.Dpi);
-            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
-                "Fixture folder listing was not ready.");
+            WaitForWatchedListing(desktop);
             desktop.Click(window, client.Width - scale.Pixels(343), scale.Pixels(70));
             var editField = new Region(scale.Pixels(265), scale.Pixels(55), scale.Pixels(435), scale.Pixels(30));
             WaitForFrame(window, artifacts, "address-edit", frame =>
                 editField.Count(frame, 0x44475a) >= scale.Pixels(80)
                     ? null : "The address editor did not select the current path.");
             desktop.TypeText(window, "mdp");
-            var candidateBorder = new Region(scale.Pixels(142), scale.Pixels(94), scale.Pixels(6), scale.Pixels(25));
+            var candidateBorder = new Region(scale.Pixels(410), scale.Pixels(87), scale.Pixels(270), scale.Pixels(7));
             var candidates = new Region(scale.Pixels(178), scale.Pixels(99), scale.Pixels(205), scale.Pixels(21));
             WaitForFrame(window, artifacts, "address-candidate", frame =>
-                candidateBorder.Count(frame, DraculaBorder, 5) >= scale.Pixels(15)
+                candidateBorder.Count(frame, DraculaBorder, 12) > scale.Pixels(100)
                     && candidates.Count(frame, DraculaInk, 24) >= scale.Pixels(45)
                     && candidates.Count(frame, DraculaSurface) >= candidates.Area / 2
                     ? null : "Fuzzy path completion was not drawn.");
@@ -762,8 +1101,7 @@ namespace Altove.UiTests
             int x = scale.Pixels(320);
             int y = scale.Pixels(220);
             var popup = new Region(x, y, scale.Pixels(208), scale.Pixels(200));
-            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
-                "Fixture folder listing was not ready.");
+            WaitForWatchedListing(desktop);
             WaitForFrame(window, artifacts, "before",
                 frame => popup.Count(frame, DraculaSurface) > popup.Area / 2
                     ? null : "The empty file pane did not render in Dracula.");
@@ -1451,8 +1789,7 @@ namespace Altove.UiTests
             using var desktop = new PrivateDesktop(executable, folder, artifacts, NativeSettings);
             IntPtr window = desktop.WaitForWindow("native-folder");
             var scale = new Scale(desktop.Client(window).Dpi);
-            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf browse_sorted "),
-                "Fixture folder listing was not ready.");
+            WaitForWatchedListing(desktop);
             desktop.Click(window, scale.Pixels(320), scale.Pixels(220), right: true);
 
             IntPtr menu = IntPtr.Zero;

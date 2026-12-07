@@ -121,6 +121,7 @@ struct ActiveMenu {
     token: u64,
     phase: Phase,
     themed: Option<Sender<ThemedAction>>,
+    worker: Option<(isize, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -208,6 +209,7 @@ impl NativeMenu {
             token,
             phase: Phase::Opening,
             themed: actions,
+            worker: None,
         });
         Ok(())
     }
@@ -220,6 +222,12 @@ impl NativeMenu {
         else {
             return false;
         };
+        if let Some((owner, pid)) = menu.worker
+            && unsafe { GetForegroundWindow() } == HWND(owner as *mut _)
+        {
+            // The menu gesture can invalidate the grant made when the helper was dispatched.
+            let _ = unsafe { AllowSetForegroundWindow(pid) };
+        }
         menu.phase = Phase::Confirmed;
         let _ = self.changed.try_send(());
         true
@@ -499,6 +507,14 @@ fn run_menu(
         },
     };
     let (mut helper, warm) = helpers.dispatch(&wire)?;
+    if let Some(menu) = state
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|menu| menu.token == request.token)
+    {
+        menu.worker = Some((wire.owner, helper.child.id()));
+    }
     let timing = perf.then_some(MenuTiming { started, warm });
     if let Some(timing) = timing {
         timing.sample("dispatch");
@@ -849,19 +865,22 @@ fn worker_menu(
     } else {
         0
     };
-    if unsafe { GetForegroundWindow() } == host.0 {
-        let _ = unsafe { SetForegroundWindow(parent_window) };
-    }
-    let _ = unsafe { ShowWindow(host.0, SW_HIDE) };
     ready.map_err(|error| error.to_string())?;
+    let finish_menu = |outcome| {
+        if unsafe { GetForegroundWindow() } == host.0 {
+            let _ = unsafe { SetForegroundWindow(parent_window) };
+        }
+        let _ = unsafe { ShowWindow(host.0, SW_HIDE) };
+        Ok(outcome)
+    };
     match id {
-        0 => return Ok(WireEvent::Dismissed),
-        1 => return Ok(WireEvent::AppAction(MenuAction::View)),
-        2 => return Ok(WireEvent::AppAction(MenuAction::Sort)),
-        3 => return Ok(WireEvent::AppAction(MenuAction::Group)),
-        4 => return Ok(WireEvent::AppAction(MenuAction::Refresh)),
-        5 => return Ok(WireEvent::AppAction(MenuAction::Altove)),
-        6 => return Ok(WireEvent::AppAction(MenuAction::OpenParent)),
+        0 => return finish_menu(WireEvent::Dismissed),
+        1 => return finish_menu(WireEvent::AppAction(MenuAction::View)),
+        2 => return finish_menu(WireEvent::AppAction(MenuAction::Sort)),
+        3 => return finish_menu(WireEvent::AppAction(MenuAction::Group)),
+        4 => return finish_menu(WireEvent::AppAction(MenuAction::Refresh)),
+        5 => return finish_menu(WireEvent::AppAction(MenuAction::Altove)),
+        6 => return finish_menu(WireEvent::AppAction(MenuAction::OpenParent)),
         FIRST_NATIVE_ID..=LAST_NATIVE_ID => {}
         _ => return Err("Windows のメニュー項目を認識できない".into()),
     }
@@ -871,16 +890,19 @@ fn worker_menu(
     }
     write_message(&mut *output, &WireEvent::Choosing).map_err(|error| error.to_string())?;
     if let Some(action) = command_action(&request.target, command_verb(&menu, ordinal).as_deref()) {
-        return Ok(WireEvent::AppAction(action));
+        return finish_menu(WireEvent::AppAction(action));
     }
+    let _ = unsafe { ShowWindow(host.0, SW_HIDE) };
     write_message(output, &WireEvent::Selected).map_err(|error| error.to_string())?;
-    if read_message::<bool>(input).map_err(|error| error.to_string())? != Some(true) {
+    if read_message::<bool>(input).map_err(|error| error.to_string())? != Some(true)
+        || !unsafe { IsWindow(Some(parent_window)) }.as_bool()
+    {
         return Ok(WireEvent::Dismissed);
     }
     let command = CMINVOKECOMMANDINFO {
         cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
         fMask: SEE_MASK_NOASYNC,
-        hwnd: host.0,
+        hwnd: parent_window,
         lpVerb: PCSTR(ordinal as usize as *const u8),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
@@ -999,6 +1021,7 @@ mod tests {
             token: 4,
             phase: Phase::Selected,
             themed: None,
+            worker: None,
         });
         let menu = NativeMenu {
             requests,
@@ -1024,6 +1047,7 @@ mod tests {
             token: 9,
             phase: Phase::Opening,
             themed: None,
+            worker: None,
         });
         let (events, event_rx) = flume::bounded(3);
         let (results, result_rx) = flume::bounded(1);
@@ -1047,6 +1071,7 @@ mod tests {
             token: 10,
             phase: Phase::Opening,
             themed: Some(actions),
+            worker: None,
         });
         let menu = NativeMenu {
             requests,

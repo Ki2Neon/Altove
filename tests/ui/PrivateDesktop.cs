@@ -413,6 +413,18 @@ public sealed class PrivateDesktop : IDisposable
         });
     }
 
+    public void ResizeWindow(IntPtr window, int width, int height)
+    {
+        RequireOwnedWindow(window);
+        WithPhysicalCoordinates(() =>
+        {
+            const uint preservePositionOrderAndActivation = 0x0002 | 0x0004 | 0x0010;
+            if (!SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, preservePositionOrderAndActivation))
+                throw LastError("SetWindowPos");
+            return true;
+        });
+    }
+
     public void DragBetweenWindows(IntPtr from, int fromX, int fromY, IntPtr to, int toX, int toY)
     {
         RequireClientPoint(to, toX, toY);
@@ -576,6 +588,25 @@ public sealed class PrivateDesktop : IDisposable
             throw new ArgumentOutOfRangeException(nameof(vk));
         Post(window, 0x0100, (uint)vk, 1); // WM_KEYDOWN
         Post(window, 0x0101, (uint)vk, unchecked((int)0xc0000001));
+    }
+
+    public void Chord(IntPtr window, ConsoleModifiers modifier, int vk)
+    {
+        RequireOwnedWindow(window);
+        var (primary, left) = modifier switch
+        {
+            ConsoleModifiers.Alt => (0x12, 0xa4),
+            ConsoleModifiers.Control => (0x11, 0xa2),
+            ConsoleModifiers.Shift => (0x10, 0xa0),
+            _ => throw new ArgumentOutOfRangeException(nameof(modifier))
+        };
+        WithPrivateModifier(window, primary, left, () =>
+        {
+            bool alt = modifier == ConsoleModifiers.Alt;
+            int context = alt ? 0x20000000 : 0;
+            Send(window, alt ? 0x0104u : 0x0100u, context | 1, (uint)vk);
+            Send(window, alt ? 0x0105u : 0x0101u, unchecked((int)0xc0000001) | context, (uint)vk);
+        });
     }
 
     public int Close(int timeoutMs = 5000)

@@ -7,10 +7,11 @@ use std::time::SystemTime;
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, ExternalPaths, FontWeight, MouseButton,
-    MouseDownEvent, NavigationDirection, ObjectFit, Pixels, Render, RenderImage, Stateful,
-    UniformList, UniformListScrollHandle, Window, WindowControlArea, deferred, div, img,
-    prelude::*, px, relative, uniform_list,
+    MouseDownEvent, NavigationDirection, ObjectFit, Pixels, Render, RenderImage, SharedString,
+    Stateful, TextRun, UniformList, UniformListScrollHandle, Window, WindowControlArea, deferred,
+    div, img, prelude::*, px, relative, uniform_list,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::input::InputEvent;
 use crate::native_menu::MenuAction;
@@ -21,6 +22,7 @@ use crate::theme::{self, Role, color};
 use super::controls::column_label;
 use super::icons::{Icon, icon};
 use super::layout::{LabelTooltip, Splitter, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, font_family};
+use super::marquee::FileLayout;
 use super::{
     Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TabDrag, model::ItemId,
     window_chrome,
@@ -60,7 +62,7 @@ pub(super) struct AssetCache {
     pending: HashMap<u64, AssetKey>,
     order: VecDeque<AssetKey>,
     bytes: usize,
-    projection: Projection,
+    pub(super) projection: Projection,
     retired_images: Vec<Arc<RenderImage>>,
 }
 
@@ -171,7 +173,7 @@ struct ColumnDrag {
 }
 
 #[derive(Default)]
-struct Projection {
+pub(super) struct Projection {
     key: Option<(usize, usize, GroupBy, usize, u64, u64, u64)>,
     collapsed: std::collections::HashSet<String>,
     columns: usize,
@@ -179,6 +181,7 @@ struct Projection {
     inverse: Vec<usize>,
     visible: Vec<usize>,
     positions: Vec<usize>,
+    revision: u64,
 }
 
 enum DisplayRow {
@@ -212,6 +215,7 @@ impl Projection {
             return;
         }
         self.key = Some(key);
+        self.revision = self.revision.wrapping_add(1);
         self.collapsed.clone_from(collapsed);
         self.columns = columns;
         self.rows.clear();
@@ -252,7 +256,7 @@ impl Projection {
         }
     }
 
-    fn len(&self, count: usize) -> usize {
+    pub(super) fn len(&self, count: usize) -> usize {
         if self.rows.is_empty() {
             count.div_ceil(self.columns.max(1))
         } else {
@@ -276,6 +280,26 @@ impl Projection {
             range.collect()
         } else {
             self.visible[range].to_vec()
+        }
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn item_slots(&self, row: usize, count: usize) -> Option<Range<usize>> {
+        if self.rows.is_empty() {
+            let start = row * self.columns;
+            return (start < count).then_some(start..(start + self.columns).min(count));
+        }
+        self.rows.get(row).and_then(row_items).cloned()
+    }
+
+    pub(super) fn item_index(&self, slot: usize) -> usize {
+        if self.rows.is_empty() {
+            slot
+        } else {
+            self.visible[slot]
         }
     }
 
@@ -896,43 +920,52 @@ impl Explorer {
                 .border_1()
                 .border_color(color(Role::Border))
                 .bg(color(Role::Surface))
-                .children(
-                    self.completion
-                        .candidates
-                        .iter()
-                        .enumerate()
-                        .map(|(index, path)| {
-                            let selected = self.completion.selected == Some(index);
-                            div()
-                                .id(("address-suggestion", index))
-                                .h(px(27.))
-                                .px_2()
-                                .rounded_sm()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .cursor_pointer()
-                                .hover(|row| row.bg(color(Role::Hover)))
-                                .when(selected, |row| {
-                                    row.bg(color(Role::Selected))
-                                        .text_color(color(Role::SelectionText))
-                                })
-                                .child(icon(Icon::Folder, px(16.), color(Role::Ink)))
-                                .child(
+                .children(self.completion.candidates.iter().enumerate().map(
+                    |(index, candidate)| {
+                        let selected = self.completion.selected == Some(index);
+                        let symbol = if candidate.directory {
+                            Icon::Folder
+                        } else {
+                            Icon::Description
+                        };
+                        div()
+                            .id(("address-suggestion", index))
+                            .h(px(27.))
+                            .px_2()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|row| row.bg(color(Role::Hover)))
+                            .when(selected, |row| {
+                                row.bg(color(Role::Selected))
+                                    .text_color(color(Role::SelectionText))
+                            })
+                            .child(icon(symbol, px(16.), color(Role::Ink)))
+                            .child(div().min_w_0().truncate().child(candidate.name()))
+                            .when_some(candidate.relative_parent(), |row, parent| {
+                                row.child(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .child(super::address::label(path)),
+                                        .text_color(color(if selected {
+                                            Role::SelectionText
+                                        } else {
+                                            Role::Muted
+                                        }))
+                                        .child(parent),
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.choose_address_completion(index, window, cx);
-                                    }),
-                                )
-                        }),
-                ),
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.choose_address_completion(index, window, cx);
+                                }),
+                            )
+                    },
+                )),
         )
     }
 
@@ -947,19 +980,14 @@ impl Explorer {
             && tab.pending.is_none()
             && available;
         let one = tab.selected.len() == 1 && files;
-        div()
-            .id("command-bar")
+        let operations = div()
+            .id("command-bar-operations")
             .flex()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap(px(2.))
-            .text_size(px(self.layout.toolbar.size))
-            .px_2()
-            .py_1()
             .overflow_x_scroll()
-            .border_b_1()
-            .border_color(color(Role::Border))
-            .bg(color(Role::Surface))
             .child(self.control("新規フォルダー", Command::NewFolder, folder, cx))
             .child(self.control("切り取り", Command::Cut, files, cx))
             .child(self.control("コピー", Command::Copy, files, cx))
@@ -1002,9 +1030,39 @@ impl Explorer {
             })
             .child(self.menu_button("view", MenuAction::View, cx))
             .child(self.menu_button("sort", MenuAction::Sort, cx))
-            .child(self.menu_button("group", MenuAction::Group, cx))
-            .child(div().flex_1())
-            .child(self.control("設定", Command::Settings, true, cx))
+            .child(self.menu_button("group", MenuAction::Group, cx));
+        let right_controls = [
+            Command::ToggleDetailsPane,
+            Command::TogglePreviewPane,
+            Command::Settings,
+        ];
+        div()
+            .id("command-bar")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .text_size(px(self.layout.toolbar.size))
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(color(Role::Border))
+            .bg(color(Role::Surface))
+            .child(operations)
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(2.))
+                    .children(right_controls.into_iter().filter_map(|right_command| {
+                        let &(command, key, label, _) = TOOLBAR_COMMANDS
+                            .iter()
+                            .find(|item| item.0 == right_command)?;
+                        (self.toolbar_mode(key) != DisplayMode::Hidden)
+                            .then(|| self.control(label, command, true, cx))
+                    })),
+            )
     }
 
     fn editor_row(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1137,6 +1195,7 @@ impl Explorer {
         index: usize,
         view: &ViewPrefs,
         metrics: Metrics,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let tab = self.current();
@@ -1182,6 +1241,7 @@ impl Explorer {
             },
             asset,
             metrics.image,
+            metrics.caption.is_some(),
             if selected {
                 Role::SelectionText
             } else {
@@ -1191,7 +1251,7 @@ impl Explorer {
         let mut card = div()
             .id(("file", index))
             .flex()
-            .h(px(metrics.height))
+            .h(px(metrics.card_height))
             .min_w_0()
             .overflow_hidden()
             .cursor_pointer()
@@ -1324,9 +1384,10 @@ impl Explorer {
                     );
             }
         }
-        if self.layout.list.icons_only {
+        if self.layout.list.icons_only && metrics.caption.is_none() {
             return card
                 .w(px(metrics.width))
+                .flex_shrink_0()
                 .items_center()
                 .justify_center()
                 .when(checkboxes, |cell| {
@@ -1344,37 +1405,40 @@ impl Explorer {
                 } else {
                     Role::Muted
                 });
-                card = card.w_full().pl_2().items_center().children(
-                    view.columns
-                        .iter()
-                        .filter(|column| column.visible)
-                        .map(|column| {
-                            let cell = div()
-                                .w(px(f32::from(column.width)))
-                                .flex_shrink_0()
-                                .px_2()
-                                .truncate();
-                            match column.column {
-                                Column::Name => cell
-                                    .flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .when(checkboxes, |cell| {
-                                        cell.child(selection_checkbox(index, selected, cx))
-                                    })
-                                    .children(icon.take())
-                                    .child(div().min_w_0().truncate().child(label.clone())),
-                                Column::Kind => cell.text_color(secondary).child(kind.clone()),
-                                Column::Modified => {
-                                    cell.text_color(secondary).child(format_date(modified))
+                card =
+                    card.w(px(metrics.columns_width))
+                        .flex_shrink_0()
+                        .items_center()
+                        .children(view.columns.iter().filter(|column| column.visible).map(
+                            |column| {
+                                let cell = div()
+                                    .w(px(f32::from(column.width)))
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .truncate();
+                                match column.column {
+                                    Column::Name => cell
+                                        .flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .when(checkboxes, |cell| {
+                                            cell.child(selection_checkbox(index, selected, cx))
+                                        })
+                                        .children(icon.take())
+                                        .child(div().min_w_0().truncate().child(label.clone())),
+                                    Column::Kind => cell.text_color(secondary).child(kind.clone()),
+                                    Column::Modified => {
+                                        cell.text_color(secondary).child(format_date(modified))
+                                    }
+                                    Column::Created => {
+                                        cell.text_color(secondary).child(format_date(created))
+                                    }
+                                    Column::Size => {
+                                        cell.text_color(secondary).child(format_size(size))
+                                    }
                                 }
-                                Column::Created => {
-                                    cell.text_color(secondary).child(format_date(created))
-                                }
-                                Column::Size => cell.text_color(secondary).child(format_size(size)),
-                            }
-                        }),
-                );
+                            },
+                        ));
             }
             Layout::Tiles | Layout::Content => {
                 let secondary = color(if selected {
@@ -1384,6 +1448,7 @@ impl Explorer {
                 });
                 card = card
                     .w(px(metrics.width))
+                    .flex_shrink_0()
                     .items_center()
                     .px_2()
                     .gap_3()
@@ -1418,6 +1483,7 @@ impl Explorer {
             Layout::List => {
                 card = card
                     .w(px(metrics.width))
+                    .flex_shrink_0()
                     .items_center()
                     .px_2()
                     .gap_2()
@@ -1428,20 +1494,22 @@ impl Explorer {
                     .child(div().min_w_0().truncate().child(label))
             }
             _ => {
+                let caption = metrics.caption.expect("an icon layout has a caption");
+                let lines = caption_lines(window, &label, caption);
                 card = card
                     .w(px(metrics.width))
+                    .flex_shrink_0()
                     .flex_col()
                     .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .px_2()
+                    .gap(px(ICON_GAP))
+                    .p(px(ICON_PADDING))
                     .relative()
                     .when(checkboxes, |cell| {
                         cell.child(
                             div()
                                 .absolute()
-                                .top_1()
-                                .left_1()
+                                .top(px(ICON_PADDING))
+                                .left(px(ICON_PADDING))
                                 .child(selection_checkbox(index, selected, cx)),
                         )
                     })
@@ -1449,11 +1517,24 @@ impl Explorer {
                     .child(
                         div()
                             .w_full()
-                            .min_w_0()
-                            .text_center()
-                            .truncate()
-                            .child(label),
+                            .h(px(caption.line_height * caption.lines as f32))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .line_height(px(caption.line_height))
+                            .children(lines.into_iter().map(|line| {
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .h(px(caption.line_height))
+                                    .flex_shrink_0()
+                                    .text_center()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(line)
+                            })),
                     )
+                    .tooltip(move |_, app| app.new(|_| LabelTooltip(label.clone().into())).into())
             }
         }
         card.into_any_element()
@@ -1472,7 +1553,7 @@ impl Explorer {
         } else {
             "項目がない"
         };
-        let details = prefs.layout == Layout::Details && !self.layout.list.icons_only;
+        let details = metrics.details;
         let vertical = (!empty).then(|| tab.scroll.0.borrow().base_handle.clone());
         let horizontal = details.then(|| tab.horizontal_scroll.clone());
         let wheel = tab.scroll_wheel.clone();
@@ -1482,88 +1563,90 @@ impl Explorer {
         let wheel_vertical = vertical.clone();
         let wheel_horizontal = horizontal.clone();
         let view = cx.entity_id();
-        let content =
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .when(details, |region| {
-                    let width = prefs
-                        .columns
-                        .iter()
-                        .filter(|column| column.visible)
-                        .map(|column| f32::from(column.width))
-                        .sum::<f32>()
-                        + 8.;
-                    region
-                        .min_w(px(width))
-                        .child(self.column_header(&prefs, cx))
-                })
-                .when(empty, |region| {
-                    region.child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(color(Role::Muted))
-                            .child(message),
-                    )
-                })
-                .when(!empty, |region| {
-                    region.child(file_list(
-                        tab.id,
-                        self.assets.projection.len(tab.displayed().len()),
-                        tab.scroll.clone(),
-                        cx.processor(move |this, range: Range<usize>, _, cx| {
-                            let count = this.current().displayed().len();
-                            range
-                                .map(|row| match this.assets.projection.row(row, count) {
-                                    DisplayRow::Group(label, group_count) => {
-                                        let collapsed = this.collapsed.contains(&label);
-                                        icon_button(
-                                            ("group", row),
-                                            if collapsed {
-                                                Icon::ChevronRight
-                                            } else {
-                                                Icon::ExpandMore
-                                            },
-                                            true,
-                                        )
-                                        .child(format!("{label}  ({group_count})"))
-                                        .flex()
-                                        .items_center()
-                                        .h(px(metrics.height))
-                                        .w_full()
-                                        .px_3()
-                                        .rounded_none()
-                                        .bg(color(Role::Panel))
-                                        .text_color(color(Role::Accent))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+        let marquee_viewport = self.marquee.viewport.clone();
+        let content = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when(details, |region| {
+                region
+                    .min_w(px(metrics.columns_width + DETAILS_GUTTER))
+                    .child(self.column_header(&prefs, cx))
+            })
+            .when(empty, |region| {
+                region.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(color(Role::Muted))
+                        .child(message),
+                )
+            })
+            .when(!empty, |region| {
+                region.child(file_list(
+                    tab.id,
+                    self.assets.projection.len(tab.displayed().len()),
+                    tab.scroll.clone(),
+                    cx.processor(move |this, range: Range<usize>, window, cx| {
+                        let count = this.current().displayed().len();
+                        range
+                            .map(|row| match this.assets.projection.row(row, count) {
+                                DisplayRow::Group(label, group_count) => {
+                                    let collapsed = this.collapsed.contains(&label);
+                                    icon_button(
+                                        ("group", row),
+                                        if collapsed {
+                                            Icon::ChevronRight
+                                        } else {
+                                            Icon::ExpandMore
+                                        },
+                                        true,
+                                    )
+                                    .child(format!("{label}  ({group_count})"))
+                                    .flex()
+                                    .items_center()
+                                    .h(px(metrics.height))
+                                    .w_full()
+                                    .px_3()
+                                    .rounded_none()
+                                    .bg(color(Role::Panel))
+                                    .text_color(color(Role::Accent))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
                                             this.use_group(&label, cx)
-                                        }))
-                                        .into_any_element()
-                                    }
-                                    DisplayRow::Items(items) => div()
-                                        .flex()
-                                        .h(px(metrics.height))
-                                        .w_full()
-                                        .overflow_hidden()
-                                        .children(
-                                            this.assets.projection.indices(items).into_iter().map(
-                                                |index| this.file_item(index, &prefs, metrics, cx),
-                                            ),
-                                        )
-                                        .into_any_element(),
-                                })
-                                .collect()
-                        }),
-                    ))
-                });
+                                        }),
+                                    )
+                                    .into_any_element()
+                                }
+                                DisplayRow::Items(items) => div()
+                                    .flex()
+                                    .h(px(metrics.height))
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .when(details, |row| row.pl(px(DETAILS_GUTTER)))
+                                    .gap(px(metrics.gap))
+                                    .children(
+                                        this.assets.projection.indices(items).into_iter().map(
+                                            |index| {
+                                                this.file_item(index, &prefs, metrics, window, cx)
+                                            },
+                                        ),
+                                    )
+                                    .into_any_element(),
+                            })
+                            .collect()
+                    }),
+                ))
+            });
         div()
+            .on_children_prepainted(move |bounds, _, _| {
+                marquee_viewport.set(bounds.first().copied());
+            })
             .id(("files-region", tab.id))
             .flex_1()
             .min_h_0()
@@ -1575,9 +1658,13 @@ impl Explorer {
             .key_context("AltoveRows")
             .text_size(px(self.layout.list.size))
             .track_focus(&self.list_focus)
-            .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                direct_wheel.cancel_animation();
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    direct_wheel.cancel_animation();
+                    this.begin_marquee(event, window, cx);
+                }),
+            )
             .on_scroll_wheel(cx.listener(
                 move |this, event: &gpui::ScrollWheelEvent, window, cx| {
                     if event.modifiers.control && !event.modifiers.shift {
@@ -1629,6 +1716,7 @@ impl Explorer {
                     })
                     .child(content),
             )
+            .children(self.marquee_overlay())
             .child(super::scrolling::scrollbars_with_wheel(
                 vertical,
                 horizontal,
@@ -1862,7 +1950,12 @@ impl Render for Explorer {
             window_chrome::set_quick_access_geometry(window, None);
         }
         let prefs = self.view(self.current());
-        let metrics = Metrics::new(&prefs, self.layout.list_width(), self.layout.list.size);
+        let metrics = Metrics::new(
+            &prefs,
+            self.layout.list_width(),
+            self.layout.list.size,
+            self.layout.list.icons_only,
+        );
         let tab = &self.tabs[self.active];
         self.assets.projection.update(
             tab.displayed(),
@@ -1871,6 +1964,8 @@ impl Render for Explorer {
             (tab.id, tab.generation, tab.query_generation),
             &self.collapsed,
         );
+        self.update_marquee_layout(metrics.file_layout(), window, cx);
+        let tab = &self.tabs[self.active];
         let status = if let Some(pending) = &tab.pending {
             format!("読み込み中 · {}", pending.location.address())
         } else if tab.search_started.is_some() {
@@ -1899,7 +1994,9 @@ impl Render for Explorer {
                 this.dispatch(shortcut.0, window, cx)
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if this.handle_popup_key(event, window, cx) {
+                if (event.keystroke.key == "escape" && this.cancel_marquee(window, cx))
+                    || this.handle_popup_key(event, window, cx)
+                {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -1941,6 +2038,12 @@ impl Render for Explorer {
             .on_mouse_up(
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, window, cx| this.dispatch(Command::Forward, window, cx)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .size_0()
+                    .child(super::marquee::Input(cx.weak_entity())),
             )
             .child(self.tab_row(window, cx))
             .child(self.address_bar(cx))
@@ -1989,37 +2092,181 @@ impl Render for Explorer {
     }
 }
 
+const DETAILS_GUTTER: f32 = 8.;
+const ICON_PADDING: f32 = 2.;
+const ICON_GAP: f32 = 2.;
+
+#[derive(Clone, Copy)]
+struct Caption {
+    font_size: f32,
+    line_height: f32,
+    lines: usize,
+    width: f32,
+}
+
 #[derive(Clone, Copy)]
 struct Metrics {
     width: f32,
     height: f32,
+    card_height: f32,
     image: u32,
     columns: usize,
+    columns_width: f32,
+    gap: f32,
+    details: bool,
+    caption: Option<Caption>,
 }
 
 impl Metrics {
-    fn new(view: &ViewPrefs, width: f32, font_size: f32) -> Self {
+    fn new(view: &ViewPrefs, width: f32, font_size: f32, narrow_icons: bool) -> Self {
+        let icon_grid = match view.layout {
+            Layout::IconsSmall => Some((20, 1)),
+            Layout::IconsMedium => Some((40, 2)),
+            Layout::IconsLarge => Some((84, 2)),
+            Layout::IconsExtraLarge => Some((140, 2)),
+            _ => None,
+        };
+        if let Some((image, lines)) = icon_grid {
+            let cell = (image as f32 + 2. * ICON_PADDING)
+                .max((font_size * 4.5).ceil())
+                .min(width.max(1.));
+            let image = image.min((cell - 2. * ICON_PADDING).max(1.) as u32);
+            let line_height = (font_size * 1.2).ceil();
+            let card_height =
+                (image as f32) + 2. * ICON_PADDING + ICON_GAP + line_height * lines as f32;
+            return Self {
+                width: cell,
+                height: card_height + ICON_GAP,
+                card_height,
+                image,
+                columns: ((width + ICON_GAP) / (cell + ICON_GAP)).floor().max(1.) as usize,
+                columns_width: 0.,
+                gap: ICON_GAP,
+                details: false,
+                caption: Some(Caption {
+                    font_size,
+                    line_height,
+                    lines,
+                    width: (cell - 2. * ICON_PADDING).max(1.),
+                }),
+            };
+        }
         let (item_width, height, image, grid) = match view.layout {
             Layout::Details => (width, if view.compact { 24. } else { 31. }, 18, false),
             Layout::List => (205., if view.compact { 24. } else { 32. }, 18, true),
-            Layout::IconsSmall => (92., 55., 20, true),
-            Layout::IconsMedium => (110., 83., 40, true),
-            Layout::IconsLarge => (154., 133., 84, true),
-            Layout::IconsExtraLarge => (207., 189., 140, true),
             Layout::Tiles => (230., 68., 42, true),
             Layout::Content => (width, 76., 40, false),
+            _ => unreachable!("icon grids have separate metrics"),
         };
+        let height = height + (font_size - 14.).max(0.) * 1.4;
+        let details = view.layout == Layout::Details && !narrow_icons;
         Self {
             width: item_width.min(width).max(48.),
-            height: height + (font_size - 14.).max(0.) * 1.4,
+            height,
+            card_height: height,
             image,
             columns: if grid {
                 (width / item_width).max(1.) as usize
             } else {
                 1
             },
+            columns_width: view
+                .columns
+                .iter()
+                .filter(|column| column.visible)
+                .map(|column| f32::from(column.width))
+                .sum(),
+            gap: 0.,
+            details,
+            caption: None,
         }
     }
+
+    fn file_layout(self) -> FileLayout {
+        let width = if self.details {
+            self.columns_width
+        } else {
+            self.width
+        };
+        FileLayout {
+            left: px(if self.details { DETAILS_GUTTER } else { 0. }),
+            width: px(width),
+            height: px(self.card_height),
+            column_pitch: px(width + self.gap),
+            row_pitch: px(self.height),
+            columns: self.columns,
+            horizontal: self.details,
+        }
+    }
+}
+
+fn caption_lines(window: &Window, label: &str, caption: Caption) -> Vec<String> {
+    let style = window.text_style();
+    let measure = |text: &str| {
+        let text: SharedString = text.to_owned().into();
+        window
+            .text_system()
+            .shape_line(
+                text.clone(),
+                px(caption.font_size),
+                &[TextRun {
+                    len: text.len(),
+                    font: style.font(),
+                    color: style.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            )
+            .width
+            <= px(caption.width)
+    };
+    fit_caption(label, caption.lines, measure)
+}
+
+fn fit_caption(
+    mut remaining: &str,
+    lines: usize,
+    mut fits: impl FnMut(&str) -> bool,
+) -> Vec<String> {
+    let mut output = Vec::with_capacity(lines);
+    for row in 0..lines {
+        if remaining.is_empty() {
+            break;
+        }
+        if fits(remaining) {
+            output.push(remaining.to_owned());
+            break;
+        }
+        let is_last = row + 1 == lines;
+        let mut boundaries = remaining
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if !is_last {
+            boundaries.push(remaining.len());
+        }
+        let split = boundaries.partition_point(|&end| {
+            if is_last {
+                fits(&format!("{}…", &remaining[..end]))
+            } else {
+                fits(&remaining[..end])
+            }
+        });
+        let end = boundaries
+            .get(split.saturating_sub(1))
+            .copied()
+            .unwrap_or_default();
+        if is_last || end == 0 {
+            output.push(format!("{}…", &remaining[..end]));
+            break;
+        }
+        let (head, tail) = remaining.split_at(end);
+        output.push(head.to_owned());
+        remaining = tail;
+    }
+    output
 }
 
 pub(super) fn file_list(
@@ -2086,19 +2333,32 @@ impl Explorer {
         enabled: bool,
     ) -> Stateful<Div> {
         let mode = self.toolbar_mode(key);
+        let pressed = match key {
+            "details-pane" => self.settings.0.0.borrow().details,
+            "preview-pane" => self.settings.0.0.borrow().preview,
+            _ => false,
+        };
+        let foreground = color(if pressed {
+            Role::SelectionText
+        } else if enabled {
+            Role::Ink
+        } else {
+            Role::Muted
+        });
         button_frame(key, enabled)
             .flex()
             .items_center()
             .gap_1()
             .flex_shrink_0()
             .whitespace_nowrap()
+            .when(pressed, |row| {
+                row.bg(color(Role::Selected))
+                    .text_color(foreground)
+                    .hover(|style| style.bg(color(Role::Selected)))
+            })
             .when(mode == DisplayMode::Hidden, |row| row.hidden())
             .when(mode.icons(), |row| {
-                row.child(icon(
-                    symbol,
-                    px(16.),
-                    color(if enabled { Role::Ink } else { Role::Muted }),
-                ))
+                row.child(icon(symbol, px(16.), foreground))
             })
             .when(mode.label(), |row| row.child(label))
             .when(mode == DisplayMode::IconOnly, |row| {
@@ -2161,6 +2421,7 @@ fn visual_icon(
     fallback: Icon,
     image: Option<Arc<RenderImage>>,
     size: u32,
+    full_size: bool,
     tint: Role,
 ) -> AnyElement {
     let side = px(size as f32);
@@ -2181,7 +2442,11 @@ fn visual_icon(
             .justify_center()
             .child(icon(
                 fallback,
-                px((size as f32 * 0.78).clamp(13., 54.)),
+                if full_size {
+                    side
+                } else {
+                    px((size as f32 * 0.78).clamp(13., 54.))
+                },
                 color(tint),
             ))
             .into_any_element()
@@ -2326,10 +2591,49 @@ mod tests {
 
     use gpui::{Overflow, Styled, UniformListScrollHandle};
 
-    use crate::prefs::{GroupBy, Layout};
+    use crate::prefs::{GroupBy, Layout, ViewPrefs};
     use crate::presentation::ShellRow;
+    use unicode_segmentation::UnicodeSegmentation;
 
-    use super::{Items, Projection, file_list, wheel_layout};
+    use super::{Items, Metrics, Projection, file_list, fit_caption, wheel_layout};
+
+    #[test]
+    fn icon_captions_keep_graphemes_and_fit_the_last_line() {
+        let result = fit_caption("か\u{3099}集合👩‍💻日本語", 2, |text| {
+            text.graphemes(true).count() <= 3
+        });
+        assert_eq!(result, ["か\u{3099}集合", "👩‍💻日…"]);
+        assert_eq!(
+            fit_caption("ＡＢＣＤ", 1, |text| text.chars().count() <= 3),
+            ["ＡＢ…"]
+        );
+        assert_eq!(fit_caption("短い", 2, |_| true), ["短い"]);
+    }
+
+    #[test]
+    fn icon_grid_density_retains_the_label_slot_in_narrow_mode() {
+        let layouts = [
+            (Layout::IconsSmall, 20, 1, 92., 55.),
+            (Layout::IconsMedium, 40, 2, 110., 83.),
+            (Layout::IconsLarge, 84, 2, 154., 133.),
+            (Layout::IconsExtraLarge, 140, 2, 207., 189.),
+        ];
+        for (layout, image, lines, previous_width, previous_height) in layouts {
+            let view = ViewPrefs {
+                layout,
+                ..ViewPrefs::default()
+            };
+            let regular = Metrics::new(&view, 800., 14., false);
+            assert_eq!(regular.image, image);
+            assert!(regular.width < previous_width && regular.height < previous_height);
+
+            let narrow = Metrics::new(&view, 56., 22., true);
+            let caption = narrow.caption.unwrap();
+            assert_eq!(caption.lines, lines);
+            assert!(narrow.width <= 56.);
+            assert!(narrow.card_height >= narrow.image as f32 + caption.line_height * lines as f32);
+        }
+    }
 
     #[test]
     fn file_list_leaves_wheel_handling_to_the_files_region() {

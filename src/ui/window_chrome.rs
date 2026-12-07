@@ -53,6 +53,8 @@ struct Chrome {
     quick_access: Option<QuickAccessGeometry>,
     tab_move: Option<TabMove>,
     tab_releases: flume::Sender<TabRelease>,
+    marquee_capture: Option<u64>,
+    capture_losses: flume::Sender<u64>,
     right_drag: Option<RightDrag>,
 }
 
@@ -168,8 +170,12 @@ struct RightDrag {
     moving: bool,
 }
 
-pub(super) fn install(window: &Window, settings: Settings) -> flume::Receiver<TabRelease> {
+pub(super) fn install(
+    window: &Window,
+    settings: Settings,
+) -> (flume::Receiver<TabRelease>, flume::Receiver<u64>) {
     let (tab_releases, releases) = flume::bounded(1);
+    let (capture_losses, losses) = flume::unbounded();
     let id = owner_hwnd(window);
     let hwnd = HWND(id as *mut _);
     if id != 0 && unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, 0) }.as_bool() {
@@ -188,12 +194,32 @@ pub(super) fn install(window: &Window, settings: Settings) -> flume::Receiver<Ta
                     quick_access: None,
                     tab_move: None,
                     tab_releases,
+                    marquee_capture: None,
+                    capture_losses,
                     right_drag: None,
                 },
             );
         });
     }
-    releases
+    (releases, losses)
+}
+
+pub(super) fn set_marquee_capture(window: &Window, gesture: Option<u64>) {
+    with_chrome(HWND(owner_hwnd(window) as *mut _), |chrome| {
+        chrome.marquee_capture = gesture;
+    });
+}
+
+pub(super) fn marquee_threshold(window: &Window) -> gpui::Point<Pixels> {
+    let hwnd = HWND(owner_hwnd(window) as *mut _);
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let threshold = drag_threshold(dpi);
+    let scale = window.scale_factor();
+    point(
+        px(threshold.x as f32 / scale),
+        px(threshold.y as f32 / scale),
+    )
 }
 
 pub(super) fn is_installed(window: &Window) -> bool {
@@ -324,14 +350,17 @@ unsafe extern "system" fn subclass(
         WM_CAPTURECHANGED => {
             take_right_drag(hwnd);
             take_tab_move(hwnd);
+            lose_marquee_capture(hwnd);
         }
         WM_CANCELMODE => {
+            lose_marquee_capture(hwnd);
             cancel_tab_move(hwnd);
             if take_right_drag(hwnd).is_some() {
                 release_capture(hwnd);
             }
         }
         WM_KILLFOCUS => {
+            lose_marquee_capture(hwnd);
             cancel_tab_move(hwnd);
         }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize && cancel_tab_move(hwnd) => {
@@ -346,6 +375,8 @@ unsafe extern "system" fn subclass(
             }
         }
         WM_LBUTTONUP => {
+            // GPUI releases its Win32 capture before dispatching this mouse-up.
+            with_chrome(hwnd, |chrome| chrome.marquee_capture = None);
             if let Some(drag) = take_tab_move(hwnd) {
                 release_capture(hwnd);
                 let mut position = message_point(lparam);
@@ -384,6 +415,14 @@ unsafe extern "system" fn subclass(
         _ => {}
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+fn lose_marquee_capture(hwnd: HWND) {
+    with_chrome(hwnd, |chrome| {
+        if let Some(gesture) = chrome.marquee_capture.take() {
+            let _ = chrome.capture_losses.send(gesture);
+        }
+    });
 }
 
 fn begin_sole_tab(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {

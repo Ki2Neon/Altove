@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::{Appearance, DisplayMode};
+
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum MenuSurface {
     #[default]
@@ -65,6 +67,36 @@ pub(crate) enum MenuKey {
 pub(crate) struct MenuEntry {
     pub key: MenuKey,
     pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<DisplayMode>,
+}
+
+impl MenuEntry {
+    pub(crate) fn new(key: MenuKey) -> Self {
+        Self {
+            key,
+            visible: true,
+            display_mode: None,
+        }
+    }
+
+    pub(crate) fn mode(&self, appearance: &Appearance) -> DisplayMode {
+        if !self.visible {
+            return DisplayMode::Hidden;
+        }
+        self.display_mode.unwrap_or_else(|| match &self.key {
+            MenuKey::Altove(key) => match appearance.item_mode(key) {
+                DisplayMode::Hidden => DisplayMode::Both,
+                mode => mode,
+            },
+            _ => DisplayMode::Both,
+        })
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: DisplayMode) {
+        self.visible = mode != DisplayMode::Hidden;
+        self.display_mode = Some(mode);
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -100,11 +132,9 @@ mod tests {
         let hidden = MenuEntry {
             key: MenuKey::Windows("properties".into()),
             visible: false,
+            display_mode: None,
         };
-        let separator = MenuEntry {
-            key: MenuKey::Separator(7),
-            visible: true,
-        };
+        let separator = MenuEntry::new(MenuKey::Separator(7));
         layouts.set(
             MenuProfile::Combined,
             MenuSurface::Selection,
@@ -141,5 +171,20 @@ mod tests {
                 .get(MenuProfile::Altove, MenuSurface::Recycle)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn legacy_menu_visibility_and_new_display_mode_round_trip() {
+        let mut appearance = Appearance::default();
+        appearance.set_item_mode("menu:open", DisplayMode::Hidden);
+        let legacy = r#"{"key":{"altove":"menu:open"},"visible":true}"#;
+        let mut row: MenuEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(row.mode(&appearance), DisplayMode::Both);
+        row.set_mode(DisplayMode::TextOnly);
+        let row: MenuEntry = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        assert_eq!(row.mode(&appearance), DisplayMode::TextOnly);
+        let hidden: MenuEntry =
+            serde_json::from_str(r#"{"key":{"windows":"properties"},"visible":false}"#).unwrap();
+        assert_eq!(hidden.mode(&appearance), DisplayMode::Hidden);
     }
 }

@@ -6,9 +6,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, Context, FontWeight, ObjectFit, Render, RenderImage,
-    Rgba, SharedString, Window, WindowBounds, WindowKind, WindowOptions, div, img, point,
-    prelude::*, px, size,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, FontWeight, HighlightStyle, ObjectFit,
+    Render, RenderImage, Rgba, SharedString, StyledText, UnderlineStyle, Window, WindowBounds,
+    WindowKind, WindowOptions, canvas, div, fill, img, point, prelude::*, px, size,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -18,8 +18,9 @@ use windows::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_TOP, MA_NOACTIVATE, PostMessageW,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-            WM_CLOSE, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WS_EX_NOACTIVATE,
+            SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW,
+            SetWindowPos, ShowWindow, WM_CLOSE, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
+            WS_EX_NOACTIVATE,
         },
     },
 };
@@ -75,6 +76,7 @@ pub(super) struct ActionItem {
     pub show_title: bool,
     pub check: bool,
     pub shortcut: Option<SharedString>,
+    pub mnemonic: Option<usize>,
     pub trailing: Option<Icon>,
     pub bold: bool,
     pub enabled: bool,
@@ -302,8 +304,10 @@ impl Drop for State {
     fn drop(&mut self) {
         let hwnd = self.hwnd.get();
         if hwnd != 0 {
-            let _ =
-                unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            let hwnd = HWND(hwnd as *mut _);
+            // Shell dialogs can be shown as soon as the action is confirmed.
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         }
     }
 }
@@ -328,6 +332,10 @@ impl Host {
             .borrow()
             .iter()
             .find_map(|(row, bounds)| (*row == index).then_some(*bounds))
+    }
+
+    pub(super) fn row_on_page(&self, index: usize) -> bool {
+        self.0.unavailable.get() || self.row_bounds(index).is_some()
     }
 
     pub(super) fn bounds(&self) -> RECT {
@@ -593,7 +601,9 @@ fn row(entry: &Entry, index: usize, m: &Model) -> AnyElement {
             .min_w_0()
             .truncate()
             .when(item.bold, |label| label.font_weight(FontWeight::SEMIBOLD))
-            .when(item.show_title, |label| label.child(entry.title.clone())),
+            .when(item.show_title, |label| {
+                label.child(menu_caption(entry.title.clone(), item.mnemonic))
+            }),
     )
     .when_some(item.shortcut.clone(), |row, shortcut| {
         row.child(
@@ -608,6 +618,24 @@ fn row(entry: &Entry, index: usize, m: &Model) -> AnyElement {
         row.child(icon(glyph, px(16.), fg))
     })
     .into_any_element()
+}
+
+pub(super) fn menu_caption(title: SharedString, mnemonic: Option<usize>) -> StyledText {
+    let highlight = mnemonic.and_then(|start| {
+        let key = title.get(start..)?.chars().next()?;
+        Some((
+            start..start + key.len_utf8(),
+            HighlightStyle {
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: false,
+                }),
+                ..Default::default()
+            },
+        ))
+    });
+    StyledText::new(title).with_highlights(highlight)
 }
 
 impl Render for MenuWindow {
@@ -626,6 +654,10 @@ impl Render for MenuWindow {
                         row(entry, fit.start + column * fit.rows + index, m)
                     }))
             });
+        let border = m.colors.border;
+        let surface = m.colors.surface;
+        let width = (m.bounds.right - m.bounds.left) as f32;
+        let height = (m.bounds.bottom - m.bounds.top) as f32;
         div()
             .when_some(m.timing.clone(), |menu, (started, windows, painted)| {
                 let rows = m.entries.len();
@@ -645,16 +677,36 @@ impl Render for MenuWindow {
                 })
             })
             .size_full()
-            .border_1()
-            .border_color(m.colors.border)
-            .rounded_lg()
-            .bg(m.colors.surface)
-            .p(px(PADDING))
+            .relative()
+            .p(px(PADDING + 1.))
             .font_family(m.family.clone())
             .text_size(px(m.font))
             .text_color(m.colors.ink)
             .flex()
             .flex_col()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        let scale = window.scale_factor();
+                        let rim = px(1. / scale);
+                        // The first frame is drawn while the hidden HWND still has its
+                        // creation size. Paint to the client size used by SetWindowPos.
+                        let viewport = size(px(width / scale), px(height / scale));
+                        let outer = Bounds::new(point(px(0.), px(0.)), viewport);
+                        let radius = px(6.).min(viewport.width / 2.).min(viewport.height / 2.);
+                        window.paint_quad(fill(outer, border).corner_radii(radius));
+                        if viewport.width > rim * 2. && viewport.height > rim * 2. {
+                            window.paint_quad(
+                                fill(outer.inset(rim), surface)
+                                    .corner_radii((radius - rim).max(px(0.))),
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(div().flex().gap(px(COLUMN_GAP)).children(columns))
             .when(fit.pages > 1, |menu| {
                 let owner = m.owner;

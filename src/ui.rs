@@ -2,6 +2,7 @@ mod address;
 mod controls;
 pub(crate) mod icons;
 mod layout;
+mod marquee;
 mod model;
 mod navigation;
 mod scrolling;
@@ -54,6 +55,8 @@ enum Command {
     FocusAddress,
     FocusSearch,
     Settings,
+    ToggleDetailsPane,
+    TogglePreviewPane,
     NewTab,
     NewWindow,
     MergeWindows,
@@ -127,8 +130,20 @@ pub fn bind_keys(app: &mut App) {
         KeyBinding::new("delete", Shortcut(Delete), rows),
         KeyBinding::new("shift-delete", Shortcut(DeletePermanently), rows),
         KeyBinding::new("shift-f10", Shortcut(ContextMenu), rows),
+        KeyBinding::new("menu", Shortcut(ContextMenu), rows),
         KeyBinding::new("alt-enter", Shortcut(Properties), rows),
     ]);
+    app.intercept_keystrokes(|event, window, app| {
+        if let Some(explorer) = window.root::<Explorer>().flatten() {
+            explorer.update(app, |explorer, cx| {
+                if explorer.handle_popup_shortcut(&event.keystroke, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 #[derive(Clone)]
@@ -239,9 +254,10 @@ fn open_window(
             if let Some(bounds) = placement {
                 window_chrome::place_new_window(window, bounds);
             }
-            let tab_releases = window_chrome::install(window, settings.clone());
+            let (tab_releases, capture_losses) = window_chrome::install(window, settings.clone());
             app.new(|cx| {
                 Explorer::receive(tab_releases, Explorer::finish_sole_tab_move, window, cx);
+                Explorer::receive(capture_losses, Explorer::marquee_capture_lost, window, cx);
                 Explorer::new(location, home, settings, adopted, ordinal, window, cx)
             })
         },
@@ -498,6 +514,7 @@ pub struct Explorer {
     home: PathBuf,
     settings: Settings,
     layout: layout::LayoutState,
+    marquee: marquee::Selection,
     address: Entity<Input>,
     completion: address::Completion,
     query: Entity<Input>,
@@ -565,6 +582,7 @@ impl Explorer {
             if !window.is_window_active() {
                 this.completion.invalidate();
                 this.finish_item_mode_paint();
+                this.cancel_marquee(window, cx);
                 this.cancel_tab_drag(window, cx);
                 if this.popup.is_some() {
                     this.dismiss_menu();
@@ -612,6 +630,7 @@ impl Explorer {
             home,
             settings,
             layout,
+            marquee: marquee::Selection::default(),
             address,
             completion: address::Completion::default(),
             query,
@@ -768,7 +787,11 @@ impl Explorer {
             self.dismiss_menu();
             self.popup = None;
             self.completion.invalidate();
-            self.completion.filled = None;
+            if !matches!(navigation, Navigation::Refresh)
+                || self.tabs[index].location.as_ref() != Some(&location)
+            {
+                self.completion.filled = None;
+            }
         }
         let tab = &mut self.tabs[index];
         tab.generation += 1;
@@ -872,7 +895,7 @@ impl Explorer {
         }
     }
 
-    fn browse_event(&mut self, event: browser::Event, _: &mut Window, cx: &mut Context<Self>) {
+    fn browse_event(&mut self, event: browser::Event, window: &mut Window, cx: &mut Context<Self>) {
         if let browser::Event::Changed { view, path } = event {
             if let Some(index) = self.find_tab(view) {
                 self.refresh(index, path, cx);
@@ -915,6 +938,12 @@ impl Explorer {
                 warning,
                 ..
             } => {
+                let resume_completion = index == self.active
+                    && self.address_edit
+                    && self.tabs[index].pending.as_ref().is_some_and(|pending| {
+                        matches!(pending.navigation, Navigation::Refresh)
+                            && self.tabs[index].path() == Some(path.as_path())
+                    });
                 self.finish_listing(
                     index,
                     Location::Folder(path),
@@ -923,6 +952,9 @@ impl Explorer {
                     warning,
                     cx,
                 );
+                if resume_completion && self.tabs[index].pending.is_none() {
+                    self.schedule_address_completion(window, cx);
+                }
             }
             browser::Event::Failed { path, message, .. } => {
                 self.failed_listing(
@@ -1380,7 +1412,11 @@ impl Explorer {
             return;
         };
         let options = self.listing_options(&parent);
-        let (response, results) = flume::bounded(1);
+        let priority_paths = std::iter::once(self.home.clone())
+            .chain(self.known_folders.iter().map(|folder| folder.path.clone()))
+            .filter(|path| path.starts_with(&parent))
+            .collect();
+        let (response, results) = flume::bounded(2);
         let generation = self.completion.generation;
         let view_id = self.current().id;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1388,6 +1424,7 @@ impl Explorer {
         let request = address::Request {
             parent,
             query: query.to_owned(),
+            priority_paths,
             options,
             cancel,
             response,
@@ -1402,8 +1439,9 @@ impl Explorer {
             if cx.update(|_, app| address::enqueue(request, app)).is_err() {
                 return;
             }
-            if let Ok(candidates) = results.recv_async().await {
-                let _ = view.update_in(cx, |this, window, cx| {
+            while let Ok(batch) = results.recv_async().await {
+                let finished = batch.finished;
+                let applied = view.update_in(cx, |this, window, cx| {
                     let input = this.address.read(cx);
                     if this.completion.generation == generation
                         && this.current().id == view_id
@@ -1413,11 +1451,18 @@ impl Explorer {
                         && !input.is_composing()
                         && input.value() == text
                     {
-                        this.completion.cancel = None;
-                        this.completion.candidates = candidates;
+                        if finished {
+                            this.completion.cancel = None;
+                        }
+                        this.completion.update_candidates(batch.candidates);
                         cx.notify();
+                        return true;
                     }
+                    false
                 });
+                if finished || !matches!(applied, Ok(true)) {
+                    break;
+                }
             }
         })
         .detach();
@@ -1429,7 +1474,12 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(path) = self.completion.candidates.get(index).cloned() {
+        if let Some(path) = self
+            .completion
+            .candidates
+            .get(index)
+            .map(|item| item.destination().to_path_buf())
+        {
             window.focus(&self.list_focus);
             self.visit(path, cx);
         }
@@ -1461,9 +1511,13 @@ impl Explorer {
                 )
             }
             "tab" => {
-                let path =
-                    self.completion.candidates[self.completion.selected.unwrap_or(0)].clone();
-                let text = format!("{}\\", path.to_string_lossy());
+                let path = self.completion.candidates[self.completion.selected.unwrap_or(0)]
+                    .destination()
+                    .to_path_buf();
+                let mut text = path.to_string_lossy().into_owned();
+                if !text.ends_with(['\\', '/']) {
+                    text.push('\\');
+                }
                 self.completion.filled = Some((text.clone(), path));
                 self.address.update(cx, |input, cx| input.set(text, cx));
                 self.schedule_address_completion(window, cx);
@@ -2073,7 +2127,9 @@ impl Explorer {
     }
 
     fn dispatch(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if command == Command::ClearSelection && self.cancel_tab_drag(window, cx) {
+        if command == Command::ClearSelection
+            && (self.cancel_marquee(window, cx) || self.cancel_tab_drag(window, cx))
+        {
             return;
         }
         if self.handle_popup_command(command, window, cx) {
@@ -2123,6 +2179,7 @@ impl Explorer {
             ChooseFolder => self.choose(window, cx),
             FocusAddress => self.edit_address(window, cx),
             Settings => self.toggle_settings(window, cx),
+            ToggleDetailsPane | TogglePreviewPane => self.toggle_pane_preference(command, cx),
             FocusSearch => {
                 window.focus(&self.query.read(cx).focus);
                 self.query.update(cx, Input::select_all);

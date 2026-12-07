@@ -25,6 +25,8 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `NativeMenu` は Windows が生成するクラシックメニューのウィンドウとその描画を検証する。選択した項目の実行はこのケースの対象外。
 - `ThemedWindowsMenu` は「Altove＋Windows」と「Windows（テーマに連動）」で Shell 項目を取得し、所有ウィンドウの外まで Dracula 配色で描画して Esc で閉じることを検証する。
 - `MenuCascade` は親を残すサブメニューのホバー展開、親子間のポインター移動、キーボード操作、別の枝への切替、メニュー外クリックによる終了を検証する。
+- `MenuKeyboard` はメニューキー、V・Alt+V のアクセスキー、F5 のショートカット、親子メニューの四辺を検証する。
+- `MenuEditing` は右クリック設定の行をドラッグし、挿入線、並び順、移動した項目の表示方法が保存されることを検証する。
 - `MenuTiming` は同じフォルダーの Windows メニューを12回開く。非表示デスクトップ内の待機ヘルパーを交互に停止し、起動直後と準備済みのヘルパーを比較する。`menu-timing.csv` に表示を最初に取得した時刻と Shell 項目の受信時間を出す。
 - `WorkspaceLayout` はナビと一覧、一覧と右ペイン、詳細とプレビューの境界をドラッグし、描画位置と保存された寸法を検証する。
 - `ColumnInsertion` は詳細列を先頭にドラッグし、挿入線の描画と並べ替えの保存を検証する。
@@ -38,6 +40,10 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `ItemDisplayModes` は「項目の表示」で左ドラッグを始めた表示方法が複数行に適用されること、ボタンを離すと適用が止まること、Shift＋クリックの逆順の範囲適用が保存されることを検証する。
 - `JapaneseInput` は IME の開始・キャンセルメッセージでアドレス欄の選択が残り、日本語と絵文字を含むフォルダー名を UTF-16 の文字メッセージで入力できることを検証する。
 - `ExplorerMouse` は単独タブのドラッグによるウィンドウ移動、複数タブのドラッグ中のクイックアクセス行の位置、元ウィンドウの一覧にドロップしたときの切り離し先の画面座標、Ctrl＋ホイールの表示切替、フォルダーとタブの中クリック、フォルダーのシングルクリックを検証する。
+- `MarqueeSelection` は空白からの逆方向の矩形選択、下端での自動スクロール、Esc で選択が元に戻ることを検証する。
+- `DescendantAddress` は配下の候補、監視による再読込後の候補の復元、ファイル候補から親フォルダーへの移動を検証する。
+- `PaneToolbar` は狭幅でもツールバーの右端から詳細・プレビューを独立して切り替え、設定を開けることを検証する。
+- `IconLabels` はアイコン表示4サイズで、日本語や長い名称がアイコンと同時に表示されることを検証する。
 
 ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。このビルドでは、テストランナーが指定した非入力デスクトップ上でのみ最前面チェックを省き、Windows のメニューを実際に描画する。通常の Release の最前面制御は、このケースでは未検証。`-Binary` と `NativeMenu` を併用するなら、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
 

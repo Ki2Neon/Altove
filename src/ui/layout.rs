@@ -77,6 +77,18 @@ pub(super) const TOOLBAR_COMMANDS: &[(Command, &str, &str, Icon)] = &[
         "ファイルの場所を開く",
         Icon::FolderOpen,
     ),
+    (
+        Command::ToggleDetailsPane,
+        "details-pane",
+        "詳細ペイン",
+        Icon::ViewColumn,
+    ),
+    (
+        Command::TogglePreviewPane,
+        "preview-pane",
+        "プレビューペイン",
+        Icon::Preview,
+    ),
     (Command::Settings, "settings", "設定", Icon::Settings),
 ];
 
@@ -299,7 +311,7 @@ impl LayoutState {
         let info = TextFit::measure(window, "プレビュー", 48., appearance);
         let toolbar = TextFit::measure(
             window,
-            "新規フォルダー 切り取り コピー 貼り付け 名前変更 削除 表示 並べ替え グループ 設定",
+            "新規フォルダー 切り取り コピー 貼り付け 名前変更 削除 表示 並べ替え グループ 詳細ペイン プレビューペイン 設定",
             300.,
             appearance,
         );

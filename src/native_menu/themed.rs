@@ -81,6 +81,7 @@ pub struct ThemedContent {
 pub struct ThemedRow {
     pub title: String,
     pub shortcut: Option<String>,
+    pub mnemonic: Option<usize>,
     pub kind: ThemedRowKind,
     pub enabled: bool,
     pub checked: bool,
@@ -484,8 +485,8 @@ impl<'a> Session<'a> {
             return None;
         };
 
-        let (title, shortcut) = if kind == ThemedRowKind::Separator {
-            (String::new(), None)
+        let (title, shortcut, mnemonic) = if kind == ThemedRowKind::Separator {
+            (String::new(), None, None)
         } else {
             item_label(menu, position, item.cch)?
         };
@@ -504,6 +505,7 @@ impl<'a> Session<'a> {
             ThemedRow {
                 title,
                 shortcut,
+                mnemonic,
                 enabled: (item.fState & MFS_DISABLED).0 == 0,
                 checked: (item.fState & MFS_CHECKED).0 != 0,
                 default_item: (item.fState & MFS_DEFAULT).0 != 0,
@@ -679,7 +681,7 @@ pub(super) fn worker(
                 }
                 invoke(
                     &context,
-                    host.0,
+                    parent,
                     ordinal,
                     POINT {
                         x: request.x,
@@ -795,7 +797,11 @@ fn menu_item(mask: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_MASK) -> M
     }
 }
 
-fn item_label(menu: HMENU, position: u32, length: u32) -> Option<(String, Option<String>)> {
+fn item_label(
+    menu: HMENU,
+    position: u32,
+    length: u32,
+) -> Option<(String, Option<String>, Option<usize>)> {
     if !(1..=MAX_LABEL_UNITS).contains(&length) {
         return None;
     }
@@ -809,16 +815,19 @@ fn item_label(menu: HMENU, position: u32, length: u32) -> Option<(String, Option
     ))
 }
 
-fn display_label(label: &str) -> Option<(String, Option<String>)> {
+fn display_label(label: &str) -> Option<(String, Option<String>, Option<usize>)> {
     let (title, shortcut) = label
         .split_once('\t')
         .map_or((label, None), |(title, key)| (title, Some(key)));
     let mut chars = title.trim().chars().peekable();
     let mut display = String::new();
+    let mut mnemonic = None;
     while let Some(character) = chars.next() {
         if character == '&' {
             if chars.next_if_eq(&'&').is_some() {
                 display.push('&');
+            } else if mnemonic.is_none() && chars.peek().is_some_and(|key| !key.is_whitespace()) {
+                mnemonic = Some(display.len());
             }
         } else {
             display.push(character);
@@ -828,6 +837,7 @@ fn display_label(label: &str) -> Option<(String, Option<String>)> {
         (
             display,
             shortcut.filter(|key| !key.is_empty()).map(str::to_owned),
+            mnemonic,
         )
     })
 }
@@ -904,7 +914,7 @@ fn copy_bitmap(bitmap: HBITMAP, budget: usize) -> Option<MenuBitmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
     use windows::{
         Win32::{
             Foundation::{E_NOTIMPL, S_OK},
@@ -923,6 +933,7 @@ mod tests {
             .map(|verb| ThemedRow {
                 title: String::new(),
                 shortcut: None,
+                mnemonic: None,
                 kind: ThemedRowKind::Command(0),
                 enabled: true,
                 checked: false,
@@ -947,11 +958,11 @@ mod tests {
     fn themed_labels_keep_literal_ampersands_and_shortcut_text() {
         assert_eq!(
             display_label("&Foo && Bar\tCtrl+F"),
-            Some(("Foo & Bar".into(), Some("Ctrl+F".into())))
+            Some(("Foo & Bar".into(), Some("Ctrl+F".into()), Some(0)))
         );
         assert_eq!(
             display_label("フォルダー(&F)"),
-            Some(("フォルダー(F)".into(), None))
+            Some(("フォルダー(F)".into(), None, Some("フォルダー(".len())))
         );
         assert_eq!(display_label("&"), None);
     }
@@ -993,7 +1004,7 @@ mod tests {
     #[implement(IContextMenu3)]
     struct DynamicMenu {
         child: HMENU,
-        invoked: Arc<AtomicU32>,
+        invoked: Arc<Mutex<Option<(u32, isize)>>>,
     }
 
     impl IContextMenu_Impl for DynamicMenu_Impl {
@@ -1002,8 +1013,9 @@ mod tests {
         }
 
         fn InvokeCommand(&self, command: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
-            let ordinal = unsafe { (*command).lpVerb.0 } as u32;
-            self.invoked.store(ordinal, Ordering::Relaxed);
+            let command = unsafe { &*command };
+            *self.invoked.lock().unwrap() =
+                Some((command.lpVerb.0 as u32, command.hwnd.0 as isize));
             Ok(())
         }
 
@@ -1042,7 +1054,7 @@ mod tests {
                         self.child,
                         MF_STRING,
                         (FIRST_NATIVE_ID + 3) as usize,
-                        w!("Dynamic &Action"),
+                        w!("Dynamic &Action\tCtrl+R"),
                     )
                 }?;
             }
@@ -1051,13 +1063,13 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_submenu_populates_on_open_and_keeps_original_ordinal() {
+    fn dynamic_submenu_preserves_keys_and_invokes_original_ordinal_with_owner() {
         let root = Popup(unsafe { CreatePopupMenu() }.unwrap());
         let child = unsafe { CreatePopupMenu() }.unwrap();
         let other = unsafe { CreatePopupMenu() }.unwrap();
         unsafe { AppendMenuW(root.0, MF_POPUP, child.0 as usize, w!("&Expand")) }.unwrap();
         unsafe { AppendMenuW(root.0, MF_POPUP, other.0 as usize, w!("Other")) }.unwrap();
-        let invoked = Arc::new(AtomicU32::new(u32::MAX));
+        let invoked = Arc::new(Mutex::new(None));
         let handler: IContextMenu3 = DynamicMenu {
             child,
             invoked: invoked.clone(),
@@ -1078,6 +1090,7 @@ mod tests {
         );
         let (root_content, _) = session.content(0);
         assert_eq!(root_content.rows[0].kind, ThemedRowKind::Submenu(0));
+        assert_eq!(root_content.rows[0].mnemonic, Some(0));
         assert_eq!(unsafe { GetMenuItemCount(Some(child)) }, 0);
         session.open(0, 0).unwrap();
         let (nested, _) = session.content(1);
@@ -1086,11 +1099,14 @@ mod tests {
         assert_eq!(nested.ancestors, [root_content.branch]);
         assert_eq!(nested.title.as_deref(), Some("Expand"));
         assert_eq!(nested.rows[0].title, "Dynamic Action");
+        assert_eq!(nested.rows[0].mnemonic, Some("Dynamic ".len()));
+        assert_eq!(nested.rows[0].shortcut.as_deref(), Some("Ctrl+R"));
         let Node::Command(command) = session.node(1, 0).unwrap() else {
             panic!("expected a Windows command")
         };
-        invoke(&context, HWND::default(), command, POINT::default()).unwrap();
-        assert_eq!(invoked.load(Ordering::Relaxed), 3);
+        let owner = MenuWindow::new().unwrap();
+        invoke(&context, owner.0, command, POINT::default()).unwrap();
+        assert_eq!(*invoked.lock().unwrap(), Some((3, owner.0.0 as isize)));
         session.open(0, 1).unwrap();
         let (sibling, _) = session.content(2);
         assert_eq!(sibling.title.as_deref(), Some("Other"));
@@ -1120,7 +1136,7 @@ mod tests {
         unsafe { SetMenuItemInfoW(root.0, 0, true, &item) }.unwrap();
         let handler: IContextMenu3 = DynamicMenu {
             child: HMENU::default(),
-            invoked: Arc::new(AtomicU32::new(u32::MAX)),
+            invoked: Arc::new(Mutex::new(None)),
         }
         .into();
         let context = handler.cast::<IContextMenu>().unwrap();

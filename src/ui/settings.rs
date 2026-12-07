@@ -10,6 +10,7 @@ use crate::{
     prefs::{
         Column, ColumnPrefs, ContextMenuStyle, DisplayMode, NarrowMode, OpenClick, Preferences,
         Startup, ViewPrefs,
+        context_layouts::{MenuKey, MenuProfile, MenuSurface},
     },
     theme::{self, ColorTheme, Role, Theme, ThemeChoice, ThemeKind, color, scrim},
     ui::{
@@ -19,7 +20,10 @@ use crate::{
     },
 };
 
-use super::{Choice, Control, Explorer, LAYOUTS, Toggle, column_label, layout_label};
+use super::{
+    Choice, Control, Explorer, LAYOUTS, Toggle, column_label, context_layout::menu_entries,
+    layout_label,
+};
 
 #[path = "theme_editor.rs"]
 mod theme_editor;
@@ -33,7 +37,7 @@ pub(in crate::ui) struct SettingsPanel {
     wheel: WheelState,
     font_picker: bool,
     fonts: Option<Vec<String>>,
-    item_mode_anchor: Option<String>,
+    item_mode_anchor: Option<ItemModeKey>,
     item_mode_paint: Option<ItemModePaint>,
     advanced_display: bool,
     theme_editor: Option<ThemeEditor>,
@@ -42,16 +46,22 @@ pub(in crate::ui) struct SettingsPanel {
 
 #[derive(Clone)]
 pub(super) struct ItemModeRow {
-    keys: Rc<[String]>,
-    index: usize,
+    pub(super) keys: Rc<[ItemModeKey]>,
+    pub(super) index: usize,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) enum ItemModeKey {
+    Appearance(String),
+    Menu(MenuProfile, MenuSurface, MenuKey),
 }
 
 impl ItemModeRow {
-    fn key(&self) -> &str {
+    fn key(&self) -> &ItemModeKey {
         &self.keys[self.index]
     }
 
-    fn range_from(&self, anchor: Option<&str>) -> RangeInclusive<usize> {
+    fn range_from(&self, anchor: Option<&ItemModeKey>) -> RangeInclusive<usize> {
         let first = anchor
             .and_then(|key| self.keys.iter().position(|visible| visible == key))
             .unwrap_or(self.index);
@@ -61,7 +71,7 @@ impl ItemModeRow {
 
 struct ItemModePaint {
     mode: DisplayMode,
-    last: String,
+    last: ItemModeKey,
     changed: bool,
 }
 
@@ -937,11 +947,13 @@ impl Explorer {
                     }));
                 }
                 if includes(&[
-                    "Altove Windows メニュー 項目 並べ替え 表示 非表示 セパレーター 区切り線 追加 削除 menu layout reorder separator hidden",
+                    "Altove Windows メニュー 項目 並べ替え 表示 アイコン 文字 非表示 セパレーター 区切り線 追加 削除 menu layout reorder separator hidden icon text",
                 ]) {
                     rows.extend(self.menu_layout_settings(cx));
                 }
-                self.display_settings(category, filter, prefs, cx, &mut rows);
+                if filter.searching() || self.menu_editor.show_defaults {
+                    self.display_settings(category, filter, prefs, cx, &mut rows);
+                }
             }
             Category::Places => {
                 let startups = [
@@ -1200,7 +1212,7 @@ impl Explorer {
             .collect();
         let (heading, mut items) = match category {
             Category::Toolbar => ("項目の表示", toolbar),
-            Category::ContextMenu => ("Altove メニューのアイコンと文字", self.menu_display_items()),
+            Category::ContextMenu => ("サブメニュー・共通の既定表示", self.menu_display_items()),
             Category::Places => (
                 "ナビゲーションのアイコンと文字",
                 self.navigation_display_items(),
@@ -1210,7 +1222,10 @@ impl Explorer {
         items.retain(|(_, title)| {
             filter.includes(category, &[heading, title, "アイコン 文字 非表示"])
         });
-        let keys: Rc<[String]> = items.iter().map(|(key, _)| key.clone()).collect();
+        let keys: Rc<[ItemModeKey]> = items
+            .iter()
+            .map(|(key, _)| ItemModeKey::Appearance(key.clone()))
+            .collect();
         if keys.is_empty() {
             return;
         }
@@ -1239,26 +1254,33 @@ impl Explorer {
                     this.paint_item_mode(&paint_item, event, cx);
                 }))
                 .child(div().min_w(px(146.)).flex_1().child(title))
-                .children(
-                    [
-                        (DisplayMode::Both, "アイコン＋文字"),
-                        (DisplayMode::IconOnly, "アイコン"),
-                        (DisplayMode::TextOnly, "文字"),
-                        (DisplayMode::Hidden, "非表示"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (mode, title))| {
-                        self.control_button(
-                            ("display-mode", index),
-                            Choice::new(title, Control::ItemMode(item.clone(), mode))
-                                .marked(selected == mode),
-                            cx,
-                        )
-                    }),
-                )
+                .children(self.display_mode_buttons(&item, selected, cx))
                 .into_any_element()
         }));
+    }
+
+    pub(super) fn display_mode_buttons(
+        &self,
+        item: &ItemModeRow,
+        selected: DisplayMode,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        [
+            (DisplayMode::Both, "アイコン＋文字"),
+            (DisplayMode::IconOnly, "アイコン"),
+            (DisplayMode::TextOnly, "文字"),
+            (DisplayMode::Hidden, "非表示"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (mode, title))| {
+            self.control_button(
+                ("display-mode", index),
+                Choice::new(title, Control::ItemMode(item.clone(), mode)).marked(selected == mode),
+                cx,
+            )
+        })
+        .collect()
     }
 
     pub(super) fn begin_item_mode_paint(
@@ -1294,8 +1316,8 @@ impl Explorer {
         let anchor = self
             .settings_panel
             .item_mode_anchor
-            .as_deref()
-            .filter(|key| extend && item.keys.iter().any(|visible| visible.as_str() == *key));
+            .as_ref()
+            .filter(|key| extend && item.keys.contains(key));
         let range = item.range_from(anchor);
         if anchor.is_none() {
             self.settings_panel.item_mode_anchor = Some(item.key().to_owned());
@@ -1305,7 +1327,7 @@ impl Explorer {
         }
     }
 
-    fn paint_item_mode(
+    pub(super) fn paint_item_mode(
         &mut self,
         item: &ItemModeRow,
         event: &MouseMoveEvent,
@@ -1318,7 +1340,7 @@ impl Explorer {
         let Some(mut paint) = self.settings_panel.item_mode_paint.take() else {
             return;
         };
-        if paint.last != item.key() {
+        if &paint.last != item.key() && item.keys.contains(&paint.last) {
             let range = item.range_from(Some(&paint.last));
             paint.changed |= self.apply_item_modes(&item.keys[range], paint.mode, cx);
             item.key().clone_into(&mut paint.last);
@@ -1326,13 +1348,35 @@ impl Explorer {
         self.settings_panel.item_mode_paint = Some(paint);
     }
 
-    fn apply_item_modes(&self, keys: &[String], mode: DisplayMode, cx: &mut Context<Self>) -> bool {
+    fn apply_item_modes(
+        &self,
+        keys: &[ItemModeKey],
+        mode: DisplayMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut prefs = self.settings.0.0.borrow_mut();
         let mut changed = false;
-        for key in keys {
-            if prefs.appearance.item_mode(key) != mode {
-                prefs.appearance.set_item_mode(key, mode);
-                changed = true;
+        if let Some(ItemModeKey::Menu(profile, surface, _)) = keys.first() {
+            let mut entries = menu_entries(&prefs, *profile, *surface);
+            for entry in &mut entries {
+                if keys.iter().any(|key| matches!(key, ItemModeKey::Menu(_, _, menu_key) if *menu_key == entry.key))
+                    && entry.mode(&prefs.appearance) != mode
+                {
+                    entry.set_mode(mode);
+                    changed = true;
+                }
+            }
+            if changed {
+                prefs.context_layouts.set(*profile, *surface, entries);
+            }
+        } else {
+            for key in keys {
+                if let ItemModeKey::Appearance(key) = key
+                    && prefs.appearance.item_mode(key) != mode
+                {
+                    prefs.appearance.set_item_mode(key, mode);
+                    changed = true;
+                }
             }
         }
         drop(prefs);
@@ -1351,7 +1395,7 @@ impl Explorer {
         }
     }
 
-    fn reset_item_mode_selection(&mut self) {
+    pub(super) fn reset_item_mode_selection(&mut self) {
         self.finish_item_mode_paint();
         self.settings_panel.item_mode_anchor = None;
     }
@@ -1423,23 +1467,22 @@ impl Explorer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Category, ContextMenuStyle, Filter, ItemModeRow, Theme, ThemeKind};
+    use super::{Category, ContextMenuStyle, Filter, ItemModeKey, ItemModeRow, Theme, ThemeKind};
 
     #[test]
     fn item_mode_ranges_include_both_ends_and_use_the_visible_order() {
-        let keys: std::rc::Rc<[String]> = ["one", "three", "five"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let key = |value: &str| ItemModeKey::Appearance(value.to_owned());
+        let keys: std::rc::Rc<[ItemModeKey]> =
+            ["one", "three", "five"].into_iter().map(key).collect();
         let top = ItemModeRow {
             keys: keys.clone(),
             index: 0,
         };
         let bottom = ItemModeRow { keys, index: 2 };
-        assert_eq!(top.range_from(Some("five")), 0..=2);
-        assert_eq!(bottom.range_from(Some("one")), 0..=2);
-        assert_eq!(bottom.range_from(Some("two")), 2..=2);
-        assert_eq!(bottom.range_from(Some("five")), 2..=2);
+        assert_eq!(top.range_from(Some(&key("five"))), 0..=2);
+        assert_eq!(bottom.range_from(Some(&key("one"))), 0..=2);
+        assert_eq!(bottom.range_from(Some(&key("two"))), 2..=2);
+        assert_eq!(bottom.range_from(Some(&key("five"))), 2..=2);
     }
 
     #[test]

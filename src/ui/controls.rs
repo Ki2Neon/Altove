@@ -44,6 +44,8 @@ mod cascade;
 mod context_layout;
 #[path = "menu_editor.rs"]
 mod menu_editor;
+#[path = "menu_shortcuts.rs"]
+mod menu_shortcuts;
 #[path = "menu_window.rs"]
 mod menu_window;
 #[path = "settings.rs"]
@@ -167,6 +169,7 @@ impl ShellContent {
 struct ShellRow {
     title: String,
     shortcut: Option<SharedString>,
+    mnemonic: Option<usize>,
     kind: ThemedRowKind,
     enabled: bool,
     checked: bool,
@@ -189,6 +192,7 @@ impl From<ThemedContent> for ShellContent {
                 .map(|row| ShellRow {
                     title: row.title,
                     shortcut: row.shortcut.map(SharedString::from),
+                    mnemonic: row.mnemonic,
                     kind: row.kind,
                     enabled: row.enabled,
                     checked: row.checked,
@@ -216,6 +220,7 @@ enum ShellChoice {
         request: u64,
         image: Option<Arc<RenderImage>>,
         shortcut: Option<SharedString>,
+        mnemonic: Option<usize>,
         default_item: bool,
     },
 }
@@ -279,6 +284,27 @@ impl Toggle {
             Self::Preview => prefs.preview,
             Self::Recents => prefs.show_recents,
         }
+    }
+}
+
+impl Explorer {
+    pub(super) fn toggle_pane_preference(&mut self, command: Command, cx: &mut Context<Self>) {
+        let toggle = match command {
+            Command::ToggleDetailsPane => Toggle::Details,
+            Command::TogglePreviewPane => Toggle::Preview,
+            _ => return,
+        };
+        self.toggle_preference(toggle, cx);
+    }
+
+    fn toggle_preference(&mut self, toggle: Toggle, cx: &mut Context<Self>) {
+        self.change_preferences(
+            |prefs| {
+                let value = toggle.field(prefs);
+                *value = !*value;
+            },
+            cx,
+        );
     }
 }
 
@@ -422,6 +448,7 @@ struct Choice {
     focused: bool,
     native_key: Option<String>,
     force_visible: bool,
+    display_mode: Option<DisplayMode>,
 }
 
 impl Choice {
@@ -436,6 +463,7 @@ impl Choice {
             focused: false,
             native_key: None,
             force_visible: false,
+            display_mode: None,
         }
     }
 
@@ -834,14 +862,15 @@ impl Explorer {
                     self.dismiss_menu();
                     return;
                 }
+                // Drop and hide the owned windows before waking the invoking Shell helper.
+                if fallback.themed {
+                    self.discard_popup();
+                    cx.notify();
+                }
                 if self.native.confirm(event.token)
                     && let Some((_, _, fallback)) = &mut self.active_menu
                 {
                     fallback.confirmed = true;
-                    if fallback.themed {
-                        self.discard_popup();
-                        cx.notify();
-                    }
                 }
                 return;
             }
@@ -1279,6 +1308,7 @@ impl Explorer {
                     request: content.request,
                     image: row.image.clone(),
                     shortcut: row.shortcut.clone(),
+                    mnemonic: row.mnemonic,
                     default_item: row.default_item,
                 }),
             )
@@ -1565,6 +1595,8 @@ impl Explorer {
 
     fn popup_window_entry(&self, choice: &Choice, focused: bool) -> menu_window::Entry {
         use menu_window::{ActionItem, Entry, EntryKind};
+        let mode = self.choice_mode(choice);
+        let mut title = choice.title.clone();
         let kind = match &choice.control {
             Control::ShellChoice(ShellChoice::Divider) => EntryKind::Separator,
             Control::ShellChoice(ShellChoice::Label) => EntryKind::Label,
@@ -1572,16 +1604,18 @@ impl Explorer {
                 action,
                 image,
                 shortcut,
+                mnemonic,
                 default_item,
                 ..
             }) => EntryKind::Action(Box::new(ActionItem {
                 control: choice.control.clone(),
                 icon: None,
-                bitmap: image.clone(),
+                bitmap: image.clone().filter(|_| mode.icons()),
                 reserve_icon: true,
-                show_title: true,
+                show_title: mode.label() || image.is_none(),
                 check: choice.marked,
                 shortcut: shortcut.clone(),
+                mnemonic: *mnemonic,
                 trailing: match action {
                     ThemedAction::Open { .. } => Some(Icon::ChevronRight),
                     ThemedAction::Back { .. } => Some(Icon::ArrowLeft),
@@ -1593,7 +1627,8 @@ impl Explorer {
             })),
             control => {
                 let (glyph, check) = choice.glyphs(true);
-                let mode = self.choice_mode(choice);
+                let (caption, mnemonic, shortcut) = menu_shortcuts::local_caption(title, control);
+                title = caption;
                 EntryKind::Action(Box::new(ActionItem {
                     control: control.clone(),
                     icon: glyph.filter(|_| mode.icons()),
@@ -1601,7 +1636,8 @@ impl Explorer {
                     reserve_icon: false,
                     show_title: mode.label() || glyph.is_none(),
                     check,
-                    shortcut: None,
+                    shortcut: shortcut.map(SharedString::from),
+                    mnemonic,
                     trailing: matches!(control, Control::Show(..)).then_some(Icon::ChevronRight),
                     bold: false,
                     enabled: choice.enabled,
@@ -1609,10 +1645,7 @@ impl Explorer {
                 }))
             }
         };
-        Entry {
-            title: choice.title.clone(),
-            kind,
-        }
+        Entry { title, kind }
     }
 
     fn control_button(
@@ -1643,6 +1676,11 @@ impl Explorer {
         let item_mode = match &control {
             Control::ItemMode(item, mode) => Some((item.clone(), *mode)),
             _ => None,
+        };
+        let (title, mnemonic, shortcut) = if !self.modal_settings && self.popup.is_some() {
+            menu_shortcuts::local_caption(title, &control)
+        } else {
+            (title, None, None)
         };
         let handles_mouse_press = item_mode.is_some();
         let highlighted = marked || focused;
@@ -1713,14 +1751,23 @@ impl Explorer {
                 row.child(
                     div()
                         .min_w_0()
-                        .when(submenu || check_at_end || swatches.is_some(), |label| {
-                            label.flex_1()
-                        })
-                        .child(title.clone()),
+                        .when(
+                            submenu || check_at_end || swatches.is_some() || shortcut.is_some(),
+                            |label| label.flex_1(),
+                        )
+                        .child(menu_window::menu_caption(title.clone(), mnemonic)),
                 )
             })
             .when(mode == DisplayMode::IconOnly && leading.is_some(), |row| {
                 row.tooltip(move |_, app| app.new(|_| LabelTooltip(title.clone())).into())
+            })
+            .when_some(shortcut, |row, shortcut| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(color(Role::Muted))
+                        .child(shortcut),
+                )
             })
             .when(check_at_end, |row| {
                 row.child(icon(Icon::Check, px(16.), foreground))
@@ -1746,6 +1793,7 @@ impl Explorer {
         choice: Choice,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let mode = choice.display_mode.unwrap_or(DisplayMode::Both);
         let Choice {
             title,
             control,
@@ -1758,7 +1806,7 @@ impl Explorer {
         let Control::ShellChoice(shell) = control else {
             unreachable!()
         };
-        let (action, image, shortcut, default_item) = match shell {
+        let (action, image, shortcut, mnemonic, default_item) = match shell {
             ShellChoice::Divider => {
                 return div()
                     .id(id)
@@ -1780,15 +1828,17 @@ impl Explorer {
                 action,
                 image,
                 shortcut,
+                mnemonic,
                 default_item,
                 ..
-            } => (action, image, shortcut, default_item),
+            } => (action, image, shortcut, mnemonic, default_item),
         };
         let glyph = match action {
             ThemedAction::Open { .. } => Some(Icon::ChevronRight),
             ThemedAction::Back { .. } => Some(Icon::ArrowLeft),
             ThemedAction::Invoke { .. } => None,
         };
+        let show_title = mode.label() || image.is_none();
         let foreground = color(if focused {
             Role::SelectionText
         } else if enabled {
@@ -1816,18 +1866,16 @@ impl Explorer {
                         this.use_control(click.clone(), window, cx);
                     }))
             })
-            .child(
-                div()
-                    .size(px(16.))
-                    .flex_shrink_0()
-                    .when_some(image, |slot, image| {
-                        slot.child(
-                            img(image)
-                                .size(px(16.))
-                                .object_fit(gpui::ObjectFit::Contain),
-                        )
-                    }),
-            )
+            .child(div().size(px(16.)).flex_shrink_0().when_some(
+                image.filter(|_| mode.icons()),
+                |slot, image| {
+                    slot.child(
+                        img(image)
+                            .size(px(16.))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
+                },
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1836,7 +1884,9 @@ impl Explorer {
                     .when(default_item, |label| {
                         label.font_weight(FontWeight::SEMIBOLD)
                     })
-                    .child(title),
+                    .when(show_title, |label| {
+                        label.child(menu_window::menu_caption(title, mnemonic))
+                    }),
             )
             .when_some(shortcut, |row, key| {
                 row.child(
@@ -1960,13 +2010,7 @@ impl Explorer {
             Control::Startup(startup) => {
                 self.change_preferences(|prefs| prefs.startup = startup, cx)
             }
-            Control::Toggle(toggle) => self.change_preferences(
-                |prefs| {
-                    let value = toggle.field(prefs);
-                    *value = !*value;
-                },
-                cx,
-            ),
+            Control::Toggle(toggle) => self.toggle_preference(toggle, cx),
             Control::Layout(layout) => self.apply_view(|view| view.layout = layout, cx),
             Control::Sort(sort) => self.apply_view(|view| view.sort = sort, cx),
             Control::Descending(descending) => {
@@ -2108,6 +2152,7 @@ mod tests {
         let native = |title: &str, position, equivalent| ShellRow {
             title: title.to_owned(),
             shortcut: None,
+            mnemonic: None,
             kind: ThemedRowKind::Command(position),
             enabled: true,
             checked: false,
@@ -2176,6 +2221,7 @@ mod tests {
             rows: vec![ShellRow {
                 title: "Properties".into(),
                 shortcut: None,
+                mnemonic: None,
                 kind: ThemedRowKind::Command(0),
                 enabled: true,
                 checked: false,

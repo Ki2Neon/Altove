@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::prefs::{
-    DisplayMode,
+    DisplayMode, Preferences,
     context_layouts::{MenuEntry, MenuKey, MenuProfile, MenuSurface},
 };
 
@@ -46,30 +46,19 @@ fn defaults(profile: MenuProfile, surface: MenuSurface) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     for (index, group) in groups.iter().enumerate() {
         if index != 0 {
-            entries.push(MenuEntry {
-                key: MenuKey::Separator(index as u32),
-                visible: true,
-            });
+            entries.push(MenuEntry::new(MenuKey::Separator(index as u32)));
         }
-        entries.extend(group.iter().map(|key| MenuEntry {
-            key: MenuKey::Altove(format!("menu:{key}")),
-            visible: true,
-        }));
+        entries.extend(
+            group
+                .iter()
+                .map(|key| MenuEntry::new(MenuKey::Altove(format!("menu:{key}")))),
+        );
     }
-    entries.push(MenuEntry {
-        key: MenuKey::Separator(groups.len() as u32),
-        visible: true,
-    });
+    entries.push(MenuEntry::new(MenuKey::Separator(groups.len() as u32)));
     if profile == MenuProfile::Combined {
-        entries.push(MenuEntry {
-            key: MenuKey::WindowsGroup,
-            visible: true,
-        });
+        entries.push(MenuEntry::new(MenuKey::WindowsGroup));
     }
-    entries.push(MenuEntry {
-        key: MenuKey::Altove("menu:windows-menu".into()),
-        visible: true,
-    });
+    entries.push(MenuEntry::new(MenuKey::Altove("menu:windows-menu".into())));
     entries
 }
 
@@ -91,6 +80,26 @@ pub(super) fn entries_with_defaults(
     entries.extend(default.into_iter().filter(|entry| {
         !matches!(entry.key, MenuKey::Separator(_)) && keys.insert(entry.key.clone())
     }));
+    entries
+}
+
+pub(super) fn menu_entries(
+    prefs: &Preferences,
+    profile: MenuProfile,
+    surface: MenuSurface,
+) -> Vec<MenuEntry> {
+    let saved = prefs.context_layouts.get(profile, surface);
+    let mut entries = entries_with_defaults(profile, surface, saved);
+    for entry in &mut entries {
+        if let MenuKey::Altove(key) = &entry.key
+            && !saved
+                .unwrap_or_default()
+                .iter()
+                .any(|row| row.key == entry.key)
+        {
+            entry.visible = prefs.appearance.item_mode(key) != DisplayMode::Hidden;
+        }
+    }
     entries
 }
 
@@ -134,18 +143,20 @@ impl Explorer {
             MenuProfile::Altove
         };
         let prefs = self.settings.0.0.borrow();
-        let saved = prefs.context_layouts.get(profile, fallback.surface);
-        let explicit = saved.unwrap_or_default().to_vec();
-        let layout = entries_with_defaults(profile, fallback.surface, saved);
+        let layout = menu_entries(&prefs, profile, fallback.surface);
+        let modes = layout
+            .iter()
+            .map(|entry| (entry.key.clone(), entry.mode(&prefs.appearance)))
+            .collect::<std::collections::HashMap<_, _>>();
         drop(prefs);
         let mut altove = self.context_choices(fallback);
         let mut visible_keys = HashSet::new();
         altove.retain_mut(|choice| {
             if let Some(key) = choice.control.display_key() {
                 let key = MenuKey::Altove(key);
-                if let Some(entry) = explicit.iter().find(|entry| entry.key == key) {
-                    choice.force_visible = entry.visible;
-                    return entry.visible && visible_keys.insert(key);
+                if let Some(mode) = modes.get(&key) {
+                    choice.display_mode = Some(*mode);
+                    return *mode != DisplayMode::Hidden && visible_keys.insert(key);
                 }
                 visible_keys.insert(key) && self.choice_mode(choice) != DisplayMode::Hidden
             } else {
@@ -155,7 +166,7 @@ impl Explorer {
         let mut native = Vec::new();
         if let Some(windows) = windows {
             let count = altove.len();
-            let explicit_shell_keys = explicit
+            let explicit_shell_keys = layout
                 .iter()
                 .filter_map(|row| match &row.key {
                     MenuKey::Windows(key) => Some(key.as_str()),
@@ -198,8 +209,10 @@ impl Explorer {
                         .iter()
                         .position(|choice| choice.native_key.as_deref() == Some(&key))
                     {
-                        let choice = native.remove(index);
-                        if row.visible {
+                        let mut choice = native.remove(index);
+                        let mode = modes[&MenuKey::Windows(key)];
+                        if mode != DisplayMode::Hidden {
+                            choice.display_mode = Some(mode);
                             ordered.push(choice);
                         }
                     }
@@ -248,11 +261,9 @@ mod tests {
         let hidden = MenuEntry {
             key: MenuKey::Altove("menu:open".into()),
             visible: false,
+            display_mode: None,
         };
-        let shell = MenuEntry {
-            key: MenuKey::Windows("open".into()),
-            visible: true,
-        };
+        let shell = MenuEntry::new(MenuKey::Windows("open".into()));
         let saved = [shell.clone(), hidden.clone(), shell.clone()];
         let entries =
             entries_with_defaults(MenuProfile::Combined, MenuSurface::Selection, Some(&saved));

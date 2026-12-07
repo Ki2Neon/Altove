@@ -1,16 +1,30 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
-use gpui::{AnyElement, Context, SharedString, Stateful, Window, div, point, prelude::*, px};
+use gpui::{
+    AnyElement, Context, CursorStyle, SharedString, Stateful, Window, div, point, prelude::*, px,
+};
 
 use crate::{
     native_menu::{MenuPresentation, MenuTarget, NativeOutcome, ThemedContent},
-    prefs::context_layouts::{MenuEntry, MenuKey, MenuProfile, MenuSurface},
+    prefs::{
+        DisplayMode,
+        context_layouts::{MenuEntry, MenuKey, MenuProfile, MenuSurface},
+    },
     theme::{Role, color},
+    ui::{
+        icons::{Icon, icon},
+        layout::LabelTooltip,
+    },
 };
 
 use super::{
-    Explorer, ItemId, Location, MenuFallback, context_layout::entries_with_defaults, owner_hwnd,
-    screen_position,
+    Explorer, ItemId, Location, MenuFallback,
+    context_layout::menu_entries,
+    owner_hwnd, screen_position,
+    settings::{ItemModeKey, ItemModeRow},
 };
 
 #[derive(Default)]
@@ -20,30 +34,24 @@ pub(in crate::ui) struct MenuEditor {
     inventory: BTreeMap<MenuSurface, BTreeMap<String, String>>,
     status: Option<SharedString>,
     capture: Option<(u64, MenuSurface)>,
+    pub(super) show_defaults: bool,
 }
 
-impl MenuEditor {
-    fn entries(&self, preferences: &crate::prefs::Preferences) -> Vec<MenuEntry> {
-        let saved = preferences.context_layouts.get(self.profile, self.surface);
-        let mut entries = entries_with_defaults(self.profile, self.surface, saved);
-        for entry in &mut entries {
-            if let MenuKey::Altove(key) = &entry.key
-                && !saved
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|row| row.key == entry.key)
-            {
-                entry.visible =
-                    preferences.appearance.item_mode(key) != crate::prefs::DisplayMode::Hidden;
-            }
-        }
-        entries
-    }
+#[derive(Clone)]
+struct MenuDrag {
+    profile: MenuProfile,
+    surface: MenuSurface,
+    key: MenuKey,
 }
 
 #[derive(Clone)]
 enum Edit {
     Move(MenuKey, isize),
+    Insert {
+        source: MenuKey,
+        target: MenuKey,
+        after: bool,
+    },
     Toggle(MenuKey),
     DeleteSeparator(MenuKey),
     AddSeparator,
@@ -56,7 +64,13 @@ impl Explorer {
         let editor = &self.menu_editor;
         let profile = editor.profile;
         let surface = editor.surface;
-        let entries = editor.entries(&self.settings.0.0.borrow());
+        let prefs = self.settings.0.0.borrow();
+        let entries = menu_entries(&prefs, profile, surface);
+        let keys: Rc<[ItemModeKey]> = entries
+            .iter()
+            .filter(|entry| matches!(entry.key, MenuKey::Altove(_) | MenuKey::Windows(_)))
+            .map(|entry| ItemModeKey::Menu(profile, surface, entry.key.clone()))
+            .collect();
         let altove: HashMap<_, _> = self.menu_display_items().into_iter().collect();
         let inventory = editor.inventory.get(&surface);
         let mut controls = Vec::new();
@@ -76,6 +90,7 @@ impl Explorer {
                 .children(MenuProfile::ALL.into_iter().enumerate().map(|(i, value)| {
                     button(("menu-profile", i), value.title(), value == profile, true).on_click(
                         cx.listener(move |this, _, _, cx| {
+                            this.reset_item_mode_selection();
                             this.menu_editor.profile = value;
                             cx.notify();
                         }),
@@ -91,6 +106,7 @@ impl Explorer {
                 .children(MenuSurface::ALL.into_iter().enumerate().map(|(i, value)| {
                     button(("menu-surface", i), value.title(), value == surface, true).on_click(
                         cx.listener(move |this, _, _, cx| {
+                            this.reset_item_mode_selection();
                             this.menu_editor.surface = value;
                             cx.notify();
                         }),
@@ -112,6 +128,7 @@ impl Explorer {
                 .child(self.menu_edit_button("menu-reset", "初期配置に戻す", Edit::Reset, cx))
                 .into_any_element(),
         );
+        let mut mode_index = 0;
         for (index, entry) in entries.iter().enumerate() {
             let separator = matches!(entry.key, MenuKey::Separator(_));
             let (title, canonical) = match &entry.key {
@@ -129,57 +146,86 @@ impl Explorer {
             let up = key.clone();
             let down = key.clone();
             let toggle = key.clone();
-            let end = entries.len();
-            controls.push(
-                div()
-                    .id(("menu-editor-item", index))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(color(Role::Border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(125.))
-                            .flex()
-                            .flex_col()
-                            .text_color(color(if entry.visible {
-                                Role::Ink
-                            } else {
-                                Role::Muted
-                            }))
-                            .child(title.to_owned())
-                            .when_some(canonical, |label, key| {
-                                label.child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(color(Role::Muted))
-                                        .child(key.to_owned()),
-                                )
-                            }),
-                    )
-                    .child(button("up", "上へ", false, index > 0).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if index > 0 {
-                                this.edit_menu_layout(Edit::Move(up.clone(), -1), cx);
-                            }
-                        },
-                    )))
-                    .child(
-                        button("down", "下へ", false, index + 1 < end).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if index + 1 < end {
-                                    this.edit_menu_layout(Edit::Move(down.clone(), 1), cx);
-                                }
-                            },
-                        )),
-                    )
-                    .child(
+            let drag = MenuDrag {
+                profile,
+                surface,
+                key: key.clone(),
+            };
+            let title: SharedString = title.to_owned().into();
+            let preview = title.clone();
+            let mode = entry.mode(&prefs.appearance);
+            let item_mode =
+                matches!(entry.key, MenuKey::Altove(_) | MenuKey::Windows(_)).then(|| {
+                    let item = ItemModeRow {
+                        keys: keys.clone(),
+                        index: mode_index,
+                    };
+                    mode_index += 1;
+                    item
+                });
+            let row = div()
+                .id(("menu-editor-item", index))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .child(
+                    div()
+                        .id("menu-move-handle")
+                        .p_1()
+                        .flex_shrink_0()
+                        .cursor(CursorStyle::OpenHand)
+                        .child(icon(Icon::DragIndicator, px(16.), color(Role::Muted)))
+                        .tooltip(|_, app| {
+                            app.new(|_| LabelTooltip("ドラッグして並べ替え".into()))
+                                .into()
+                        })
+                        .on_drag(drag, move |_, _, _, app| {
+                            app.new(|_| LabelTooltip(preview.clone()))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(118.))
+                        .flex()
+                        .flex_col()
+                        .text_color(color(if mode != DisplayMode::Hidden {
+                            Role::Ink
+                        } else {
+                            Role::Muted
+                        }))
+                        .child(title)
+                        .when_some(canonical, |label, key| {
+                            label.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(color(Role::Muted))
+                                    .child(key.to_owned()),
+                            )
+                        }),
+                )
+                .child(
+                    reorder_button("up", "上へ", Icon::ArrowUp, index > 0).on_click(cx.listener(
+                        move |this, _, _, cx| this.edit_menu_layout(Edit::Move(up.clone(), -1), cx),
+                    )),
+                )
+                .child(
+                    reorder_button("down", "下へ", Icon::ArrowDown, index + 1 < entries.len())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.edit_menu_layout(Edit::Move(down.clone(), 1), cx)
+                        })),
+                )
+                .when_some(item_mode.clone(), |row, item| {
+                    row.children(self.display_mode_buttons(&item, mode, cx))
+                        .on_mouse_move(cx.listener(move |this, event, _, cx| {
+                            this.paint_item_mode(&item, event, cx)
+                        }))
+                })
+                .when(item_mode.is_none(), |row| {
+                    row.child(
                         button(
                             "visibility",
                             if entry.visible { "表示" } else { "非表示" },
@@ -190,14 +236,23 @@ impl Explorer {
                             this.edit_menu_layout(Edit::Toggle(toggle.clone()), cx);
                         })),
                     )
-                    .when(separator, |row| {
-                        row.child(self.menu_edit_button(
-                            "delete",
-                            "削除",
-                            Edit::DeleteSeparator(key),
-                            cx,
-                        ))
-                    })
+                })
+                .when(separator, |row| {
+                    row.child(self.menu_edit_button(
+                        "delete",
+                        "削除",
+                        Edit::DeleteSeparator(key.clone()),
+                        cx,
+                    ))
+                });
+            controls.push(
+                div()
+                    .id(("menu-row-drop", index))
+                    .relative()
+                    .flex_shrink_0()
+                    .child(row)
+                    .child(menu_drop_zone(profile, surface, key.clone(), false, cx))
+                    .child(menu_drop_zone(profile, surface, key, true, cx))
                     .into_any_element(),
             );
         }
@@ -264,6 +319,20 @@ impl Explorer {
                 }
             }
         }
+        controls.push(
+            button(
+                "menu-defaults",
+                "サブメニュー・共通の既定表示",
+                editor.show_defaults,
+                true,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.reset_item_mode_selection();
+                this.menu_editor.show_defaults = !this.menu_editor.show_defaults;
+                cx.notify();
+            }))
+            .into_any_element(),
+        );
         controls
     }
 
@@ -280,13 +349,14 @@ impl Explorer {
     }
 
     fn edit_menu_layout(&mut self, edit: Edit, cx: &mut Context<Self>) {
+        self.reset_item_mode_selection();
         let profile = self.menu_editor.profile;
         let surface = self.menu_editor.surface;
         if matches!(edit, Edit::Reset) {
             self.change_preferences(|prefs| prefs.context_layouts.reset(profile, surface), cx);
             return;
         }
-        let mut entries = self.menu_editor.entries(&self.settings.0.0.borrow());
+        let mut entries = menu_entries(&self.settings.0.0.borrow(), profile, surface);
         if apply_edit(&mut entries, edit) {
             self.change_preferences(
                 |prefs| prefs.context_layouts.set(profile, surface, entries),
@@ -437,6 +507,24 @@ fn apply_edit(rows: &mut Vec<MenuEntry>, edit: Edit) -> bool {
             };
             rows.swap(from, to);
         }
+        Edit::Insert {
+            source,
+            target,
+            after,
+        } => {
+            let Some(from) = rows.iter().position(|row| row.key == source) else {
+                return false;
+            };
+            let Some(target) = rows.iter().position(|row| row.key == target) else {
+                return false;
+            };
+            let to = target + usize::from(after) - usize::from(from < target);
+            if from == target || from == to {
+                return false;
+            }
+            let row = rows.remove(from);
+            rows.insert(to, row);
+        }
         Edit::Toggle(key) => {
             let Some(row) = rows.iter_mut().find(|row| row.key == key) else {
                 return false;
@@ -459,13 +547,7 @@ fn apply_edit(rows: &mut Vec<MenuEntry>, edit: Edit) -> bool {
                 return false;
             };
             let index = rows.len().saturating_sub(1);
-            rows.insert(
-                index,
-                MenuEntry {
-                    key: MenuKey::Separator(id),
-                    visible: true,
-                },
-            );
+            rows.insert(index, MenuEntry::new(MenuKey::Separator(id)));
         }
         Edit::AddWindows(id) => {
             let key = MenuKey::Windows(id);
@@ -476,11 +558,85 @@ fn apply_edit(rows: &mut Vec<MenuEntry>, edit: Edit) -> bool {
                 .iter()
                 .position(|row| row.key == MenuKey::WindowsGroup)
                 .unwrap_or(rows.len());
-            rows.insert(index, MenuEntry { key, visible: true });
+            rows.insert(index, MenuEntry::new(key));
         }
         Edit::Reset => return false,
     }
     true
+}
+
+fn menu_drop_zone(
+    profile: MenuProfile,
+    surface: MenuSurface,
+    key: MenuKey,
+    after: bool,
+    cx: &Context<Explorer>,
+) -> Stateful<gpui::Div> {
+    let target = key.clone();
+    div()
+        .id(if after {
+            "menu-insert-after"
+        } else {
+            "menu-insert-before"
+        })
+        .absolute()
+        .left_0()
+        .right_0()
+        .h(px(7.))
+        .when(after, |zone| zone.bottom_0())
+        .when(!after, |zone| zone.top_0())
+        .can_drop(move |drag, _, _| {
+            drag.downcast_ref::<MenuDrag>().is_some_and(|drag| {
+                drag.profile == profile && drag.surface == surface && drag.key != target
+            })
+        })
+        .drag_over::<MenuDrag>(move |style, _, _, _| {
+            let style = style.border_color(color(Role::Accent));
+            if after {
+                style.border_b_2()
+            } else {
+                style.border_t_2()
+            }
+        })
+        .on_drop(cx.listener(move |this, drag: &MenuDrag, _, cx| {
+            if this.menu_editor.profile == drag.profile && this.menu_editor.surface == drag.surface
+            {
+                this.edit_menu_layout(
+                    Edit::Insert {
+                        source: drag.key.clone(),
+                        target: key.clone(),
+                        after,
+                    },
+                    cx,
+                );
+            }
+        }))
+}
+
+fn reorder_button(
+    id: &'static str,
+    title: &'static str,
+    glyph: Icon,
+    enabled: bool,
+) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .p_1()
+        .flex_shrink_0()
+        .rounded_md()
+        .when(enabled, |button| {
+            button
+                .tab_index(0)
+                .cursor_pointer()
+                .hover(|button| button.bg(color(Role::Hover)))
+                .focus(|button| button.bg(color(Role::Selected)))
+        })
+        .tooltip(move |_, app| app.new(|_| LabelTooltip(title.into())).into())
+        .child(icon(
+            glyph,
+            px(14.),
+            color(if enabled { Role::Ink } else { Role::Muted }),
+        ))
 }
 
 fn button(
@@ -522,10 +678,7 @@ mod tests {
 
     #[test]
     fn editor_separators_and_windows_ids_respect_boundaries() {
-        let mut rows = vec![MenuEntry {
-            key: MenuKey::WindowsGroup,
-            visible: true,
-        }];
+        let mut rows = vec![MenuEntry::new(MenuKey::WindowsGroup)];
         assert!(!apply_edit(
             &mut rows,
             Edit::Move(MenuKey::WindowsGroup, -1)
@@ -548,5 +701,46 @@ mod tests {
             &mut rows,
             Edit::DeleteSeparator(MenuKey::Separator(1))
         ));
+    }
+
+    #[test]
+    fn editor_moves_by_key_across_hidden_rows_and_separators() {
+        let first = MenuKey::Altove("menu:open".into());
+        let separator = MenuKey::Separator(1);
+        let last = MenuKey::Windows("properties".into());
+        let mut rows = [first.clone(), separator.clone(), last.clone()]
+            .map(MenuEntry::new)
+            .to_vec();
+        rows[0].set_mode(DisplayMode::IconOnly);
+        rows[2].set_mode(DisplayMode::Hidden);
+        assert!(apply_edit(
+            &mut rows,
+            Edit::Insert {
+                source: first.clone(),
+                target: last.clone(),
+                after: true
+            }
+        ));
+        assert_eq!(rows[0].key, separator);
+        assert_eq!(rows[1].key, last);
+        assert!(!rows[1].visible);
+        assert_eq!(rows[2].display_mode, Some(DisplayMode::IconOnly));
+        assert!(!apply_edit(
+            &mut rows,
+            Edit::Insert {
+                source: first.clone(),
+                target: last,
+                after: true
+            }
+        ));
+        assert!(apply_edit(
+            &mut rows,
+            Edit::Insert {
+                source: first.clone(),
+                target: separator,
+                after: false
+            }
+        ));
+        assert_eq!(rows[0].key, first);
     }
 }

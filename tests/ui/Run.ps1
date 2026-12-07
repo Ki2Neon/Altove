@@ -5,7 +5,8 @@ param(
     [ValidateSet('ContextMenu', 'ContextMenuLayout', 'ThemeGroups', 'NativeMenu', 'ThemedWindowsMenu',
         'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', 'TitleBar',
         'QuickAccessMenu', 'QuickAccessPins', 'MenuCascade', 'MenuTiming', 'WindowDrag', 'FolderSizes',
-        'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', IgnoreCase = $false)]
+        'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', 'MenuKeyboard', 'MenuEditing',
+        'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -34,6 +35,8 @@ if ($List) {
     'NativeMenu    Windows クラシックメニューを非表示デスクトップで描画して検証'
     'ThemedWindowsMenu   Altove＋Windows の取得とテーマ描画を検証'
     'MenuCascade        親を残すサブメニューのホバー操作とキー操作を検証'
+    'MenuKeyboard       メニューキー・V と Alt+V・F5・親子メニューの四辺を検証'
+    'MenuEditing        右クリック設定の挿入線・ドラッグ順・項目表示の保存を検証'
     'MenuTiming         Windows メニューの表示と Shell 項目の取得を繰り返し計測'
     'WorkspaceLayout     ペイン境界のドラッグと幅の保存を検証'
     'ColumnInsertion     詳細列の挿入線と並べ替えの保存を検証'
@@ -47,6 +50,10 @@ if ($List) {
     'ItemDisplayModes    項目の表示のドラッグ適用・Shift 範囲適用を検証'
     'JapaneseInput       IME キャンセル境界と日本語・サロゲートペアの入力を検証'
     'ExplorerMouse      Ctrl ホイール、中クリック、フォルダーのシングルクリックを検証'
+    'MarqueeSelection   矩形選択の逆方向ドラッグと Esc 復元を検証'
+    'DescendantAddress  配下の候補とファイル候補からの親フォルダー移動を検証'
+    'PaneToolbar        狭幅での詳細・プレビュー切替と右端の配置を検証'
+    'IconLabels         日本語・長い名前を含む4サイズのアイコン表示を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }

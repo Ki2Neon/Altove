@@ -77,6 +77,9 @@ fn column_key(column: Column) -> &'static str {
 
 impl Explorer {
     pub(super) fn choice_mode(&self, choice: &Choice) -> DisplayMode {
+        if let Some(mode) = choice.display_mode {
+            return mode;
+        }
         let mode = choice
             .control
             .display_key()
