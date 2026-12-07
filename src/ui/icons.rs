@@ -5,7 +5,7 @@ use gpui::{
 };
 use md_icons::outlined;
 
-use crate::app_icon_art::Colors;
+use crate::app_icon_art::{APP_ICON_SCALE, Colors};
 
 const FOLDER_FILL_PATH: &str = "material-symbols/folder-filled.svg";
 
@@ -110,6 +110,7 @@ pub(super) fn app_icon(size: Pixels, colors: Colors) -> Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
+            let bounds = bounds.dilate(size * ((APP_ICON_SCALE - 1.0) / 2.0));
             for (path, value) in [
                 (FOLDER_FILL_PATH, colors.fill),
                 (Icon::Folder.path(), colors.outline),

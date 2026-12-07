@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use crate::{
+    explorer_integration::{self, Status as ExplorerIntegrationStatus},
     input::{Input, InputEvent},
     prefs::{
         AddressClick, Column, ColumnPrefs, ContextMenuStyle, DisplayMode, NarrowMode, OpenClick,
@@ -56,6 +57,13 @@ pub(in crate::ui) struct SettingsPanel {
     shortcut_edit: Option<ShortcutEdit>,
     shortcut_error: Option<(Command, String)>,
 }
+
+struct ExplorerIntegrationState {
+    status: Result<ExplorerIntegrationStatus, String>,
+    error: Option<String>,
+}
+
+impl gpui::Global for ExplorerIntegrationState {}
 
 #[derive(Clone)]
 pub(super) enum ShortcutControl {
@@ -327,6 +335,8 @@ fn toggle_value(on: bool) -> &'static str {
     if on { "オン" } else { "オフ" }
 }
 
+const EXPLORER_INTEGRATION_TITLE: &str = "エクスプローラーの代わりに Altove で開く";
+
 const FILE_OPTIONS: [(Toggle, &str, &str); 6] = [
     (
         Toggle::Extensions,
@@ -414,6 +424,9 @@ impl Explorer {
             let stored = self.settings.0.0.borrow().appearance.app_icon;
             self.settings_panel.app_icon.reload(stored, false, cx);
         }
+        if show && (!self.modal_settings || self.settings_panel.category == Category::Places) {
+            Self::read_explorer_integration(cx);
+        }
         self.modal_settings = show;
         if show {
             self.focus_settings_search(window, cx);
@@ -425,6 +438,22 @@ impl Explorer {
             window.focus(&self.list_focus);
         }
         cx.notify();
+    }
+
+    fn read_explorer_integration(cx: &mut Context<Self>) {
+        cx.set_global(ExplorerIntegrationState {
+            status: explorer_integration::status(),
+            error: None,
+        });
+    }
+
+    pub(super) fn set_explorer_integration(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let error = explorer_integration::set_enabled(enabled).err();
+        cx.set_global(ExplorerIntegrationState {
+            status: explorer_integration::status(),
+            error,
+        });
+        cx.refresh_windows();
     }
 
     pub(super) fn focus_settings_search(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -526,6 +555,9 @@ impl Explorer {
                         this.reset_item_mode_selection();
                         this.settings_panel.category = category;
                         this.settings_panel.clear_query(cx);
+                        if category == Category::Places {
+                            Self::read_explorer_integration(cx);
+                        }
                         cx.notify();
                     }))
             });
@@ -1196,6 +1228,12 @@ impl Explorer {
                 if !startups.is_empty() {
                     rows.push(setting_row("起動時の場所", choices(startups)).into_any_element());
                 }
+                if includes(&[
+                    EXPLORER_INTEGRATION_TITLE,
+                    "Explorer 置き換え 既定 ファイルマネージャー Win+E フォルダー default file manager",
+                ]) {
+                    rows.push(self.explorer_integration_setting(cx));
+                }
                 let recent_title = "最近使った項目を表示";
                 if includes(&[recent_title, "履歴 recents recent files"]) {
                     rows.push(
@@ -1235,6 +1273,50 @@ impl Explorer {
             }
         }
         rows
+    }
+
+    fn explorer_integration_setting(&self, cx: &Context<Self>) -> AnyElement {
+        use ExplorerIntegrationStatus::{Conflict, Disabled, Enabled, NeedsRestore, Unavailable};
+
+        let state = cx.try_global::<ExplorerIntegrationState>();
+        let status = state.map(|state| state.status.as_ref());
+        let on = matches!(status, Some(Ok(Enabled)));
+        let needs_restore = matches!(status, Some(Ok(NeedsRestore)));
+        let actionable = matches!(status, Some(Ok(Disabled | Enabled | NeedsRestore)));
+        let button = if needs_restore {
+            "復元"
+        } else {
+            toggle_value(on)
+        };
+        let detail = match status {
+            Some(Ok(Enabled | Disabled)) => "Win+E と通常のフォルダーを開く操作に適用",
+            Some(Ok(Unavailable)) => "MSI でインストールした Altove で利用可能",
+            Some(Ok(Conflict)) => "別のアプリが Windows の起動先を変更している",
+            Some(Ok(NeedsRestore)) => "Altove が変更した設定を復元できる",
+            Some(Err(error)) => error,
+            None => "Windows の起動先を確認できない",
+        };
+        let detail = state
+            .and_then(|state| state.error.as_deref())
+            .unwrap_or(detail);
+        div()
+            .child(setting_row(
+                EXPLORER_INTEGRATION_TITLE,
+                self.control_button(
+                    "explorer-integration",
+                    Choice::new(button, Control::ExplorerIntegration(!on && !needs_restore))
+                        .marked(on)
+                        .if_enabled(actionable),
+                    cx,
+                ),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(color(Role::Muted))
+                    .child(detail.to_owned()),
+            )
+            .into_any_element()
     }
 
     fn shortcut_settings(

@@ -30,10 +30,10 @@ use windows::Win32::{
 use windows::core::{PCWSTR, w};
 
 use super::{
-    Settings, navigation::QuickAccessGeometry, owner_hwnd, tab_drop::window_at_tab_release,
-    views::TAB_ROW_HEIGHT,
+    Explorer, Settings, navigation::QuickAccessGeometry, owner_hwnd,
+    tab_drop::window_at_tab_release, views::TAB_ROW_HEIGHT,
 };
-use crate::{app_icon_art::Colors, prefs::ShortcutDrop};
+use crate::{app_icon_art::Colors, app_icon_shell, prefs::ShortcutDrop};
 
 #[path = "window_icon.rs"]
 mod window_icon;
@@ -49,6 +49,7 @@ struct Chrome {
     settings: Settings,
     icon_key: Option<IconKey>,
     icons: Option<Rc<WindowIcons>>,
+    taskbar_properties: bool,
     tabs: Vec<Bounds<Pixels>>,
     tab_strip: Bounds<Pixels>,
     tab_buttons: [Bounds<Pixels>; 2],
@@ -197,6 +198,7 @@ pub(super) fn install(
                     settings,
                     icon_key: None,
                     icons: None,
+                    taskbar_properties: false,
                     tabs: Vec::new(),
                     tab_strip: Bounds::default(),
                     tab_buttons: [Bounds::default(); 2],
@@ -245,7 +247,7 @@ pub(super) fn is_installed(window: &Window) -> bool {
     WINDOWS.with_borrow(|windows| windows.contains_key(&owner_hwnd(window)))
 }
 
-pub(super) fn refresh_app_icon(window: &Window, colors: Colors) {
+pub(super) fn refresh_app_icon(window: &Window, colors: Colors, cx: &gpui::Context<Explorer>) {
     let hwnd = HWND(owner_hwnd(window) as *mut _);
     // SAFETY: The Window supplies its live HWND on the UI thread.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -260,7 +262,25 @@ pub(super) fn refresh_app_icon(window: &Window, colors: Colors) {
         return;
     }
     if previous_key.map(|key| key.colors) != Some(colors) {
-        crate::app_icon_shell::sync(colors);
+        let ready = app_icon_shell::sync(colors);
+        cx.spawn_in(window, async move |view, cx| {
+            let Ok(icon) = ready.recv_async().await else {
+                return;
+            };
+            let _ = view.update_in(cx, |_, window, _| {
+                let hwnd = HWND(owner_hwnd(window) as *mut _);
+                let current = with_chrome(hwnd, |chrome| chrome.icon_key.map(|key| key.colors));
+                if current.flatten() != Some(colors) {
+                    return;
+                }
+                let result = app_icon_shell::set_window_properties(hwnd, &icon);
+                with_chrome(hwnd, |chrome| chrome.taskbar_properties = result.is_ok());
+                if let Err(error) = result {
+                    eprintln!("Altove のタスクバーアイコンを設定できません: {error}");
+                }
+            });
+        })
+        .detach();
     }
     let icons = match WindowIcons::new(key) {
         Ok(icons) => Rc::new(icons),
@@ -460,6 +480,12 @@ unsafe extern "system" fn subclass(
         WM_NCDESTROY => {
             take_tab_move(hwnd);
             let chrome = WINDOWS.with_borrow_mut(|windows| windows.remove(&(hwnd.0 as isize)));
+            if chrome
+                .as_ref()
+                .is_some_and(|chrome| chrome.taskbar_properties)
+            {
+                app_icon_shell::clear_window_properties(hwnd);
+            }
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) };
             let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
             drop(chrome);

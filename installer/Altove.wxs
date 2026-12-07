@@ -45,6 +45,25 @@
                  Before="CostFinalize"
                  Condition="NOT ALTOVE_PREVIOUS_INSTALLFOLDER AND NOT INSTALLFOLDER" />
 
+    <Property Id="ALTOVE_EXPLORER_INTEGRATION_JOURNAL" Hidden="yes" Secure="yes">
+      <RegistrySearch Id="ReadExplorerIntegrationJournal"
+                      Root="HKCU"
+                      Key="Software\Altove\ExplorerIntegration"
+                      Name="Journal"
+                      Type="raw" />
+    </Property>
+    <CustomAction Id="RestoreExplorerIntegration"
+                  FileRef="AltoveExe"
+                  ExeCommand="--restore-explorer-integration"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RestoreExplorerIntegration"
+              Before="RemoveRegistryValues"
+              Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND ALTOVE_EXPLORER_INTEGRATION_JOURNAL' />
+    </InstallExecuteSequence>
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Altove">
         <Component Id="AltoveApp" Guid="{7940A852-E902-4D1E-B576-9512111B50E1}">
@@ -63,7 +82,9 @@
         <Shortcut Id="AltoveStartMenuShortcut"
                   Name="Altove"
                   Target="[INSTALLFOLDER]altove.exe"
-                  WorkingDirectory="INSTALLFOLDER" />
+                  WorkingDirectory="INSTALLFOLDER">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="Ki2Neon.Altove" />
+        </Shortcut>
         <RegistryValue Root="HKCU"
                        Key="Software\Altove\Installer"
                        Name="InstallFolder"

@@ -3,6 +3,7 @@
 mod app_icon_art;
 mod app_icon_shell;
 mod browser;
+mod explorer_integration;
 mod input;
 #[cfg(feature = "ui-test-visuals")]
 mod loading_test;
@@ -19,10 +20,21 @@ mod ui;
 use gpui::{App, Application};
 
 fn main() {
+    let argument = std::env::args_os().nth(1);
+    if argument
+        .as_ref()
+        .is_some_and(|argument| argument == "--restore-explorer-integration")
+    {
+        if let Err(error) = explorer_integration::set_enabled(false) {
+            eprintln!("エクスプローラーの起動設定を復元できません: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if native_menu::try_worker() {
         return;
     }
-    let initial_path = std::env::args_os().nth(1).map(|argument| {
+    let initial_path = argument.map(|argument| {
         let path = std::path::PathBuf::from(argument);
         std::path::absolute(&path).unwrap_or(path)
     });

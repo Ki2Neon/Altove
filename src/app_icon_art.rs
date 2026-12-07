@@ -2,6 +2,8 @@ use md_icons::outlined::{ICON_FOLDER, filled};
 use resvg::{tiny_skia, usvg};
 
 const ICON_SIZES: [u32; 8] = [16, 20, 24, 32, 48, 64, 128, 256];
+// Both Material folder layers span the middle 800 units of the 960-unit square.
+pub(crate) const APP_ICON_SCALE: f32 = 960.0 / 800.0;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Colors {
@@ -27,12 +29,11 @@ fn draw_layer(svg: &str, color: u32, icon: &mut tiny_skia::Pixmap) -> Result<(),
     let svg = svg.replacen("<path ", &format!("<path fill=\"#{color:06X}\" "), 1);
     let tree =
         usvg::Tree::from_str(&svg, &usvg::Options::default()).map_err(|error| error.to_string())?;
-    let scale = icon.width() as f32 / tree.size().width();
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut icon.as_mut(),
-    );
+    let size = icon.width() as f32;
+    let scale = size * APP_ICON_SCALE / tree.size().width();
+    let offset = size * (1.0 - APP_ICON_SCALE) / 2.0;
+    let transform = tiny_skia::Transform::from_row(scale, 0., 0., scale, offset, offset);
+    resvg::render(&tree, transform, &mut icon.as_mut());
     Ok(())
 }
 
@@ -74,7 +75,8 @@ mod tests {
         };
         assert_eq!(rgba(0, 0), [0, 0, 0, 0]);
         assert_eq!(rgba(24, 24), [255, 255, 255, 255]);
-        assert_eq!(rgba(6, 24), [0, 0, 0, 255]);
+        assert_eq!(rgba(0, 24), [0, 0, 0, 255]);
+        assert_eq!(rgba(47, 24), [0, 0, 0, 255]);
         assert!(render_png(colors, 0).is_err());
         assert!(render_png(colors, 257).is_err());
         assert!(
@@ -105,6 +107,10 @@ mod tests {
             let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
             let image = tiny_skia::Pixmap::decode_png(&ico[offset..offset + length]).unwrap();
             assert_eq!((image.width(), image.height()), (size, size));
+            assert!(image.pixel(0, size / 2).unwrap().alpha() > 0);
+            assert!(image.pixel(size - 1, size / 2).unwrap().alpha() > 0);
+            assert_eq!(image.pixel(0, 0).unwrap().alpha(), 0);
+            assert_eq!(image.pixel(size - 1, size - 1).unwrap().alpha(), 0);
         }
     }
 }

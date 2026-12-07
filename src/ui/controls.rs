@@ -371,6 +371,7 @@ enum Control {
     OpenClick { directory: bool, mode: OpenClick },
     AddressClick(AddressClick),
     Startup(Startup),
+    ExplorerIntegration(bool),
     Toggle(Toggle),
     Layout(Layout),
     Sort(Column),
@@ -2147,6 +2148,7 @@ impl Explorer {
             Control::Startup(startup) => {
                 self.change_preferences(|prefs| prefs.startup = startup, cx)
             }
+            Control::ExplorerIntegration(enabled) => self.set_explorer_integration(enabled, cx),
             Control::Toggle(toggle) => self.toggle_preference(toggle, cx),
             Control::Layout(layout) => self.apply_view(|view| view.layout = layout, cx),
             Control::Sort(sort) => self.apply_view(|view| view.sort = sort, cx),

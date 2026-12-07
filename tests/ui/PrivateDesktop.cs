@@ -43,6 +43,7 @@ public sealed class PrivateDesktop : IDisposable
     private const int JobListAttribute = 0x0002000d;
     private const uint ObjectSignaled = 0;
     private const uint WaitTimedOut = 258;
+    private static readonly Guid AppUserModelProperties = new("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3");
 
     private IntPtr desktop;
     private SafeFileHandle job;
@@ -282,6 +283,39 @@ public sealed class PrivateDesktop : IDisposable
         if (icon == IntPtr.Zero)
             throw new InvalidOperationException("The app has not published its window icon.");
         return VisualCapture.CaptureIcon(icon, (int)((dpi * (large ? 32 : 16) + 48) / 96));
+    }
+
+    public (string AppId, string Command, string Icon, string DisplayName) TaskbarRelaunch(IntPtr window)
+    {
+        const uint relaunchCommand = 2, relaunchIcon = 3, relaunchDisplayName = 4, appId = 5;
+        RequireOwnedWindow(window);
+        Guid iid = typeof(IPropertyStore).GUID;
+        Marshal.ThrowExceptionForHR(SHGetPropertyStoreForWindow(window, in iid, out var store));
+        try
+        {
+            string Read(uint propertyId)
+            {
+                var key = new PropertyKey { Format = AppUserModelProperties, Id = propertyId };
+                int result = store.GetValue(in key, out PropertyValue value);
+                try
+                {
+                    Marshal.ThrowExceptionForHR(result);
+                    return value.Type == 31 ? Marshal.PtrToStringUni(value.String) : null; // VT_LPWSTR
+                }
+                finally { PropVariantClear(ref value); }
+            }
+
+            string name = Read(relaunchDisplayName);
+            if (name?.StartsWith('@') == true)
+            {
+                var displayName = new StringBuilder(260);
+                Marshal.ThrowExceptionForHR(SHLoadIndirectString(name, displayName,
+                    (uint)displayName.Capacity, IntPtr.Zero));
+                name = displayName.ToString();
+            }
+            return (Read(appId), Read(relaunchCommand), Read(relaunchIcon), name);
+        }
+        finally { Marshal.ReleaseComObject(store); }
     }
 
     public void CloseWindow(IntPtr window)
@@ -917,6 +951,32 @@ public sealed class PrivateDesktop : IDisposable
     }
 
     private delegate bool EnumWindow(IntPtr window, IntPtr parameter);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PropertyKey { internal Guid Format; internal uint Id; }
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)] // PROPVARIANT on Windows x64.
+    private struct PropertyValue
+    {
+        [FieldOffset(0)] internal ushort Type;
+        [FieldOffset(8)] internal IntPtr String;
+    }
+
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PropertyKey key);
+        [PreserveSig] int GetValue(in PropertyKey key, out PropertyValue value);
+    }
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHGetPropertyStoreForWindow(IntPtr window, in Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHLoadIndirectString(string source, StringBuilder output, uint length, IntPtr reserved);
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern int PropVariantClear(ref PropertyValue value);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr security);

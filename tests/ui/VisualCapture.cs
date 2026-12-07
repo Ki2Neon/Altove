@@ -46,10 +46,10 @@ public static class VisualCapture
         return frame;
     }
 
-    public static VisualFrame CaptureExecutableIcon(string executable)
+    public static VisualFrame CaptureIconFile(string path)
     {
-        if (ExtractIconExW(executable, 0, out IntPtr icon, IntPtr.Zero, 1) != 1 || icon == IntPtr.Zero)
-            throw new InvalidOperationException("The executable contains no application icon.");
+        if (ExtractIconExW(path, 0, out IntPtr icon, IntPtr.Zero, 1) != 1 || icon == IntPtr.Zero)
+            throw new InvalidOperationException("The file contains no application icon: " + path);
         try { return CaptureIcon(icon, 32); }
         finally { DestroyIcon(icon); }
     }

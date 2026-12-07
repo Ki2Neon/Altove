@@ -739,7 +739,7 @@ namespace Altove.UiTests
                 frame.CountColor(0, 0, frame.Width, frame.Height, interior, tolerance) >= 8
                 && frame.CountColor(0, 0, frame.Width, frame.Height, edge, tolerance) >= 3;
 
-            VisualFrame embedded = VisualCapture.CaptureExecutableIcon(executable);
+            VisualFrame embedded = VisualCapture.CaptureIconFile(executable);
             embedded.Save(Path.Combine(artifacts, "executable-icon.png"));
             if (!HasColors(embedded, 0x126e70, 0x183036))
                 throw new InvalidOperationException("The executable icon did not use the default Material folder colors.");
@@ -763,6 +763,24 @@ namespace Altove.UiTests
                 if (!HasColors(small, interior, edge, 44))
                     throw new InvalidOperationException($"The small window icon did not draw both colors ({name}).");
                 small.Save(Path.Combine(artifacts, name + "-small.png"));
+
+                // Each profile keeps a single icon path so a pin can keep using it after a color change.
+                string iconPath = Path.Combine(Path.GetDirectoryName(desktop.PreferencesPath)!, "app-icons", "taskbar.ico");
+                string relaunchedExe = Path.Combine(Path.GetDirectoryName(desktop.StandardOutputPath)!, "altove.exe");
+                WaitForState(() =>
+                {
+                    var pin = desktop.TaskbarRelaunch(window);
+                    if (pin.AppId != "Ki2Neon.Altove" || pin.DisplayName != "Altove"
+                        || !string.Equals(pin.Command, $"\"{relaunchedExe}\"", StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(pin.Icon, iconPath + ",0", StringComparison.OrdinalIgnoreCase)
+                        || !File.Exists(iconPath))
+                        return false;
+                    VisualFrame icon = VisualCapture.CaptureIconFile(iconPath);
+                    if (!HasColors(icon, interior, edge))
+                        return false;
+                    icon.Save(Path.Combine(artifacts, name + "-pin.png"));
+                    return true;
+                }, $"The taskbar relaunch properties or icon did not match the window ({name}).");
             }
 
             string savedSettings;
@@ -782,7 +800,7 @@ namespace Altove.UiTests
                 RequireCleanExit(desktop);
                 savedSettings = ReadShared(desktop.PreferencesPath);
             }
-            using var restarted = new PrivateDesktop(executable, root, Path.Combine(artifacts, "restart"), savedSettings);
+            using var restarted = new PrivateDesktop(executable, root, Path.Combine(artifacts, "restart profile"), savedSettings);
             IntPtr reopened = restarted.WaitForWindow(rootName);
             WindowIcon(restarted, reopened, "window-reopened", fill, outline);
             ResetAppIconFill(restarted, reopened, artifacts, fill, outline);
