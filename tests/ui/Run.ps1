@@ -8,7 +8,7 @@ param(
         'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', 'MenuKeyboard', 'MenuEditing',
         'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
         'BlankClick', 'SettingsFolderPicker', 'ActionHighlight', 'NestedSearch',
-        'SearchHistory', 'SearchOptions', 'DetailsColumns', 'ExplorerMigration', 'ToolbarDropdown',
+        'SearchHistory', 'SearchOptions', 'DetailsColumns', 'DetailsGrid', 'ExplorerMigration', 'ToolbarDropdown',
         'AddressClickMode', 'LoadingProgress', IgnoreCase = $false)]
     [string[]]$Scenario,
 
@@ -55,7 +55,7 @@ if ($List) {
     'ExplorerMouse      Ctrl ホイール、中クリック、フォルダーのシングルクリックを検証'
     'MarqueeSelection   矩形選択の逆方向ドラッグと Esc 復元を検証'
     'DescendantAddress  配下の候補とファイル候補からの親フォルダー移動を検証'
-    'PaneToolbar        狭幅での詳細・プレビュー切替と右端の配置を検証'
+    'PaneToolbar        狭幅でのナビゲーション・詳細・プレビュー切替と区切り線を検証'
     'IconLabels         日本語・長い名前を含む4サイズのアイコン表示を検証'
     'BlankClick         空白クリックによる選択と入力の解除、検索の維持を検証'
     'SettingsFolderPicker  設定内でのフォルダー選択、追加、入力エラー、キャンセルを検証'
@@ -64,6 +64,7 @@ if ($List) {
     'SearchHistory      検索結果からの階層移動と検索状態の復元を検証'
     'SearchOptions      大文字小文字・単語全体・正規表現の照合と描画を検証'
     'DetailsColumns     列の右クリック切替、幅の調整、自動幅と保存を検証'
+    'DetailsGrid        詳細一覧の横線・縦線の濃さ、列との整列、行の選択を検証'
     'ExplorerMigration  模擬 Explorer 設定と固定フォルダーの移行、自動案内を検証'
     'ToolbarDropdown    ツールバーのプルダウンがボタンの下に固定されることを検証'
     'AddressClickMode   クリック時の末尾入力とショートカットの全選択を検証'

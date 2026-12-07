@@ -794,6 +794,65 @@ impl Explorer {
                 if !layouts.is_empty() {
                     rows.push(setting_row("表示形式", choices(layouts)).into_any_element());
                 }
+                let mut borders = Vec::new();
+                for (horizontal, title, opacity) in [
+                    (
+                        true,
+                        "詳細表示の横線",
+                        prefs.appearance.details_horizontal_border_opacity,
+                    ),
+                    (
+                        false,
+                        "詳細表示の縦線",
+                        prefs.appearance.details_vertical_border_opacity,
+                    ),
+                ] {
+                    if includes(&[title, "境界線 区切り線 罫線 濃さ grid border opacity"])
+                    {
+                        let adjust = |(index, delta, label): (usize, i8, &'static str)| {
+                            self.control_button(
+                                (
+                                    "details-border-opacity",
+                                    usize::from(horizontal) * 4 + index,
+                                ),
+                                Choice::new(
+                                    label,
+                                    Control::DetailsBorderOpacity { horizontal, delta },
+                                )
+                                .if_enabled(if delta < 0 {
+                                    opacity > 0
+                                } else {
+                                    opacity < 100
+                                }),
+                                cx,
+                            )
+                        };
+                        borders.push(
+                            setting_row(
+                                title,
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .children([(0, -10, "−10%"), (1, -1, "−1%")].map(&adjust))
+                                    .child(
+                                        div()
+                                            .min_w(px(42.))
+                                            .px_1()
+                                            .text_center()
+                                            .child(format!("{opacity}%")),
+                                    )
+                                    .children([(2, 1, "+1%"), (3, 10, "+10%")].map(adjust)),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+                if !borders.is_empty() {
+                    rows.push(setting_section("詳細表示の境界線").into_any_element());
+                    rows.extend(borders);
+                }
                 let file_options =
                     self.setting_toggles("file-option", &FILE_OPTIONS[..3], includes, prefs, cx);
                 if !file_options.is_empty() {
