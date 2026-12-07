@@ -43,104 +43,35 @@ use crate::{
     presentation::{self, KnownFolder, Presentation, ShellRow},
     search::{self, Search},
     shell::{self, Shell},
+    shortcuts::{Command, KeyboardShortcuts, SHORTCUTS},
 };
 use controls::{MenuEditor, MenuFallback, Popup, SettingsPanel, ShellPreview};
 use model::{Item, ItemId, Items, Location};
 use navigation::NavigationPanel;
 use views::{AssetCache, Panes};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Command {
-    Back,
-    Forward,
-    Parent,
-    Refresh,
-    ChooseFolder,
-    FocusAddress,
-    FocusSearch,
-    Settings,
-    ToggleDetailsPane,
-    TogglePreviewPane,
-    NewTab,
-    NewWindow,
-    MergeWindows,
-    CloseTab,
-    NextTab,
-    PreviousTab,
-    Activate,
-    Down,
-    Up,
-    ExtendDown,
-    ExtendUp,
-    First,
-    Last,
-    SelectAll,
-    ClearSelection,
-    NewFolder,
-    Rename,
-    Copy,
-    Cut,
-    Paste,
-    Delete,
-    DeletePermanently,
-    ContextMenu,
-    Properties,
-    OpenParent,
-    Restore,
-    EmptyRecycleBin,
-    MapNetworkDrive,
-    DisconnectNetworkDrive,
-}
-
 #[derive(Action, Clone, Debug, PartialEq)]
 #[action(no_json)]
 struct Shortcut(Command);
 
-pub fn bind_keys(app: &mut App) {
-    use Command::*;
-    let all = Some("Altove");
-    let rows = Some("AltoveRows");
-    app.bind_keys([
-        KeyBinding::new("alt-left", Shortcut(Back), all),
-        KeyBinding::new("alt-right", Shortcut(Forward), all),
-        KeyBinding::new("alt-up", Shortcut(Parent), all),
-        KeyBinding::new("f5", Shortcut(Refresh), all),
-        KeyBinding::new("ctrl-o", Shortcut(ChooseFolder), all),
-        KeyBinding::new("ctrl-l", Shortcut(FocusAddress), all),
-        KeyBinding::new("alt-d", Shortcut(FocusAddress), all),
-        KeyBinding::new("ctrl-f", Shortcut(FocusSearch), all),
-        KeyBinding::new("ctrl-e", Shortcut(FocusSearch), all),
-        KeyBinding::new("ctrl-,", Shortcut(Settings), all),
-        KeyBinding::new("ctrl-t", Shortcut(NewTab), all),
-        KeyBinding::new("ctrl-n", Shortcut(NewWindow), all),
-        KeyBinding::new("ctrl-shift-m", Shortcut(MergeWindows), all),
-        KeyBinding::new("ctrl-w", Shortcut(CloseTab), all),
-        KeyBinding::new("ctrl-tab", Shortcut(NextTab), all),
-        KeyBinding::new("ctrl-shift-tab", Shortcut(PreviousTab), all),
-        KeyBinding::new("ctrl-shift-n", Shortcut(NewFolder), rows),
-        KeyBinding::new("enter", Shortcut(Activate), rows),
-        KeyBinding::new("up", Shortcut(Up), rows),
-        KeyBinding::new("down", Shortcut(Down), rows),
-        KeyBinding::new("shift-up", Shortcut(ExtendUp), rows),
-        KeyBinding::new("shift-down", Shortcut(ExtendDown), rows),
-        KeyBinding::new("home", Shortcut(First), rows),
-        KeyBinding::new("end", Shortcut(Last), rows),
-        KeyBinding::new("ctrl-a", Shortcut(SelectAll), rows),
-        KeyBinding::new("escape", Shortcut(ClearSelection), rows),
-        KeyBinding::new("f2", Shortcut(Rename), rows),
-        KeyBinding::new("ctrl-c", Shortcut(Copy), rows),
-        KeyBinding::new("ctrl-x", Shortcut(Cut), rows),
-        KeyBinding::new("ctrl-v", Shortcut(Paste), rows),
-        KeyBinding::new("delete", Shortcut(Delete), rows),
-        KeyBinding::new("shift-delete", Shortcut(DeletePermanently), rows),
-        KeyBinding::new("shift-f10", Shortcut(ContextMenu), rows),
-        KeyBinding::new("menu", Shortcut(ContextMenu), rows),
-        KeyBinding::new("alt-enter", Shortcut(Properties), rows),
-    ]);
+fn bind_shortcuts(shortcuts: &KeyboardShortcuts, app: &mut App) {
+    app.clear_key_bindings();
+    crate::input::bind_keys(app);
+    app.bind_keys(SHORTCUTS.iter().flat_map(|spec| {
+        shortcuts.keys(spec.command).map(move |key| {
+            KeyBinding::new(key, Shortcut(spec.command), Some(spec.scope.context()))
+        })
+    }));
+}
+
+fn intercept_shortcuts(app: &mut App) {
     app.intercept_keystrokes(|event, window, app| {
         if let Some(explorer) = window.root::<Explorer>().flatten() {
             explorer.update(app, |explorer, cx| {
-                if explorer.handle_popup_shortcut(&event.keystroke, window, cx) {
+                if explorer.capture_shortcut(&event.keystroke, window, cx)
+                    || explorer.handle_popup_key(&event.keystroke, window, cx)
+                    || explorer.handle_popup_shortcut(&event.keystroke, window, cx)
+                {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -163,6 +94,8 @@ impl Settings {
 
 pub fn start(initial: Option<PathBuf>, home: PathBuf, app: &mut App) -> gpui::Result<()> {
     let (prefs, store) = PrefsStore::open();
+    bind_shortcuts(&prefs.keyboard_shortcuts, app);
+    intercept_shortcuts(app);
     let settings = Settings(Rc::new((RefCell::new(prefs), store)));
     open_startup_window(initial, home, settings, app)
 }

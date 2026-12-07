@@ -311,6 +311,7 @@ impl Explorer {
 #[derive(Clone)]
 enum Control {
     Command(Command),
+    KeyboardShortcut(settings::ShortcutControl),
     ItemMode(settings::ItemModeRow, DisplayMode),
     FontSize { minimum: bool, delta: i8 },
     ChooseFont,
@@ -1374,18 +1375,17 @@ impl Explorer {
 
     pub(super) fn handle_popup_key(
         &mut self,
-        event: &gpui::KeyDownEvent,
+        key: &gpui::Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(popup) = &self.popup else {
             return false;
         };
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
+        let Some(key) = menu_shortcuts::popup_navigation_key(key) else {
             return false;
-        }
-        match event.keystroke.key.as_str() {
+        };
+        match key {
             "right" => {
                 self.activate_popup_selection(true, window, cx);
                 true
@@ -1664,7 +1664,11 @@ impl Explorer {
             })),
             control => {
                 let (glyph, check) = choice.glyphs(true);
-                let (caption, mnemonic, shortcut) = menu_shortcuts::local_caption(title, control);
+                let (caption, mnemonic, shortcut) = menu_shortcuts::local_caption(
+                    title,
+                    control,
+                    &self.settings.0.0.borrow().keyboard_shortcuts,
+                );
                 title = caption;
                 EntryKind::Action(Box::new(ActionItem {
                     control: control.clone(),
@@ -1673,7 +1677,7 @@ impl Explorer {
                     reserve_icon: false,
                     show_title: mode.label() || glyph.is_none(),
                     check,
-                    shortcut: shortcut.map(SharedString::from),
+                    shortcut,
                     mnemonic,
                     trailing: matches!(control, Control::Show(..)).then_some(Icon::ChevronRight),
                     bold: false,
@@ -1717,7 +1721,11 @@ impl Explorer {
             _ => None,
         };
         let (title, mnemonic, shortcut) = if !self.modal_settings && self.popup.is_some() {
-            menu_shortcuts::local_caption(title, &control)
+            menu_shortcuts::local_caption(
+                title,
+                &control,
+                &self.settings.0.0.borrow().keyboard_shortcuts,
+            )
         } else {
             (title, None, None)
         };
@@ -1992,6 +2000,7 @@ impl Explorer {
         }
         match control {
             Control::Command(command) => self.dispatch(command, window, cx),
+            Control::KeyboardShortcut(action) => self.use_shortcut_control(action, window, cx),
             Control::ItemMode(item, mode) => self.select_item_mode(&item, mode, false, cx),
             Control::FontSize { minimum, delta } => self.change_preferences(
                 |prefs| {

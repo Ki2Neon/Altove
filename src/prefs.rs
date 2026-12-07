@@ -402,6 +402,8 @@ pub struct Preferences {
     pub appearance: Appearance,
     pub context_menu: ContextMenuStyle,
     pub context_layouts: context_layouts::ContextLayouts,
+    #[serde(skip_serializing_if = "crate::shortcuts::KeyboardShortcuts::is_default")]
+    pub(crate) keyboard_shortcuts: crate::shortcuts::KeyboardShortcuts,
     pub startup: Startup,
     pub last_folder: Option<StoredPath>,
     pub default_view: ViewPrefs,
@@ -464,6 +466,7 @@ impl Default for Preferences {
             appearance: Appearance::default(),
             context_menu: ContextMenuStyle::Altove,
             context_layouts: context_layouts::ContextLayouts::default(),
+            keyboard_shortcuts: crate::shortcuts::KeyboardShortcuts::default(),
             startup: Startup::Home,
             last_folder: None,
             default_view: ViewPrefs::default(),

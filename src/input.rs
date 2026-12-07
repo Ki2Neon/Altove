@@ -57,8 +57,18 @@ pub struct Input {
 impl EventEmitter<InputEvent> for Input {}
 
 pub fn bind_keys(app: &mut App) {
+    app.bind_keys(key_bindings());
+}
+
+pub(crate) fn has_editing_binding(key: &str) -> bool {
+    key_bindings()
+        .iter()
+        .any(|binding| binding.keystrokes()[0].unparse() == key)
+}
+
+fn key_bindings() -> [KeyBinding; 14] {
     let context = Some("AltoveInput");
-    app.bind_keys([
+    [
         KeyBinding::new("backspace", Backspace, context),
         KeyBinding::new("delete", DeleteChar, context),
         KeyBinding::new("left", Left, context),
@@ -73,7 +83,7 @@ pub fn bind_keys(app: &mut App) {
         KeyBinding::new("ctrl-v", Paste, context),
         KeyBinding::new("enter", Commit, context),
         KeyBinding::new("escape", Revert, context),
-    ]);
+    ]
 }
 
 impl Input {

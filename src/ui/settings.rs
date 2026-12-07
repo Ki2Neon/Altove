@@ -1,8 +1,9 @@
 use std::{cell::Cell, ops::RangeInclusive, rc::Rc};
 
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, MouseButton, MouseMoveEvent,
-    Pixels, ScrollHandle, Stateful, Window, deferred, div, point, prelude::*, px,
+    AnyElement, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Keystroke, Modifiers,
+    MouseButton, MouseMoveEvent, Pixels, ScrollHandle, Stateful, Window, deferred, div, point,
+    prelude::*, px,
 };
 
 use crate::{
@@ -12,9 +13,10 @@ use crate::{
         Startup, ViewPrefs,
         context_layouts::{MenuKey, MenuProfile, MenuSurface},
     },
+    shortcuts::{Command, KeyboardShortcuts, SHORTCUTS, Scope, display_key, shortcut},
     theme::{self, ColorTheme, Role, Theme, ThemeChoice, ThemeKind, color, scrim},
     ui::{
-        action_style,
+        action_style, bind_shortcuts,
         icons::{Icon, action_icon, icon},
         layout::{TOOLBAR_COMMANDS, TOOLBAR_EXTRA, installed_font_families},
         marquee::blank_click,
@@ -44,6 +46,23 @@ pub(in crate::ui) struct SettingsPanel {
     advanced_display: bool,
     theme_editor: Option<ThemeEditor>,
     theme_delete: Option<u64>,
+    shortcut_focus: FocusHandle,
+    shortcut_edit: Option<ShortcutEdit>,
+    shortcut_error: Option<(Command, String)>,
+}
+
+#[derive(Clone)]
+pub(super) enum ShortcutControl {
+    Record(Command, Option<String>),
+    Remove,
+    Cancel,
+    Reset(Command),
+}
+
+#[derive(Clone)]
+struct ShortcutEdit {
+    command: Command,
+    key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -78,10 +97,18 @@ struct ItemModePaint {
 }
 
 impl SettingsPanel {
-    pub(in crate::ui) fn new(window: &Window, cx: &mut Context<Explorer>) -> Self {
+    pub(in crate::ui) fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
         let query = cx.new(|cx| Input::new("設定を検索", cx));
         cx.subscribe_in(&query, window, Explorer::settings_search_event)
             .detach();
+        let shortcut_focus = cx.focus_handle();
+        cx.on_focus_out(&shortcut_focus, window, |this, _, _, cx| {
+            if this.settings_panel.shortcut_edit.is_some() {
+                this.settings_panel.clear_shortcut_edit();
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             query,
             focus: cx.focus_handle(),
@@ -95,6 +122,9 @@ impl SettingsPanel {
             advanced_display: false,
             theme_editor: None,
             theme_delete: None,
+            shortcut_focus,
+            shortcut_edit: None,
+            shortcut_error: None,
         }
     }
 
@@ -103,10 +133,16 @@ impl SettingsPanel {
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
-    fn clear_query(&self, cx: &mut Context<Explorer>) {
+    fn clear_query(&mut self, cx: &mut Context<Explorer>) {
+        self.clear_shortcut_edit();
         self.query
             .update(cx, |input, cx| input.set(String::new(), cx));
         self.reset_scroll();
+    }
+
+    fn clear_shortcut_edit(&mut self) {
+        self.shortcut_edit = None;
+        self.shortcut_error = None;
     }
 }
 
@@ -118,21 +154,24 @@ enum Category {
     Toolbar,
     ContextMenu,
     Places,
+    KeyboardShortcuts,
 }
 
 impl Category {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Interaction,
         Self::Display,
         Self::Theme,
         Self::Toolbar,
         Self::ContextMenu,
         Self::Places,
+        Self::KeyboardShortcuts,
     ];
 
     fn title(self) -> &'static str {
         match self {
             Self::Interaction => "操作",
+            Self::KeyboardShortcuts => "キーボードショートカット",
             Self::Display => "表示",
             Self::Theme => "テーマ",
             Self::Toolbar => "ツールバー",
@@ -144,6 +183,7 @@ impl Category {
     fn search_terms(self) -> &'static str {
         match self {
             Self::Interaction => "interaction behavior",
+            Self::KeyboardShortcuts => "keyboard shortcut hotkey キー割り当て",
             Self::Display => "view display ファイル表示",
             Self::Theme => "appearance style 外観",
             Self::Toolbar => "toolbar 項目の表示",
@@ -362,6 +402,7 @@ impl Explorer {
     pub(super) fn set_settings(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menu();
         self.reset_item_mode_selection();
+        self.settings_panel.clear_shortcut_edit();
         self.modal_settings = show;
         if show {
             self.focus_settings_search(window, cx);
@@ -407,6 +448,7 @@ impl Explorer {
             match event {
                 InputEvent::Changed => {
                     self.reset_item_mode_selection();
+                    self.settings_panel.clear_shortcut_edit();
                     self.settings_panel.reset_scroll();
                     cx.notify();
                 }
@@ -419,6 +461,7 @@ impl Explorer {
     fn clear_settings_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_settings && !self.folder_picker.is_open() {
             self.reset_item_mode_selection();
+            self.settings_panel.clear_shortcut_edit();
             window.focus(&self.settings_panel.focus);
             cx.notify();
         }
@@ -722,6 +765,7 @@ impl Explorer {
         let includes = |fields: &[&str]| filter.includes(category, fields);
         let mut rows = Vec::new();
         match category {
+            Category::KeyboardShortcuts => return self.shortcut_settings(filter, prefs, cx),
             Category::Theme => {
                 rows.extend(self.custom_theme_settings(filter, prefs, cx));
                 if self.settings_panel.theme_editor.is_some() && !filter.searching() {
@@ -1086,6 +1130,253 @@ impl Explorer {
             }
         }
         rows
+    }
+
+    fn shortcut_settings(
+        &self,
+        filter: &Filter,
+        prefs: &Preferences,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        for (scope, heading) in [
+            (Scope::Window, "ウィンドウ全体"),
+            (Scope::Rows, "ファイル一覧"),
+        ] {
+            if !filter.searching() {
+                rows.push(setting_section(heading).into_any_element());
+            }
+            for (index, spec) in SHORTCUTS
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| spec.scope == scope)
+            {
+                let shortcuts = &prefs.keyboard_shortcuts;
+                let keys: Vec<_> = shortcuts.keys(spec.command).collect();
+                let labels = keys.iter().map(|key| display_key(key)).collect::<Vec<_>>();
+                let assigned = labels.join(" / ");
+                if !filter.includes(
+                    Category::KeyboardShortcuts,
+                    &[spec.label, heading, &assigned],
+                ) {
+                    continue;
+                }
+
+                let edit = self
+                    .settings_panel
+                    .shortcut_edit
+                    .as_ref()
+                    .filter(|edit| edit.command == spec.command);
+                let controls = if let Some(edit) = edit {
+                    div()
+                        .id(("shortcut-capture", index))
+                        .track_focus(&self.settings_panel.shortcut_focus)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .px_2()
+                                .rounded_md()
+                                .bg(color(Role::Selected))
+                                .text_color(color(Role::SelectionText))
+                                .child("キーを押す"),
+                        )
+                        .when(edit.key.is_some(), |row| {
+                            row.child(self.control_button(
+                                ("shortcut-remove", index),
+                                Choice::new(
+                                    "削除",
+                                    Control::KeyboardShortcut(ShortcutControl::Remove),
+                                ),
+                                cx,
+                            ))
+                        })
+                        .child(self.control_button(
+                            ("shortcut-cancel", index),
+                            Choice::new(
+                                "キャンセル",
+                                Control::KeyboardShortcut(ShortcutControl::Cancel),
+                            ),
+                            cx,
+                        ))
+                        .into_any_element()
+                } else {
+                    let keys =
+                        keys.into_iter()
+                            .zip(labels)
+                            .enumerate()
+                            .map(|(slot, (key, label))| {
+                                self.control_button(
+                                    ("shortcut-key", slot),
+                                    Choice::new(
+                                        label,
+                                        Control::KeyboardShortcut(ShortcutControl::Record(
+                                            spec.command,
+                                            Some(key.to_owned()),
+                                        )),
+                                    ),
+                                    cx,
+                                )
+                            });
+                    let empty = assigned.is_empty();
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .when(empty, |row| {
+                            row.child(div().text_color(color(Role::Muted)).child("未割り当て"))
+                        })
+                        .children(keys)
+                        .child(self.control_button(
+                            ("shortcut-add", index),
+                            Choice::new(
+                                "追加",
+                                Control::KeyboardShortcut(ShortcutControl::Record(
+                                    spec.command,
+                                    None,
+                                )),
+                            ),
+                            cx,
+                        ))
+                        .when(shortcuts.is_custom(spec.command), |row| {
+                            row.child(self.control_button(
+                                ("shortcut-reset", index),
+                                Choice::new(
+                                    "既定に戻す",
+                                    Control::KeyboardShortcut(ShortcutControl::Reset(spec.command)),
+                                ),
+                                cx,
+                            ))
+                        })
+                        .into_any_element()
+                };
+                rows.push(
+                    div()
+                        .id(("shortcut-row", index))
+                        .child(setting_row(spec.label, controls))
+                        .when_some(
+                            self.settings_panel
+                                .shortcut_error
+                                .as_ref()
+                                .filter(|(command, _)| *command == spec.command),
+                            |row, (_, error)| {
+                                row.child(div().text_color(color(Role::Muted)).child(error.clone()))
+                            },
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        rows
+    }
+
+    pub(super) fn use_shortcut_control(
+        &mut self,
+        action: ShortcutControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ShortcutControl::Record(command, key) => {
+                self.settings_panel.shortcut_error = None;
+                self.settings_panel.shortcut_edit = Some(ShortcutEdit { command, key });
+                window.focus(&self.settings_panel.shortcut_focus);
+            }
+            ShortcutControl::Remove => self.edit_shortcut(None, window, cx),
+            ShortcutControl::Cancel => self.finish_shortcut_edit(window),
+            ShortcutControl::Reset(command) => {
+                if let Some(spec) = shortcut(command) {
+                    self.update_shortcuts(command, |shortcuts| shortcuts.reset(spec), cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn capture_shortcut(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.modal_settings
+            || self.settings_panel.shortcut_edit.is_none()
+            || !self.settings_panel.shortcut_focus.is_focused(window)
+        {
+            return false;
+        }
+        if key.key == "escape" && key.modifiers == Modifiers::default() {
+            self.finish_shortcut_edit(window);
+            cx.notify();
+        } else {
+            self.edit_shortcut(Some(key.unparse()), window, cx);
+        }
+        true
+    }
+
+    fn finish_shortcut_edit(&mut self, window: &mut Window) {
+        self.settings_panel.clear_shortcut_edit();
+        window.focus(&self.settings_panel.focus);
+    }
+
+    fn edit_shortcut(&mut self, key: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ShortcutEdit {
+            command,
+            key: previous,
+        }) = self.settings_panel.shortcut_edit.clone()
+        else {
+            return;
+        };
+        let Some(spec) = shortcut(command) else {
+            return;
+        };
+        if self.update_shortcuts(
+            command,
+            |shortcuts| {
+                let mut keys: Vec<_> = shortcuts.keys(command).map(str::to_owned).collect();
+                if let Some(previous) = previous {
+                    let index = keys
+                        .iter()
+                        .position(|key| key == &previous)
+                        .ok_or("割り当てが変更された。編集をやり直す")?;
+                    if let Some(key) = key {
+                        keys[index] = key;
+                    } else {
+                        keys.remove(index);
+                    }
+                } else {
+                    keys.extend(key);
+                }
+                shortcuts.set(spec, keys)
+            },
+            cx,
+        ) {
+            self.finish_shortcut_edit(window);
+        }
+        cx.notify();
+    }
+
+    fn update_shortcuts(
+        &mut self,
+        command: Command,
+        update: impl FnOnce(&mut KeyboardShortcuts) -> Result<(), String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let before = self.settings.0.0.borrow().keyboard_shortcuts.clone();
+        let mut updated = before.clone();
+        if let Err(error) = update(&mut updated) {
+            self.settings_panel.shortcut_error = Some((command, error));
+            return false;
+        }
+        self.settings_panel.shortcut_error = None;
+        if before != updated {
+            self.settings
+                .change(|prefs| prefs.keyboard_shortcuts = updated.clone());
+            bind_shortcuts(&updated, cx);
+        }
+        true
     }
 
     fn setting_toggles(

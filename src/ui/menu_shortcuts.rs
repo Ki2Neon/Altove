@@ -1,27 +1,29 @@
-use gpui::{Context, Keystroke, Modifiers, SharedString, Window};
+use gpui::{Context, KeybindingKeystroke, Keystroke, Modifiers, SharedString, Window};
+
+use crate::shortcuts::{COPY_PATH_KEY, KeyboardShortcuts, display_key};
 
 use super::{Choice, Command, Control, Explorer, Options, ShellChoice};
 
-const COMMANDS: &[(Command, char, &str)] = &[
-    (Command::Refresh, 'E', "F5"),
-    (Command::NewFolder, 'N', "Ctrl+Shift+N"),
-    (Command::Properties, 'R', "Alt+Enter"),
-    (Command::Copy, 'C', "Ctrl+C"),
-    (Command::Cut, 'X', "Ctrl+X"),
-    (Command::Paste, 'P', "Ctrl+V"),
-    (Command::Rename, 'M', "F2"),
-    (Command::Delete, 'D', "Delete"),
-    (Command::DeletePermanently, 'D', "Shift+Delete"),
+const COMMANDS: &[(Command, char)] = &[
+    (Command::Refresh, 'E'),
+    (Command::NewFolder, 'N'),
+    (Command::Properties, 'R'),
+    (Command::Copy, 'C'),
+    (Command::Cut, 'X'),
+    (Command::Paste, 'P'),
+    (Command::Rename, 'M'),
+    (Command::Delete, 'D'),
+    (Command::DeletePermanently, 'D'),
 ];
 
-pub(super) fn local_keys(control: &Control) -> (Option<char>, Option<&'static str>) {
+fn local_shortcut(control: &Control) -> (Option<char>, Option<Command>) {
     match control {
         Control::Command(Command::Activate) | Control::OpenLocation(_) => (Some('O'), None),
         Control::Command(command) => COMMANDS
             .iter()
-            .find(|(candidate, _, _)| candidate == command)
-            .map_or((None, None), |&(_, letter, shortcut)| {
-                (Some(letter), Some(shortcut))
+            .find(|(candidate, _)| candidate == command)
+            .map_or((None, None), |&(command, letter)| {
+                (Some(letter), Some(command))
             }),
         Control::Show(options, _) => (
             Some(match options {
@@ -35,9 +37,9 @@ pub(super) fn local_keys(control: &Control) -> (Option<char>, Option<&'static st
         Control::OpenTab(_) => (Some('T'), None),
         Control::OpenParent => (Some('U'), None),
         Control::Reveal(_) => (Some('E'), None),
-        Control::CopyPath => (Some('A'), Some("Ctrl+Shift+C")),
-        Control::Settings(true) => (Some('I'), Some("Ctrl+,")),
-        Control::CloseTab(_) => (Some('W'), Some("Ctrl+W")),
+        Control::CopyPath => (Some('A'), None),
+        Control::Settings(true) => (Some('I'), Some(Command::Settings)),
+        Control::CloseTab(_) => (Some('W'), Some(Command::CloseTab)),
         Control::CloseOtherTabs(_) => (Some('H'), None),
         Control::DuplicateTab(_) => (Some('B'), None),
         Control::MoveTab(_) => (Some('M'), None),
@@ -49,11 +51,40 @@ pub(super) fn local_keys(control: &Control) -> (Option<char>, Option<&'static st
     }
 }
 
+fn local_keys<'a>(
+    control: &'a Control,
+    command: Option<Command>,
+    shortcuts: &'a KeyboardShortcuts,
+) -> impl Iterator<Item = &'a str> {
+    command
+        .into_iter()
+        .flat_map(move |command| shortcuts.keys(command))
+        .filter(|key| Keystroke::parse(key).is_ok_and(|key| popup_navigation_key(&key).is_none()))
+        .chain(matches!(control, Control::CopyPath).then_some(COPY_PATH_KEY))
+}
+
+pub(super) fn popup_navigation_key(key: &Keystroke) -> Option<&str> {
+    let modifiers = key.modifiers;
+    (!modifiers.control
+        && !modifiers.alt
+        && !modifiers.platform
+        && !modifiers.function
+        && matches!(
+            key.key.as_str(),
+            "right" | "left" | "escape" | "enter" | "up" | "down" | "home" | "end"
+        ))
+    .then_some(key.key.as_str())
+}
+
 pub(super) fn local_caption(
     title: SharedString,
     control: &Control,
-) -> (SharedString, Option<usize>, Option<&'static str>) {
-    let (letter, shortcut) = local_keys(control);
+    shortcuts: &KeyboardShortcuts,
+) -> (SharedString, Option<usize>, Option<SharedString>) {
+    let (letter, command) = local_shortcut(control);
+    let shortcut = local_keys(control, command, shortcuts)
+        .next()
+        .map(|key| display_key(key).into());
     if let Some(letter) = letter {
         let mnemonic = title.len() + 2;
         (
@@ -116,18 +147,36 @@ fn mnemonic_matches(key: char, keystroke: &Keystroke) -> bool {
             })
 }
 
-fn matches(choice: &Choice, key: &Keystroke, accelerators: bool) -> bool {
-    let (mnemonic, shortcut) = match &choice.control {
-        Control::ShellChoice(ShellChoice::Action {
-            shortcut, mnemonic, ..
-        }) => (
-            mnemonic.and_then(|offset| choice.title.get(offset..)?.chars().next()),
-            shortcut.as_ref().map(|shortcut| shortcut.as_ref()),
-        ),
-        _ => local_keys(&choice.control),
-    };
+fn configured_key_matches(text: &str, key: &Keystroke) -> bool {
+    Keystroke::parse(text)
+        .map(KeybindingKeystroke::from_keystroke)
+        .is_ok_and(|binding| key.should_match(&binding))
+}
+
+fn matches(
+    choice: &Choice,
+    key: &Keystroke,
+    accelerators: bool,
+    shortcuts: &KeyboardShortcuts,
+) -> bool {
+    if let Control::ShellChoice(ShellChoice::Action {
+        shortcut, mnemonic, ..
+    }) = &choice.control
+    {
+        return if accelerators {
+            shortcut
+                .as_ref()
+                .is_some_and(|shortcut| accelerator_matches(shortcut, key))
+        } else {
+            mnemonic
+                .and_then(|offset| choice.title.get(offset..)?.chars().next())
+                .is_some_and(|letter| mnemonic_matches(letter, key))
+        };
+    }
+    let (mnemonic, command) = local_shortcut(&choice.control);
     if accelerators {
-        shortcut.is_some_and(|shortcut| accelerator_matches(shortcut, key))
+        local_keys(&choice.control, command, shortcuts)
+            .any(|shortcut| configured_key_matches(shortcut, key))
     } else {
         mnemonic.is_some_and(|letter| mnemonic_matches(letter, key))
     }
@@ -154,17 +203,22 @@ impl Explorer {
         let choices = self.cascade_choices(popup, depth);
         let mut matches_key = false;
         for accelerators in [true, false] {
-            let rows = choices
-                .iter()
-                .enumerate()
-                .filter_map(|(index, choice)| {
-                    if !pane.host.row_on_page(index) || !matches(choice, key, accelerators) {
-                        return None;
-                    }
-                    matches_key = true;
-                    choice.enabled.then_some(index)
-                })
-                .collect::<Vec<_>>();
+            let rows = {
+                let prefs = self.settings.0.0.borrow();
+                choices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, choice)| {
+                        if !pane.host.row_on_page(index)
+                            || !matches(choice, key, accelerators, &prefs.keyboard_shortcuts)
+                        {
+                            return None;
+                        }
+                        matches_key = true;
+                        choice.enabled.then_some(index)
+                    })
+                    .collect::<Vec<_>>()
+            };
             if rows.is_empty() {
                 continue;
             }
@@ -179,13 +233,15 @@ impl Explorer {
             return true;
         }
         // Avoid dispatching an unavailable or hidden row's shortcut against the background view.
+        let prefs = self.settings.0.0.borrow();
         matches_key
             || COMMANDS
                 .iter()
-                .any(|&(_, _, shortcut)| accelerator_matches(shortcut, key))
-            || ["Ctrl+Shift+C", "Ctrl+,", "Ctrl+W"]
-                .into_iter()
-                .any(|shortcut| accelerator_matches(shortcut, key))
+                .map(|&(command, _)| command)
+                .chain([Command::Settings, Command::CloseTab])
+                .flat_map(|command| prefs.keyboard_shortcuts.keys(command))
+                .chain([COPY_PATH_KEY])
+                .any(|shortcut| configured_key_matches(shortcut, key))
     }
 }
 
@@ -206,5 +262,37 @@ mod tests {
         assert_eq!(cycle(&[1, 4], Some(1)), Some(4));
         assert_eq!(cycle(&[1, 4], Some(4)), Some(1));
         assert_eq!(cycle(&[], Some(4)), None);
+    }
+
+    #[test]
+    fn local_accelerators_match_gpui_keys_and_keep_their_mnemonics() {
+        let mut shortcuts = KeyboardShortcuts::default();
+        let key = |text: &str| Keystroke::parse(text).unwrap();
+        let settings = Choice::new("設定", Control::Settings(true));
+        assert!(matches(&settings, &key("ctrl-,"), true, &shortcuts));
+        assert!(!matches(&settings, &key("ctrl-shift-,"), true, &shortcuts));
+        assert!(matches(&settings, &key("alt-i"), false, &shortcuts));
+
+        let copy_path = Choice::new("パスをコピー", Control::CopyPath);
+        assert!(matches(&copy_path, &key("ctrl-shift-c"), true, &shortcuts));
+        assert!(!matches(&copy_path, &key("ctrl-c"), true, &shortcuts));
+
+        let open = Choice::new("開く", Control::Command(Command::Activate));
+        assert!(!matches(&open, &key("enter"), true, &shortcuts));
+        assert!(matches(&open, &key("alt-o"), false, &shortcuts));
+
+        let refresh = crate::shortcuts::shortcut(Command::Refresh).unwrap();
+        let refresh_choice = Choice::new("更新", Control::Command(Command::Refresh));
+        shortcuts
+            .set(refresh, vec!["f8".into(), "ctrl-1".into()])
+            .unwrap();
+        let (_, _, caption) = local_caption("更新".into(), &refresh_choice.control, &shortcuts);
+        assert_eq!(caption.as_ref().map(SharedString::as_ref), Some("F8"));
+        assert!(matches(&refresh_choice, &key("f8"), true, &shortcuts));
+        assert!(matches(&refresh_choice, &key("ctrl-1"), true, &shortcuts));
+        assert!(!matches(&refresh_choice, &key("f5"), true, &shortcuts));
+        shortcuts.set(refresh, Vec::new()).unwrap();
+        assert!(!matches(&refresh_choice, &key("f8"), true, &shortcuts));
+        assert!(matches(&refresh_choice, &key("alt-e"), false, &shortcuts));
     }
 }
