@@ -183,6 +183,7 @@ struct Snapshot {
     metadata: Arc<MetadataOverrides>,
     metadata_memory: usize,
     folder_deltas: Arc<HashMap<PathBuf, RowDelta>>,
+    branch_deltas: Arc<HashMap<PathBuf, RowDelta>>,
     delta: Arc<RowDelta>,
     delta_memory: usize,
     coverage: Coverage,
@@ -1146,7 +1147,15 @@ fn restore_catalogue(
             limit,
         };
         let notifications = paths.len();
-        let mut dirty = restored_dirty(&scope.key, &snapshot, paths, journal.take(), &probe)?;
+        let Some(mut dirty) = restored_dirty(&scope.key, &snapshot, paths, journal.take(), &probe)
+        else {
+            if trace {
+                eprintln!(
+                    "altove_perf search_checkpoint_replay_rejected {attempt} {notifications}"
+                );
+            }
+            return None;
+        };
         if attempt == 0 {
             // A formerly denied folder can become listable without a visible
             // child notification. Always attempt these frontier opens again.
@@ -1202,7 +1211,7 @@ fn restore_catalogue(
             }
         }
         let mut updated = None;
-        if attempt == 0 && dirty.subtrees.is_empty() {
+        if attempt == 0 && (!snapshot.ranges.is_empty() || dirty.subtrees.is_empty()) {
             if snapshot.ranges.is_empty() {
                 let inaccessible = snapshot
                     .file_identities
@@ -1336,6 +1345,19 @@ fn restored_dirty(
         }
         if &path == root || !path.starts_with(root) {
             return None;
+        }
+        if let Some(owner) = base.branch_owner(&path) {
+            dirty.dirs.insert(owner.to_owned());
+            let is_saved = path
+                .parent()
+                .and_then(|parent| base.directories.get(parent))
+                .is_some_and(|listing| listing.iter().any(|entry| entry.path == path));
+            if !is_saved {
+                // New branch rows have no saved identity. Resolve the live
+                // entry before reusing possible hard-link aliases elsewhere.
+                let id = super::local_directory::file_id(&path)?;
+                changed_ids.entry(id).or_default().relist_parent = true;
+            }
         }
         if let Some(frontier) = path
             .ancestors()
@@ -1472,6 +1494,13 @@ fn replay_identity_changes(
             };
             // A hard-link topology change can introduce paths absent from the checkpoint.
             if change.hard_link_change {
+                #[cfg(feature = "search-perf")]
+                if super::search_performance_trace() {
+                    let kind = (*listing)
+                        .and_then(|entries| entries.get(index))
+                        .map(|entry| entry.kind);
+                    eprintln!("altove_perf search_checkpoint_identity_rejected hard-link {kind:?}");
+                }
                 return None;
             }
             relist_parent |= change.relist_parent;
@@ -1573,13 +1602,34 @@ fn reconcile_listings_with_pool(
     let mut verified_ancestors = HashMap::new();
     let mut verified_denials = HashSet::new();
     let mut directory_events = DirectoryEvents::default();
+    let mut implied_listings = HashSet::new();
     // A watched directory can have different ACLs even when its parent's
     // listing is unchanged. Verify its full known subtree before reuse.
     for subtree in &dirty.subtrees {
         progress.check()?;
-        let Some(parent) = subtree.parent().filter(|path| dirty.dirs.contains(*path)) else {
+        if let Some(owner) = previous.branch_owner(subtree) {
+            if owner == subtree && owner != key.root {
+                let Some(parent) = owner
+                    .parent()
+                    .filter(|path| previous.directories.contains_key(*path))
+                else {
+                    return reconcile_fallback("untracked-branch-parent");
+                };
+                implied_listings.insert(parent);
+            }
+            implied_listings.insert(owner);
+            continue;
+        }
+        let Some(parent) = subtree.parent() else {
             return reconcile_fallback("untracked-subtree-parent");
         };
+        if !dirty.dirs.contains(parent) {
+            if !previous.ranges.contains_key(subtree) || !previous.directories.contains_key(parent)
+            {
+                return reconcile_fallback("untracked-subtree-parent");
+            }
+            implied_listings.insert(parent);
+        }
         if let Some(entries) = previous.directories.get(parent)
             && might_list_directory(entries, subtree)
             && !previous
@@ -1624,19 +1674,18 @@ fn reconcile_listings_with_pool(
     }
     let mut snapshot = previous.clone();
     let mut delta_rows = previous.delta.row_count();
-    let mut listings: Vec<_> = dirty.dirs.iter().map(PathBuf::as_path).collect();
-    if !directory_events.paths.is_empty() {
-        listings.extend(
-            directory_events
-                .paths
-                .iter()
-                .copied()
-                .filter(|path| !dirty.dirs.contains(*path)),
-        );
-        // Finish each dirty ancestor before starting its descendants. A failed
-        // list permission check must stop work below that directory.
-        listings.sort_unstable_by_key(|path| path.components().count());
-    }
+    let unique: HashSet<_> = dirty
+        .dirs
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(implied_listings)
+        .chain(directory_events.paths.iter().copied())
+        .map(|path| previous.branch_owner(path).unwrap_or(path))
+        .collect();
+    let mut listings: Vec<_> = unique.into_iter().collect();
+    // Finish each dirty ancestor before starting its descendants. A failed
+    // list permission check must stop work below that directory.
+    listings.sort_unstable_by_key(|path| path.components().count());
     let eligible = pool
         .map(|_| eligible_dirty_listings(&listings, dirty, &directory_events, previous))
         .unwrap_or_default();
@@ -1649,8 +1698,17 @@ fn reconcile_listings_with_pool(
     };
     let mut parallel_pool = pool;
     let mut prefetched = VecDeque::new();
+    let mut refreshed_branches: HashSet<&Path> = HashSet::new();
     for (ordinal, &path) in listings.iter().enumerate() {
         progress.check()?;
+        if !refreshed_branches.is_empty()
+            && path
+                .ancestors()
+                .skip(1)
+                .any(|parent| refreshed_branches.contains(parent))
+        {
+            continue;
+        }
         if prefetched.is_empty()
             && let Some(pool) = parallel_pool
         {
@@ -1725,6 +1783,43 @@ fn reconcile_listings_with_pool(
                         .iter()
                         .zip(expected.iter())
                         .all(|(current, base)| delta::same_key(current, base));
+                if previous.branch_deltas.contains_key(path)
+                    || (!same_order && !same_traversable_children(expected, &current))
+                {
+                    let replacement = match delta::replace_subtree(
+                        previous,
+                        path,
+                        current,
+                        key,
+                        &event_progress,
+                    )? {
+                        delta::SubtreeReplacement::Applied(replacement) => replacement,
+                        delta::SubtreeReplacement::Declined => {
+                            return reconcile_fallback("folder-topology");
+                        }
+                        delta::SubtreeReplacement::NeedsRelist => {
+                            // A live descendant check failed. Do not reuse its
+                            // saved listing in the wider traversal.
+                            dirty.subtrees.insert(path.to_owned());
+                            return reconcile_fallback("folder-topology-relist");
+                        }
+                    };
+                    #[cfg(feature = "search-perf")]
+                    if super::search_performance_trace() {
+                        eprintln!(
+                            "altove_perf search_catalogue_branch_replaced {} {}",
+                            replacement.removed.len(),
+                            replacement.added.len()
+                        );
+                    }
+                    snapshot.replace_branch(path, replacement);
+                    delta_rows = snapshot.row_deltas().map(RowDelta::row_count).sum();
+                    if delta_rows > delta::MAX_DELTA_ROWS {
+                        return reconcile_fallback("delta-capacity");
+                    }
+                    refreshed_branches.insert(path);
+                    continue;
+                }
                 if same_order {
                     if let Some(previous) = snapshot.folder_deltas.get(path) {
                         delta_rows -= previous.row_count();
@@ -1814,14 +1909,18 @@ fn reconcile_listings_with_pool(
         }
         snapshot.metadata_memory = metadata_memory(&snapshot.metadata);
     }
-    if !Arc::ptr_eq(&snapshot.folder_deltas, &previous.folder_deltas) {
+    if !Arc::ptr_eq(&snapshot.folder_deltas, &previous.folder_deltas)
+        || !Arc::ptr_eq(&snapshot.branch_deltas, &previous.branch_deltas)
+    {
         if snapshot.folder_deltas.is_empty() {
             snapshot.folder_deltas = Arc::default();
         }
-        let Some(merged) = RowDelta::merge_folders(snapshot.folder_deltas.values()) else {
+        let Some(merged) = RowDelta::merge_folders(snapshot.row_deltas()) else {
             return reconcile_fallback("merged-delta-capacity");
         };
-        snapshot.delta_memory = delta_memory(&snapshot.folder_deltas) + merged.memory();
+        snapshot.delta_memory = delta_memory(&snapshot.folder_deltas)
+            + delta_memory(&snapshot.branch_deltas)
+            + merged.memory();
         snapshot.delta = Arc::new(merged);
     }
     snapshot.memory = previous.memory - previous.metadata_memory - previous.delta_memory
@@ -2067,6 +2166,10 @@ impl<'a> DirectoryEvents<'a> {
 }
 
 fn reconcile_fallback(_code: &'static str) -> Result<Option<Snapshot>, ScanAbort> {
+    #[cfg(feature = "search-perf")]
+    if super::search_performance_trace() {
+        eprintln!("altove_perf search_catalogue_reconcile_fallback {_code}");
+    }
     #[cfg(test)]
     if std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX").is_some() {
         eprintln!("catalogue fallback {_code}");
@@ -2078,7 +2181,45 @@ impl Snapshot {
     fn can_save_listings(&self) -> bool {
         // Replay may retain saved file IDs even when a live listing has the
         // same names and metadata. Keep its generation and cursor together.
-        !self.restored && self.metadata.is_empty() && self.folder_deltas.is_empty()
+        !self.restored
+            && self.metadata.is_empty()
+            && self.folder_deltas.is_empty()
+            && self.branch_deltas.is_empty()
+    }
+
+    fn branch_owner<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        if self.branch_deltas.is_empty() {
+            return None;
+        }
+        path.ancestors()
+            .find(|&ancestor| self.branch_deltas.contains_key(ancestor))
+    }
+
+    fn row_deltas(&self) -> impl Iterator<Item = &RowDelta> {
+        self.folder_deltas
+            .values()
+            .chain(self.branch_deltas.values())
+    }
+
+    fn replace_branch(&mut self, parent: &Path, delta: RowDelta) {
+        if self
+            .metadata
+            .keys()
+            .any(|path| path != parent && path.starts_with(parent))
+        {
+            Arc::make_mut(&mut self.metadata)
+                .retain(|path, _| path == parent || !path.starts_with(parent));
+        }
+        if self
+            .folder_deltas
+            .keys()
+            .any(|path| path.starts_with(parent))
+        {
+            Arc::make_mut(&mut self.folder_deltas).retain(|path, _| !path.starts_with(parent));
+        }
+        let changes = Arc::make_mut(&mut self.branch_deltas);
+        changes.retain(|path, _| !path.starts_with(parent));
+        changes.insert(parent.to_path_buf(), delta);
     }
 
     fn update_metadata(&mut self, base: &Entry, metadata: EntryMetadata) {
@@ -2310,7 +2451,11 @@ fn scan_with_coverage(
     let open_dir = |path: PathBuf| {
         progress.record(directory_range_memory(&path), 0)?;
         if let Some(entries) = previous
-            .filter(|_| !dirty.contains(&path) && !overlay_parents.contains(path.as_path()))
+            .filter(|snapshot| {
+                !dirty.contains(&path)
+                    && !overlay_parents.contains(path.as_path())
+                    && snapshot.branch_owner(&path).is_none()
+            })
             .and_then(|snapshot| snapshot.directories.get(&path))
         {
             progress.record(entries.iter().map(entry_memory).sum(), entries.len())?;
@@ -2456,6 +2601,7 @@ fn scan_with_coverage(
         metadata: Arc::default(),
         metadata_memory: 0,
         folder_deltas: Arc::default(),
+        branch_deltas: Arc::default(),
         delta: Arc::default(),
         delta_memory: 0,
         coverage: layout.coverage,
@@ -3268,7 +3414,7 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_rebases_on_directory_topology_change_or_incomplete_previous_subtree() {
+    fn catalogue_replaces_complete_subtrees_and_falls_back_for_incomplete_ones() {
         use notify::event::ModifyKind;
 
         let fixture = Fixture::new();
@@ -3290,12 +3436,157 @@ mod tests {
                 .is_none()
         );
 
-        fs::create_dir(nested.join("new-directory")).unwrap();
+        let added = nested.join("new-directory");
+        fs::create_dir(&added).unwrap();
+        let updated = reconcile_listings(&key, &before, &mut dirty, &|| false, &unbounded)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&before.rows, &updated.rows));
+        assert!(updated.branch_deltas.contains_key(&nested));
+        assert_eq!(updated.delta.added[0].entry.path, added);
+    }
+
+    #[test]
+    fn catalogue_keeps_moved_subtrees_ordered_and_refreshes_their_new_paths() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let left = root.join("left");
+        let right = root.join("right");
+        let old = left.join("old");
+        let new = right.join("new");
+        fs::create_dir_all(old.join("nested")).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(old.join("nested").join("first.txt"), b"fixture").unwrap();
+        fs::write(right.join("tail.txt"), b"tail").unwrap();
+        let key = Key::new(root.clone(), ListingOptions::default());
+        let processed = AtomicUsize::new(0);
+        let baseline = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
+
+        fs::rename(&old, &new).unwrap();
+        let mut moved = Dirty {
+            dirs: HashSet::from([left, right.clone()]),
+            subtrees: HashSet::from([old, new.clone()]),
+            ..Dirty::default()
+        };
+        let moved = reconcile_listings(&key, &baseline, &mut moved, &|| false, &unbounded)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.branch_deltas.len(), 2);
+        assert!(Arc::ptr_eq(&baseline.rows, &moved.rows));
+
+        let nested = new.join("nested");
+        let added = nested.join("second.txt");
+        fs::write(&added, b"new arrival").unwrap();
+        let mut changed = Dirty {
+            dirs: HashSet::from([nested]),
+            subtrees: HashSet::from([added]),
+            ..Dirty::default()
+        };
+        let updated = reconcile_listings(&key, &moved, &mut changed, &|| false, &unbounded)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&baseline.rows, &updated.rows));
+        let actual = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
         assert!(
-            reconcile_listings(&key, &before, &mut dirty, &|| false, &unbounded)
-                .unwrap()
-                .is_none()
+            crate::search::merged_rows::merged_rows(updated.rows.iter(), &updated.delta)
+                .map(|entry| &entry.path)
+                .eq(actual.rows.iter().map(|entry| &entry.path))
         );
+
+        let rebased = scan(
+            &key,
+            Some(&updated),
+            &Dirty::default(),
+            &processed,
+            &|| false,
+            &unbounded,
+        )
+        .unwrap();
+        assert!(rebased.can_save_listings());
+        assert!(
+            rebased
+                .rows
+                .iter()
+                .map(|entry| &entry.path)
+                .eq(actual.rows.iter().map(|entry| &entry.path))
+        );
+
+        fs::rename(&right, root.join("right-renamed")).unwrap();
+        let mut owner_only = Dirty {
+            subtrees: HashSet::from([right]),
+            ..Dirty::default()
+        };
+        let renamed = reconcile_listings(&key, &updated, &mut owner_only, &|| false, &unbounded)
+            .unwrap()
+            .unwrap();
+        assert!(renamed.branch_deltas.contains_key(root));
+        let actual = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
+        assert!(
+            crate::search::merged_rows::merged_rows(renamed.rows.iter(), &renamed.delta)
+                .map(|entry| &entry.path)
+                .eq(actual.rows.iter().map(|entry| &entry.path))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalogue_replay_resolves_hard_links_under_a_replaced_branch() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let branch = root.join("branch");
+        let outside = root.join("outside");
+        let source = outside.join("source.txt");
+        fs::create_dir(&branch).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(&source, b"source").unwrap();
+        let key = Key::new(root.clone(), ListingOptions::default());
+        let processed = AtomicUsize::new(0);
+        let mut base = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
+        let files = base
+            .directories
+            .iter()
+            .map(|(parent, entries)| {
+                let ids: Arc<[_]> = entries
+                    .iter()
+                    .map(|entry| super::super::local_directory::file_id(&entry.path).unwrap())
+                    .collect();
+                (parent.clone(), ids)
+            })
+            .collect();
+        base.file_identities = Some(Arc::new(checkpoint::FileIdentities {
+            files,
+            denied: HashMap::new(),
+        }));
+
+        let nested = branch.join("new");
+        let alias = nested.join("alias.txt");
+        fs::create_dir(&nested).unwrap();
+        fs::hard_link(&source, &alias).unwrap();
+        let mut dirty = Dirty {
+            dirs: HashSet::from([branch.clone()]),
+            ..Dirty::default()
+        };
+        let updated = reconcile_listings(&key, &base, &mut dirty, &|| false, &unbounded)
+            .unwrap()
+            .unwrap();
+        let progress = ScanProgress {
+            memory: AtomicUsize::new(0),
+            processed: &processed,
+            should_stop: &|| false,
+            limit: &unbounded,
+        };
+        let event = || {
+            vec![super::super::resident_watch::WatchChange {
+                path: alias.clone(),
+                subtree: false,
+            }]
+        };
+        let dirty = restored_dirty(&key, &updated, event(), None, &progress).unwrap();
+        assert!(dirty.dirs.contains(&branch));
+        assert!(dirty.dirs.contains(&outside));
+
+        fs::remove_file(&alias).unwrap();
+        assert!(restored_dirty(&key, &updated, event(), None, &progress).is_none());
     }
 
     #[test]
@@ -3543,14 +3834,12 @@ mod tests {
             dirs: HashSet::from([added]),
             ..Dirty::default()
         };
-        assert!(
-            reconcile_listings(&key, &first, &mut structural, &|| false, &unbounded)
-                .unwrap()
-                .is_none()
-        );
+        let patched = reconcile_listings(&key, &first, &mut structural, &|| false, &unbounded)
+            .unwrap()
+            .unwrap();
         let rebuilt = scan(
             &key,
-            Some(&first),
+            Some(&patched),
             &structural,
             &processed,
             &|| false,
@@ -4261,6 +4550,7 @@ mod tests {
                 metadata: Arc::default(),
                 metadata_memory: 0,
                 folder_deltas: Arc::default(),
+                branch_deltas: Arc::default(),
                 delta: Arc::default(),
                 delta_memory: 0,
                 coverage: Coverage::default(),

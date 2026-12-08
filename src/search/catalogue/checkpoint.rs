@@ -784,6 +784,7 @@ fn assemble(
         metadata: Arc::default(),
         metadata_memory: 0,
         folder_deltas: Arc::default(),
+        branch_deltas: Arc::default(),
         delta: Arc::default(),
         delta_memory: 0,
         coverage,
