@@ -318,6 +318,30 @@ fn manifest(transaction: &redb::ReadTransaction, scope: &[u8]) -> Result<Option<
     }
 }
 
+pub(super) fn may_preview(root: &Path, options: ListingOptions) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Ok(stored) = DATABASE.try_lock() else {
+        return true;
+    };
+    let database = stored.clone();
+    drop(stored);
+    let Some(db) = database else {
+        // Never open or repair a database on the search worker for this probe.
+        return database_path().is_some_and(|path| path.try_exists().unwrap_or(true));
+    };
+    let present = (|| {
+        let transaction = db.begin_read().map_err(message)?;
+        let scope = key(root, options)?;
+        Ok::<_, String>(
+            manifest(&transaction, &scope)?
+                .is_some_and(|record| record.1 <= budget() && record.3 != 0),
+        )
+    })();
+    present.unwrap_or(true)
+}
+
 pub(super) fn has_scope(root: &Path, options: ListingOptions) -> bool {
     if !enabled() {
         return false;

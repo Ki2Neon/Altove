@@ -7,7 +7,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use super::{
-    Coverage, TreeReadIssues,
+    Coverage, LiveSearchPreview, TreeReadIssues,
     rows::{OrderedRows, RowLocation},
 };
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
@@ -235,6 +235,8 @@ struct Scope {
     processed: AtomicUsize,
     notification_sequence: AtomicU64,
     watcher: Mutex<Option<RecommendedWatcher>>,
+    preview_pending: AtomicBool,
+    preview: Mutex<Weak<LiveSearchPreview>>,
 }
 
 impl Scope {
@@ -254,6 +256,35 @@ impl Scope {
             processed: AtomicUsize::new(0),
             notification_sequence: AtomicU64::new(0),
             watcher: Mutex::new(None),
+            preview_pending: AtomicBool::new(false),
+            preview: Mutex::new(Weak::new()),
+        }
+    }
+
+    fn start_preview(&self, preview: &Arc<LiveSearchPreview>) {
+        let mut current = self.preview.lock().unwrap();
+        *current = Arc::downgrade(preview);
+        self.preview_pending.store(true, Ordering::Release);
+    }
+
+    fn stop_preview(&self, preview: &Arc<LiveSearchPreview>) {
+        let mut current = self.preview.lock().unwrap();
+        if current.as_ptr() == Arc::as_ptr(preview) {
+            *current = Weak::new();
+            self.preview_pending.store(false, Ordering::Release);
+        }
+    }
+
+    fn preview_listing(&self, entries: &[Entry]) {
+        if entries.is_empty() || !self.preview_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let preview = self.preview.lock().unwrap().upgrade();
+        if let Some(preview) = preview
+            && preview.observe(entries)
+        {
+            self.stop_preview(&preview);
+            self.ready.notify_all();
         }
     }
 }
@@ -527,12 +558,13 @@ pub(super) fn read(
     root: &Path,
     options: ListingOptions,
     cancelled: &AtomicBool,
+    preview: Option<&Arc<LiveSearchPreview>>,
     progress: &mut impl FnMut(usize),
 ) -> Option<Read> {
     let Some(scope) = scope_for(Key::new(root.to_owned(), options)) else {
         return Some(Read::Direct);
     };
-    read_scope(&scope, cancelled, progress)
+    read_scope(&scope, cancelled, preview, progress)
 }
 
 pub(super) fn ready_entries(root: &Path, options: ListingOptions) -> Option<Arc<OrderedRows>> {
@@ -549,6 +581,7 @@ pub(super) fn ready_entries(root: &Path, options: ListingOptions) -> Option<Arc<
 fn read_scope(
     scope: &Arc<Scope>,
     cancelled: &AtomicBool,
+    preview: Option<&Arc<LiveSearchPreview>>,
     progress: &mut impl FnMut(usize),
 ) -> Option<Read> {
     let mut demand = None;
@@ -577,11 +610,7 @@ fn read_scope(
             }
             return Some(Read::Direct);
         }
-        demand.get_or_insert_with(|| {
-            scope.waiters.fetch_add(1, Ordering::Relaxed);
-            scope.ready.notify_all();
-            Demand(&scope.waiters)
-        });
+        demand.get_or_insert_with(|| Demand::new(scope, preview));
         enqueue(scope, &mut state);
         drop(state);
         progress(scope.processed.load(Ordering::Relaxed));
@@ -593,11 +622,28 @@ fn read_scope(
     None
 }
 
-struct Demand<'a>(&'a AtomicUsize);
+struct Demand<'a> {
+    scope: &'a Scope,
+    preview: Option<&'a Arc<LiveSearchPreview>>,
+}
+
+impl<'a> Demand<'a> {
+    fn new(scope: &'a Scope, preview: Option<&'a Arc<LiveSearchPreview>>) -> Self {
+        if let Some(preview) = preview {
+            scope.start_preview(preview);
+        }
+        scope.waiters.fetch_add(1, Ordering::Relaxed);
+        scope.ready.notify_all();
+        Self { scope, preview }
+    }
+}
 
 impl Drop for Demand<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(preview) = self.preview {
+            self.scope.stop_preview(preview);
+        }
+        self.scope.waiters.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -2588,6 +2634,12 @@ fn scan_with_coverage(
             let (entries, error) = read_dir(&path, key.options(), &progress)?;
             (entries, error, None)
         };
+        if previous.is_none()
+            && error.is_none()
+            && let Some(coverage) = &coverage
+        {
+            coverage.scope.preview_listing(&entries);
+        }
         let ids = ids.map(Arc::<[u64]>::from);
         Ok((path, entries.into(), error, sequence, ids))
     };
@@ -2608,6 +2660,7 @@ fn scan_with_coverage(
         let active = folders.iter().filter(|worker| !worker.is_empty()).count();
         eprintln!("catalogue directory workers: {active}/{}", folders.len());
     }
+    let folding = catalogue_timing();
     let mut opened = Directories::with_capacity(folder_count);
     let mut incomplete = HashMap::new();
     let pending = coverage.as_mut().and_then(|coverage| {
@@ -2643,12 +2696,14 @@ fn scan_with_coverage(
                 notifications
             })
     });
-    let mut identities = checkpoint::Identities::new();
+    let pending_lookup = pending.as_ref().map(SparsePathMap::new);
+    let mut identities =
+        checkpoint::Identities::with_capacity(if capture_ids { folder_count } else { 0 });
     for (path, entries, error, sequence, ids) in folders.into_iter().flatten() {
         if let Some(error) = error {
             incomplete.insert(path.clone(), error);
         } else if let Some(coverage) = &mut coverage
-            && pending
+            && pending_lookup
                 .as_ref()
                 .and_then(|pending| pending.get(&path))
                 .is_some_and(|notification| {
@@ -2666,15 +2721,25 @@ fn scan_with_coverage(
         {
             coverage.verified.insert(path.clone(), sequence);
         }
-        if let Some(ids) = ids {
+        if capture_ids && let Some(ids) = ids {
             identities.insert(path.clone(), ids);
         }
         opened.insert(path, entries);
     }
-    if let Some(coverage) = &mut coverage {
-        coverage
-            .verified
-            .retain(|path, _| !incomplete.keys().any(|failed| failed.starts_with(path)));
+    if let Some(coverage) = &mut coverage
+        && !coverage.verified.is_empty()
+    {
+        for failed in incomplete.keys() {
+            for ancestor in failed.ancestors() {
+                coverage.verified.remove(ancestor);
+            }
+        }
+    }
+    if let Some(started) = folding {
+        eprintln!(
+            "altove_perf search_catalogue_folding {:.3} {folder_count}",
+            elapsed_ms(started),
+        );
     }
     let layout = directory_layout(&key.root, &opened, &incomplete, &progress)?;
     let mut denied = HashMap::new();
@@ -2720,6 +2785,48 @@ struct DirectoryLayout {
     coverage: Coverage,
 }
 
+// Recent watch notifications and failed listings are usually small compared
+// with the directory tree. Most lookups can stop after checking the final
+// component, while the map still verifies all possible matches.
+struct SparsePathMap<'a, V> {
+    entries: &'a HashMap<PathBuf, V>,
+    names: Option<[u64; 8]>,
+}
+
+impl<'a, V> SparsePathMap<'a, V> {
+    fn new(entries: &'a HashMap<PathBuf, V>) -> Self {
+        let names = (1..=64).contains(&entries.len()).then(|| {
+            let mut names = [0_u64; 8];
+            for path in entries.keys() {
+                let (word, mask) = Self::name_bit(path);
+                names[word] |= mask;
+            }
+            names
+        });
+        Self { entries, names }
+    }
+
+    fn get(&self, path: &Path) -> Option<&'a V> {
+        if let Some(names) = &self.names {
+            let (word, mask) = Self::name_bit(path);
+            if names[word] & mask == 0 {
+                return None;
+            }
+        }
+        self.entries.get(path)
+    }
+
+    fn name_bit(path: &Path) -> (usize, u64) {
+        let bit = path.file_name().map_or(0, |name| {
+            let bytes = name.as_encoded_bytes();
+            let first = usize::from(bytes[0]);
+            let last = usize::from(bytes[bytes.len() - 1]);
+            (bytes.len().wrapping_mul(13) ^ first.wrapping_mul(29) ^ last.wrapping_mul(37)) & 511
+        });
+        (bit / u64::BITS as usize, 1 << (bit % u64::BITS as usize))
+    }
+}
+
 fn directory_layout(
     root: &Path,
     opened: &Directories,
@@ -2743,7 +2850,8 @@ fn directory_layout(
     let mut ranges = HashMap::with_capacity(opened.len() + incomplete.len());
     let mut issues = TreeReadIssues::default();
     let root_listing = &opened[root];
-    let root_error = incomplete.get(root);
+    let failed = SparsePathMap::new(incomplete);
+    let root_error = failed.get(root);
     let root_unavailable = root_error.filter(|_| root_listing.is_empty());
     if let Some(error) = root_error.filter(|_| root_unavailable.is_none()) {
         issues.record_failure(error);
@@ -2768,7 +2876,7 @@ fn directory_layout(
             offset: offset as u32,
         });
         if can_descend(entry) {
-            let error = incomplete.get(&entry.path);
+            let error = failed.get(&entry.path);
             if let Some(error) = error {
                 issues.record(error);
             }
@@ -2970,7 +3078,7 @@ pub(super) fn directory_pool() -> Option<&'static rayon::ThreadPool> {
     POOL.get_or_init(|| {
         let available = thread::available_parallelism().ok()?.get();
         let workers = directory_workers(available);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "search-perf"))]
         let workers = std::env::var("ALTOVE_TEST_CATALOGUE_THREADS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -3077,9 +3185,17 @@ impl ScanProgress<'_> {
         if (self.should_stop)() {
             return Err(ScanAbort::Preempted);
         }
-        let previous = self.memory.fetch_add(bytes, Ordering::Relaxed);
-        self.check_memory(previous.saturating_add(bytes))?;
-        self.processed.fetch_add(count, Ordering::Relaxed);
+        let memory = if bytes == 0 {
+            self.memory.load(Ordering::Relaxed)
+        } else {
+            self.memory
+                .fetch_add(bytes, Ordering::Relaxed)
+                .saturating_add(bytes)
+        };
+        self.check_memory(memory)?;
+        if count != 0 {
+            self.processed.fetch_add(count, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -3724,6 +3840,26 @@ mod tests {
             Err("directory-event-capacity")
         );
         assert_eq!(events.paths.len(), MAX_DIRECTORY_EVENT_FOLDERS);
+    }
+
+    #[test]
+    fn sparse_path_map_keeps_exact_and_normalized_path_matches() {
+        let root = PathBuf::from("scope");
+        let first = root.join("first");
+        let same_name_elsewhere = root.join("other").join("first");
+        let entries = HashMap::from([(root.clone(), 1), (first.clone(), 2)]);
+        let index = SparsePathMap::new(&entries);
+        assert_eq!(index.get(&root.join("")), Some(&1));
+        assert_eq!(index.get(&first.join("")), Some(&2));
+        assert_eq!(index.get(&same_name_elsewhere), None);
+        assert_eq!(index.get(&root.join("missing")), None);
+
+        let entries: HashMap<_, _> = (0..65)
+            .map(|number| (root.join(number.to_string()), number))
+            .collect();
+        let index = SparsePathMap::new(&entries);
+        assert_eq!(index.get(&root.join("64")), Some(&64));
+        assert_eq!(index.get(&root.join("65")), None);
     }
 
     #[test]
@@ -4655,7 +4791,7 @@ mod tests {
         )));
         scope.state.lock().unwrap().running = true;
         let cancelled = AtomicBool::new(false);
-        let result = read_scope(&scope, &cancelled, &mut |processed| {
+        let result = read_scope(&scope, &cancelled, None, &mut |processed| {
             assert_eq!(processed, 0);
             let mut state = scope.state.try_lock().unwrap();
             state.running = false;
@@ -4690,7 +4826,7 @@ mod tests {
             ))
         ));
         assert!(matches!(
-            read_scope(&scope, &cancelled, &mut |_| panic!(
+            read_scope(&scope, &cancelled, None, &mut |_| panic!(
                 "warm read reported progress"
             )),
             Some(Read::Ready(
@@ -4704,6 +4840,70 @@ mod tests {
                 false
             ))
         ));
+    }
+
+    #[test]
+    fn live_preview_returns_a_match_while_the_catalogue_is_still_running() {
+        use crate::{
+            browser::RequestKey,
+            search::{MatchPlan, Options, Request, Source, Spec, Target},
+        };
+
+        let root = PathBuf::from("preview-root");
+        let options = ListingOptions::default();
+        let scope = Arc::new(Scope::new(Key::new(root.clone(), options)));
+        scope.state.lock().unwrap().running = true;
+        let request = Request {
+            key: RequestKey {
+                view: 1,
+                generation: 2,
+            },
+            query_generation: 3,
+            query: "report".into(),
+            options: Options::default(),
+            spec: Spec::default(),
+            listing_root: None,
+            source: Source::Tree {
+                root: root.clone(),
+                options,
+            },
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let plan = MatchPlan::new(&request.query, request.options, Target::Name).unwrap();
+        let preview = Arc::new(LiveSearchPreview::new(&request, &root, plan));
+        let (registered, wait) = flume::bounded(1);
+        let (show, visible) = flume::bounded(1);
+        thread::scope(|threads| {
+            let reader = threads.spawn(|| {
+                read_scope(&scope, &request.cancelled, Some(&preview), &mut |_| {
+                    let _ = registered.try_send(());
+                    if let Some(entry) = preview.take() {
+                        let _ = show.try_send(entry.path);
+                    }
+                })
+            });
+            let first = wait.recv_timeout(Duration::from_secs(3)).and_then(|()| {
+                scope.preview_listing(&[
+                    Entry::new(
+                        root.join("monthlyreport.txt"),
+                        "monthlyreport.txt".into(),
+                        EntryKind::File,
+                    ),
+                    Entry::new(
+                        root.join("Report.txt"),
+                        "Report.txt".into(),
+                        EntryKind::File,
+                    ),
+                ]);
+                visible.recv_timeout(Duration::from_secs(3))
+            });
+            request.cancelled.store(true, Ordering::Relaxed);
+            scope.ready.notify_all();
+            assert!(reader.join().unwrap().is_none());
+            assert!(scope.state.lock().unwrap().snapshot.is_none());
+            assert_eq!(first.unwrap(), root.join("Report.txt"));
+            assert!(!scope.preview_pending.load(Ordering::Relaxed));
+        });
     }
 
     #[test]

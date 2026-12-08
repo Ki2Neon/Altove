@@ -656,10 +656,19 @@ fn classify(shared: &Shared) {
 
 fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
     while let Some(request) = next(shared, lane) {
-        let disk_preview = if matches!(lane, Lane::Local) {
-            preview_index::schedule(&request, sender)
-        } else {
-            None
+        let (disk_preview, allow_live_preview) = match &request.source {
+            Source::Tree { root, options }
+                if matches!(lane, Lane::Local)
+                    && request.spec.target != Target::Content
+                    && catalogue::ready_entries(root, *options).is_none() =>
+            {
+                if disk_index::may_preview(root, *options) {
+                    (preview_index::schedule(&request, sender), false)
+                } else {
+                    (None, true)
+                }
+            }
+            _ => (None, false),
         };
         let mut last_progress = Instant::now();
         #[cfg(feature = "ui-test-visuals")]
@@ -703,7 +712,12 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
             batch: &mut batch,
             last_batch: None,
         };
-        let outcome = execute(&request, matches!(lane, Lane::Remote), &mut report);
+        let outcome = execute(
+            &request,
+            matches!(lane, Lane::Remote),
+            allow_live_preview,
+            &mut report,
+        );
         drop(disk_preview);
         let Some(outcome) = outcome else {
             continue;
@@ -759,7 +773,12 @@ impl Reporter<'_> {
     }
 }
 
-fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option<Outcome> {
+fn execute(
+    request: &Request,
+    remote: bool,
+    allow_live_preview: bool,
+    report: &mut Reporter<'_>,
+) -> Option<Outcome> {
     if request.cancelled.load(Ordering::Relaxed) {
         return None;
     }
@@ -822,7 +841,27 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
             restored: false,
         }),
         Source::Tree { root, options } if !remote => {
-            match catalogue::read(root, *options, &request.cancelled, &mut |_| {})? {
+            let preview = match &prepared {
+                Prepared::Name(plan @ MatchPlan::Terms { .. }) if allow_live_preview => Some(
+                    Arc::new(LiveSearchPreview::new(request, root, plan.clone())),
+                ),
+                _ => None,
+            };
+            let read = catalogue::read(
+                root,
+                *options,
+                &request.cancelled,
+                preview.as_ref(),
+                &mut |_| {
+                    if let Some(entry) = preview.as_ref().and_then(|preview| preview.take()) {
+                        report.batch(|| Outcome {
+                            entries: vec![entry],
+                            ..Outcome::default()
+                        });
+                    }
+                },
+            )?;
+            match read {
                 catalogue::Read::Ready(entries, coverage, metadata, delta, restored)
                     if !restored || matches!(&prepared, Prepared::Name(_)) =>
                 {
@@ -901,6 +940,63 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
         );
     }
     (!request.cancelled.load(Ordering::Relaxed)).then_some(result)
+}
+
+struct LiveSearchPreview {
+    plan: MatchPlan,
+    root: PathBuf,
+    target: Target,
+    filter: Filter,
+    cancelled: Arc<AtomicBool>,
+    found: AtomicBool,
+    first: Mutex<Option<Entry>>,
+}
+
+impl LiveSearchPreview {
+    fn new(request: &Request, root: &Path, plan: MatchPlan) -> Self {
+        Self {
+            plan,
+            root: root.to_owned(),
+            target: request.spec.target,
+            filter: request.spec.filter.clone(),
+            cancelled: request.cancelled.clone(),
+            found: AtomicBool::new(false),
+            first: Mutex::default(),
+        }
+    }
+
+    fn observe(&self, entries: &[Entry]) -> bool {
+        if self.found.load(Ordering::Relaxed) || self.cancelled.load(Ordering::Relaxed) {
+            return true;
+        }
+        let mut matcher = self.plan.matcher();
+        for entry in entries {
+            if self.found.load(Ordering::Relaxed) || self.cancelled.load(Ordering::Relaxed) {
+                return true;
+            }
+            if self.filter.matches(entry)
+                && matcher
+                    .score_inner(
+                        &entry_text(entry, self.target, Some(&self.root)),
+                        entry.kind == EntryKind::File,
+                    )
+                    .is_some()
+            {
+                if !self.found.swap(true, Ordering::AcqRel) {
+                    *self.first.lock().unwrap() = Some(entry.clone());
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn take(&self) -> Option<Entry> {
+        if self.found.load(Ordering::Relaxed) && !self.cancelled.load(Ordering::Relaxed) {
+            return self.first.lock().unwrap().take();
+        }
+        None
+    }
 }
 
 struct CachedRows {
@@ -1938,6 +2034,7 @@ impl<'a> AsciiTerm<'a> {
     }
 }
 
+#[derive(Clone)]
 enum MatchPlan {
     FilterOnly,
     Terms {
@@ -2210,6 +2307,7 @@ mod tests {
     fn perform(request: &Request, mut progress: impl FnMut(usize)) -> Option<Outcome> {
         execute(
             request,
+            false,
             false,
             &mut Reporter {
                 progress: &mut progress,
