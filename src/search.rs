@@ -254,7 +254,7 @@ impl Filter {
             && self
                 .extension
                 .as_ref()
-                .is_none_or(|ext| name_index::extension(entry).as_ref() == Some(ext))
+                .is_none_or(|ext| name_index::extension(entry).as_deref() == Some(ext.as_str()))
     }
 }
 
@@ -1229,7 +1229,7 @@ impl NameSearch<'_> {
                     if self.request.cancelled.load(Ordering::Relaxed) {
                         return None;
                     }
-                    self.score(&mut mode, top, row, false);
+                    self.score(&mut mode, top, row);
                     if let Some(report) = report.as_deref_mut() {
                         (report.progress)(row + 1);
                         if (row + 1).is_multiple_of(RANK_CHUNK) && !top.is_empty() {
@@ -1261,7 +1261,7 @@ impl NameSearch<'_> {
                                 if self.request.cancelled.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                self.score(&mut mode, &mut local, row, false);
+                                self.score(&mut mode, &mut local, row);
                             }
                             local
                         })
@@ -1282,14 +1282,23 @@ impl NameSearch<'_> {
         }
     }
 
-    fn literal_rows(&self, rows: impl Iterator<Item = u32>, top: &mut Top<usize>) -> Option<()> {
+    fn literal_rows(
+        &self,
+        rows: impl Iterator<Item = u32>,
+        minimum_tier: u8,
+        top: &mut Top<usize>,
+    ) -> Option<()> {
         MATCHER.with_borrow_mut(|matcher| {
             let mut mode = self.plan.matcher(matcher);
             for row in rows {
                 if self.request.cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
-                self.score(&mut mode, top, row as usize, true);
+                if let Some(rank) = self.rank_base_row(&mut mode, row as usize, true)
+                    && rank.tier >= minimum_tier
+                {
+                    top.insert(rank, row as usize);
+                }
                 if top.len() == RESULT_LIMIT {
                     break;
                 }
@@ -1298,17 +1307,20 @@ impl NameSearch<'_> {
         })
     }
 
-    fn score(&self, mode: &mut MatchMode<'_>, top: &mut Top<usize>, row: usize, literal: bool) {
+    fn score(&self, mode: &mut MatchMode<'_>, top: &mut Top<usize>, row: usize) {
+        if let Some(rank) = self.rank_base_row(mode, row, false) {
+            top.insert(rank, row);
+        }
+    }
+
+    fn rank_base_row(&self, mode: &mut MatchMode<'_>, row: usize, literal: bool) -> Option<Rank> {
         if self
             .delta
             .is_some_and(|delta| u32::try_from(row).is_ok_and(|row| delta.removed.contains(row)))
         {
-            return;
+            return None;
         }
-        if let Some(rank) = self.rank_entry(mode, &self.entries[row], RowOrder::base(row), literal)
-        {
-            top.insert(rank, row);
-        }
+        self.rank_entry(mode, &self.entries[row], RowOrder::base(row), literal)
     }
 
     fn rank_entry(
@@ -1354,7 +1366,10 @@ fn rank_names(
         && let Some(index) = name_index::lookup(entries, None)
         && let Some(rows) = match suffix {
             path_query::NameSuffix::Exact(names) => Some(Cow::Owned(
-                names.iter().flat_map(|name| index.exact(name)).collect(),
+                names
+                    .iter()
+                    .flat_map(|name| index.exact_candidates(name))
+                    .collect(),
             )),
             path_query::NameSuffix::Regex(pattern) => {
                 index.regex_candidates(&pattern, false, &request.cancelled)
@@ -1417,8 +1432,13 @@ fn rank_indexed(
             Cow::Borrowed(comparable.as_str())
         };
         let is_eligible = |row| eligible.as_ref().is_none_or(|rows| rows.contains(row));
+        // The compact exact table can return hash collisions. A substring
+        // may fill the heap only during the following ordered substring pass.
         work.literal_rows(
-            index.exact(&folded).filter(|&row| is_eligible(row)),
+            index
+                .exact_candidates(&folded)
+                .filter(|&row| is_eligible(row)),
+            3,
             &mut top,
         )?;
         if top.len() == RESULT_LIMIT {
@@ -1433,6 +1453,7 @@ fn rank_indexed(
                 candidates
                     .iter()
                     .filter(|&row| is_eligible(row) && !already_matched.contains(row)),
+                2,
                 &mut top,
             )?;
         }
@@ -2492,6 +2513,28 @@ mod tests {
             request.spec.filter.kind = kind;
             assert_index_matches_scan(&request, &entries, &index);
         }
+    }
+
+    #[test]
+    fn indexed_exact_fingerprint_collisions_do_not_fill_literal_limit() {
+        let names = std::iter::repeat_n("needle-early", 125)
+            .chain(["needle"])
+            .chain(std::iter::repeat_n("needle-late", 125));
+        let entries: Arc<[Entry]> = names
+            .enumerate()
+            .map(|(row, name)| {
+                Entry::new(
+                    Path::new("root").join(row.to_string()).join(name),
+                    name.into(),
+                    EntryKind::File,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let mut index = name_index::Index::serial_for_test(&entries, None);
+        index.force_exact_candidates("needle", (125..251).collect());
+        let request = listing_request("needle", entries.clone());
+        assert_index_matches_scan(&request, &entries, &index);
     }
 
     #[test]

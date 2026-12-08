@@ -96,11 +96,12 @@ mod windows_directory {
     struct BatchBuffer(Box<[u64]>);
 
     impl BatchBuffer {
-        fn new() -> Self {
-            let words = SPARE_BUFFER.with(|spare| spare.borrow_mut().take());
-            Self(
-                words.unwrap_or_else(|| vec![0; BUFFER_SIZE / size_of::<u64>()].into_boxed_slice()),
-            )
+        fn new(bytes: usize) -> Self {
+            let count = bytes / size_of::<u64>();
+            let words = SPARE_BUFFER
+                .with(|spare| spare.borrow_mut().take())
+                .filter(|words| words.len() == count);
+            Self(words.unwrap_or_else(|| vec![0; count].into_boxed_slice()))
         }
 
         fn bytes(&self) -> &[u8] {
@@ -129,6 +130,32 @@ mod windows_directory {
         false
     }
 
+    fn enumeration_options() -> (usize, u32) {
+        const OPEN_FLAGS: u32 = FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0;
+        #[cfg(test)]
+        {
+            use std::sync::LazyLock;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
+
+            static OPTIONS: LazyLock<(usize, u32)> = LazyLock::new(|| {
+                let bytes = std::env::var("ALTOVE_TEST_DIR_BUFFER_KIB")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|size| matches!(*size, 16 | 32 | 64 | 128 | 256))
+                    .map_or(BUFFER_SIZE, |size| size * 1024);
+                let sequential = if std::env::var_os("ALTOVE_TEST_DIR_SEQUENTIAL").is_some() {
+                    FILE_FLAG_SEQUENTIAL_SCAN.0
+                } else {
+                    0
+                };
+                (bytes, OPEN_FLAGS | sequential)
+            });
+            *OPTIONS
+        }
+        #[cfg(not(test))]
+        (BUFFER_SIZE, OPEN_FLAGS)
+    }
+
     pub(super) fn can_retry_with_std(error: &io::Error) -> bool {
         error.raw_os_error().is_some_and(|code| {
             [
@@ -154,9 +181,10 @@ mod windows_directory {
 
     impl NativeDirectory {
         pub(super) fn open(path: &Path) -> io::Result<Self> {
+            let (buffer_size, flags) = enumeration_options();
             let file = OpenOptions::new()
                 .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .custom_flags(flags)
                 .open(path)?;
             let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
             // The handle was opened without following the final path component.
@@ -179,7 +207,7 @@ mod windows_directory {
             let mut directory = Self {
                 root: path.to_path_buf(),
                 file: Some(file),
-                buffer: BatchBuffer::new(),
+                buffer: BatchBuffer::new(buffer_size),
                 next: None,
             };
             // Probe the information class before returning any rows, so a
@@ -200,7 +228,7 @@ mod windows_directory {
                     HANDLE(file.as_raw_handle()),
                     FileFullDirectoryInfo,
                     buffer.as_mut_ptr().cast(),
-                    BUFFER_SIZE as u32,
+                    size_of_val(buffer.as_ref()) as u32,
                 )
             };
             match result {

@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -88,6 +88,7 @@ struct Dirty {
     all: bool,
     dirs: HashSet<PathBuf>,
     subtrees: HashSet<PathBuf>,
+    notifications: HashMap<PathBuf, u64>,
 }
 
 impl Dirty {
@@ -103,11 +104,50 @@ impl Dirty {
             *self = Self::all();
             return;
         }
-        self.dirs.extend(next.dirs);
+        for dir in next.dirs {
+            let notification = next.notifications.get(&dir).copied();
+            if self.dirs.contains(&dir) {
+                match (self.notifications.get_mut(&dir), notification) {
+                    (Some(current), Some(next)) => *current = (*current).max(next),
+                    _ => {
+                        self.notifications.remove(&dir);
+                    }
+                }
+            } else {
+                if let Some(notification) = notification {
+                    self.notifications.insert(dir.clone(), notification);
+                }
+                self.dirs.insert(dir);
+            }
+        }
         self.subtrees.extend(next.subtrees);
         if self.dirs.len() + self.subtrees.len() > MAX_DIRTY_PATHS {
             *self = Self::all();
         }
+    }
+
+    fn record_notification(&mut self, sequence: u64) {
+        self.notifications
+            .extend(self.dirs.iter().cloned().map(|dir| (dir, sequence)));
+    }
+
+    fn discard_verified(&mut self, verified: &HashMap<PathBuf, u64>) -> usize {
+        if self.all || verified.is_empty() {
+            return 0;
+        }
+        let before = self.dirs.len();
+        let notifications = &self.notifications;
+        let covered = |parent: &Path| {
+            notifications
+                .get(parent)
+                .zip(verified.get(parent))
+                .is_some_and(|(notified, opened)| notified <= opened)
+        };
+        self.subtrees
+            .retain(|path| !path.parent().is_some_and(covered));
+        self.dirs.retain(|dir| !covered(dir));
+        self.notifications.retain(|dir, _| self.dirs.contains(dir));
+        before - self.dirs.len()
     }
 
     fn contains(&self, path: &Path) -> bool {
@@ -174,6 +214,7 @@ struct Scope {
     ready: Condvar,
     waiters: AtomicUsize,
     processed: AtomicUsize,
+    notification_sequence: AtomicU64,
     watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
@@ -192,6 +233,7 @@ impl Scope {
             ready: Condvar::new(),
             waiters: AtomicUsize::new(0),
             processed: AtomicUsize::new(0),
+            notification_sequence: AtomicU64::new(0),
             watcher: Mutex::new(None),
         }
     }
@@ -541,10 +583,14 @@ fn enqueue(scope: &Arc<Scope>, state: &mut Status) {
     }
 }
 
-fn mark_dirty(scope: &Arc<Scope>, dirty: Dirty) {
+fn mark_dirty(scope: &Arc<Scope>, mut dirty: Dirty) {
     let notify = {
         let mut state = scope.state.lock().unwrap();
         let notify = state.snapshot.is_some() && state.dirty.is_none() && !state.running;
+        if !dirty.dirs.is_empty() {
+            let sequence = scope.notification_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+            dirty.record_notification(sequence);
+        }
         state.dirty.get_or_insert_with(Dirty::default).merge(dirty);
         if state.snapshot.is_some() || scope.waiters.load(Ordering::Relaxed) > 0 {
             enqueue(scope, &mut state);
@@ -815,6 +861,10 @@ fn rebuild_scope(
     };
     // The disk index supplies hints to the separate preview worker. Only live rows
     // and the current watch determine the catalogue snapshot.
+    let mut coverage = ScanCoverage {
+        scope,
+        verified: HashMap::new(),
+    };
     let snapshot = watch_ready.then(|| {
         if let Some(previous) = previous.as_ref()
             && !dirty.all
@@ -824,13 +874,18 @@ fn rebuild_scope(
         {
             return Ok(updated);
         }
-        scan(
+        let confirm_notifications = previous.is_none() || dirty.all;
+        #[cfg(test)]
+        let confirm_notifications = confirm_notifications
+            && std::env::var_os("ALTOVE_TEST_REPLAY_VERIFIED_NOTIFICATIONS").is_none();
+        scan_with_coverage(
             &scope.key,
             previous.as_ref(),
             &dirty,
             &scope.processed,
             preempt,
             limit,
+            confirm_notifications.then_some(&mut coverage),
         )
     });
     let mut state = scope.state.lock().unwrap();
@@ -864,6 +919,16 @@ fn rebuild_scope(
             return None;
         }
     };
+    if let Some(pending) = state.dirty.as_mut() {
+        let _confirmed = pending.discard_verified(&coverage.verified);
+        #[cfg(test)]
+        if _confirmed > 0 && std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX").is_some() {
+            eprintln!("catalogue notifications already covered: {_confirmed} directories");
+        }
+        if !pending.all && pending.dirs.is_empty() && pending.subtrees.is_empty() {
+            state.dirty = None;
+        }
+    }
     #[cfg(test)]
     if std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX").is_some() {
         let reused_rows = previous
@@ -1432,6 +1497,7 @@ fn directory_visible(metadata: &fs::Metadata, options: ListingOptions) -> bool {
     }
 }
 
+#[cfg(test)]
 fn scan(
     key: &Key,
     previous: Option<&Snapshot>,
@@ -1439,6 +1505,23 @@ fn scan(
     processed: &AtomicUsize,
     should_stop: &(dyn Fn() -> bool + Sync),
     limit: &(dyn Fn() -> usize + Sync),
+) -> Result<Snapshot, ScanAbort> {
+    scan_with_coverage(key, previous, dirty, processed, should_stop, limit, None)
+}
+
+struct ScanCoverage<'a> {
+    scope: &'a Scope,
+    verified: HashMap<PathBuf, u64>,
+}
+
+fn scan_with_coverage(
+    key: &Key,
+    previous: Option<&Snapshot>,
+    dirty: &Dirty,
+    processed: &AtomicUsize,
+    should_stop: &(dyn Fn() -> bool + Sync),
+    limit: &(dyn Fn() -> usize + Sync),
+    mut coverage: Option<&mut ScanCoverage<'_>>,
 ) -> Result<Snapshot, ScanAbort> {
     #[cfg(test)]
     let mut timing = std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX")
@@ -1463,10 +1546,15 @@ fn scan(
             .and_then(|snapshot| snapshot.directories.get(&path))
         {
             progress.record(entries.iter().map(entry_memory).sum(), entries.len())?;
-            return Ok((path, entries.clone(), None));
+            return Ok((path, entries.clone(), None, 0));
         }
+        // Read the sequence before opening the directory. Descendants are
+        // scheduled only after this listing is complete.
+        let sequence = coverage.as_ref().map_or(0, |coverage| {
+            coverage.scope.notification_sequence.load(Ordering::Acquire)
+        });
         let (entries, error) = read_dir(&path, key.options(), &progress)?;
-        Ok((path, entries.into(), error))
+        Ok((path, entries.into(), error, sequence))
     };
     let folders = open_directories(key.root.clone(), directory_pool(), &open_dir)?;
     #[cfg(test)]
@@ -1477,11 +1565,31 @@ fn scan(
     }
     let mut opened = Directories::with_capacity(folders.iter().map(Vec::len).sum());
     let mut incomplete = HashMap::new();
-    for (path, entries, error) in folders.into_iter().flatten() {
+    let pending = coverage.as_mut().and_then(|coverage| {
+        let state = coverage.scope.state.lock().unwrap();
+        state
+            .dirty
+            .as_ref()
+            .filter(|dirty| !dirty.all && !dirty.notifications.is_empty())
+            .map(|dirty| dirty.notifications.clone())
+    });
+    for (path, entries, error, sequence) in folders.into_iter().flatten() {
         if let Some(error) = error {
             incomplete.insert(path.clone(), error);
+        } else if let Some(coverage) = &mut coverage
+            && pending
+                .as_ref()
+                .and_then(|pending| pending.get(&path))
+                .is_some_and(|notified| *notified <= sequence)
+        {
+            coverage.verified.insert(path.clone(), sequence);
         }
         opened.insert(path, entries);
+    }
+    if let Some(coverage) = &mut coverage {
+        coverage
+            .verified
+            .retain(|path, _| !incomplete.keys().any(|failed| failed.starts_with(path)));
     }
     // Retain depth-first row order independently of directory I/O completion order.
     let mut ordered = Vec::with_capacity(processed.load(Ordering::Relaxed));
@@ -1552,7 +1660,7 @@ fn scan(
     })
 }
 
-type OpenedDirectory = (PathBuf, Arc<[Entry]>, Option<io::Error>);
+type OpenedDirectory = (PathBuf, Arc<[Entry]>, Option<io::Error>, u64);
 
 fn open_directories(
     root: PathBuf,
@@ -1640,12 +1748,13 @@ fn can_descend(entry: &Entry) -> bool {
 pub(super) fn directory_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let workers = thread::available_parallelism().ok()?.get();
+        let available = thread::available_parallelism().ok()?.get();
+        let workers = directory_workers(available);
         #[cfg(test)]
         let workers = std::env::var("ALTOVE_TEST_CATALOGUE_THREADS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .filter(|&count| (1..=workers).contains(&count))
+            .filter(|&count| (1..=available).contains(&count))
             .unwrap_or(workers);
         if workers < 2 {
             return None;
@@ -1658,6 +1767,67 @@ pub(super) fn directory_pool() -> Option<&'static rayon::ThreadPool> {
             .ok()
     })
     .as_ref()
+}
+
+#[cfg(windows)]
+fn directory_workers(logical: usize) -> usize {
+    use windows::Win32::{
+        Foundation::ERROR_INSUFFICIENT_BUFFER,
+        System::SystemInformation::{
+            GetLogicalProcessorInformation, RelationProcessorCore,
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+        },
+    };
+
+    if logical > usize::BITS as usize {
+        return logical;
+    }
+    let mut bytes = 0;
+    if !matches!(
+        unsafe { GetLogicalProcessorInformation(None, &mut bytes) },
+        Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+    ) {
+        return logical;
+    }
+    let width = size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+    let mut records =
+        vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); (bytes as usize).div_ceil(width)];
+    // The vector is aligned for this API's fixed-size records and is at
+    // least as large as the buffer reported by the first call.
+    if unsafe { GetLogicalProcessorInformation(Some(records.as_mut_ptr()), &mut bytes) }.is_err() {
+        return logical;
+    }
+    records.truncate(bytes as usize / width);
+    let threads_per_core = records
+        .iter()
+        .filter(|info| info.Relationship == RelationProcessorCore)
+        .map(|info| info.ProcessorMask.count_ones());
+    smt_directory_workers(logical, threads_per_core)
+}
+
+#[cfg(windows)]
+fn smt_directory_workers(logical: usize, threads_per_core: impl Iterator<Item = u32>) -> usize {
+    let mut physical = 0;
+    for threads in threads_per_core {
+        if threads != 2 {
+            return logical;
+        }
+        physical += 1;
+    }
+    // Only tune the uniform SMT layout we measured. An incomplete CPU group
+    // or a process with fewer available threads keeps its existing sizing.
+    if physical >= 2 && physical * 2 == logical {
+        // Fixed-drive enumeration benefits from some SMT overlap, but giving
+        // it both threads on every core increased elapsed time on C:.
+        physical + physical / 2
+    } else {
+        logical
+    }
+}
+
+#[cfg(not(windows))]
+fn directory_workers(logical: usize) -> usize {
+    logical
 }
 
 struct ScanProgress<'a> {
@@ -2382,10 +2552,77 @@ mod tests {
                 .map(|entry| Entry::from_dir_entry(&entry.unwrap()).unwrap())
                 .collect::<Vec<_>>();
             entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-            Ok((path, entries.into(), None))
+            Ok((path, entries.into(), None, 0))
         })
         .unwrap();
         assert_eq!(folders.iter().map(Vec::len).sum::<usize>(), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_workers_tune_only_a_complete_uniform_smt_layout() {
+        assert_eq!(smt_directory_workers(16, [2; 8].into_iter()), 12);
+        assert_eq!(smt_directory_workers(4, [2; 2].into_iter()), 3);
+        assert_eq!(smt_directory_workers(2, [2].into_iter()), 2);
+        assert_eq!(
+            smt_directory_workers(12, [2, 2, 2, 2, 1, 1, 1, 1].into_iter()),
+            12
+        );
+        assert_eq!(smt_directory_workers(8, [2; 8].into_iter()), 8);
+        assert_eq!(smt_directory_workers(16, std::iter::empty()), 16);
+    }
+
+    #[test]
+    fn full_scan_settles_notifications_only_through_the_directory_open_sequence() {
+        fn notification(parent: &Path, child: &str, sequence: u64) -> Dirty {
+            let mut dirty = Dirty {
+                dirs: HashSet::from([parent.to_owned()]),
+                subtrees: HashSet::from([parent.join(child)]),
+                ..Dirty::default()
+            };
+            dirty.record_notification(sequence);
+            dirty
+        }
+
+        let fixture = Fixture::new();
+        let branch = fixture.0.join("branch");
+        fs::create_dir(&branch).unwrap();
+        fs::write(branch.join("present.txt"), b"verified").unwrap();
+        let scope = Scope::new(Key::new(fixture.0.clone(), ListingOptions::default()));
+        scope.notification_sequence.store(4, Ordering::Release);
+        scope.state.lock().unwrap().dirty = Some(notification(&branch, "present.txt", 4));
+        let mut coverage = ScanCoverage {
+            scope: &scope,
+            verified: HashMap::new(),
+        };
+        let snapshot = scan_with_coverage(
+            &scope.key,
+            None,
+            &Dirty::all(),
+            &scope.processed,
+            &|| false,
+            &unbounded,
+            Some(&mut coverage),
+        )
+        .unwrap();
+        assert!(
+            snapshot
+                .rows
+                .iter()
+                .any(|entry| entry.path == branch.join("present.txt"))
+        );
+
+        let mut pending = scope.state.lock().unwrap().dirty.take().unwrap();
+        assert_eq!(pending.discard_verified(&coverage.verified), 1);
+        assert!(pending.dirs.is_empty() && pending.subtrees.is_empty());
+
+        pending.merge(notification(&branch, "late.txt", 5));
+        pending.merge(notification(&branch, "queued-before-retry.txt", 3));
+        assert_eq!(pending.discard_verified(&coverage.verified), 0);
+        assert!(pending.subtrees.contains(&branch.join("late.txt")));
+        pending.merge(Dirty::all());
+        assert_eq!(pending.discard_verified(&coverage.verified), 0);
+        assert!(pending.all);
     }
 
     #[test]

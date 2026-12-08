@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
-    hash::Hash,
+    hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState},
     mem::size_of,
     path::{Path, PathBuf},
     sync::{
@@ -30,6 +30,8 @@ const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 const ASCII_CHARACTERS: usize = 128;
 const UNICODE_BUCKETS: usize = 256;
 const CHARACTER_SLOTS: usize = ASCII_CHARACTERS + UNICODE_BUCKETS;
+
+static EXACT_FINGERPRINTS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 static BUILD_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
     let workers = thread::available_parallelism().map_or(1, |cores| cores.get());
@@ -317,14 +319,44 @@ pub(super) fn lookup(entries: &Arc<[Entry]>, path_root: Option<&Path>) -> Option
 
 #[derive(Default)]
 pub(super) struct Index {
-    exact: Vec<HashMap<String, ExactRows>>,
-    exact_payload_bytes: usize,
+    exact: Vec<ExactTable>,
+    exact_row_bytes: usize,
     grams: HashMap<u32, RoaringBitmap>,
     extensions: HashMap<String, RoaringBitmap>,
     kinds: [RoaringBitmap; 3],
     attrs: HashMap<u32, RoaringBitmap>,
     characters: CharacterPostings,
     bytes: usize,
+}
+
+type ExactTable = HashMap<ExactFingerprint, ExactRows, BuildHasherDefault<FingerprintHasher>>;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ExactFingerprint(u64);
+
+impl Hash for ExactFingerprint {
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        hasher.write_u64(self.0);
+    }
+}
+
+// The process-seeded fingerprint already has uniformly distributed bits.
+// Reuse it directly as the bucket hash for this table's single key type.
+#[derive(Default)]
+struct FingerprintHasher(u64);
+
+impl Hasher for FingerprintHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("exact fingerprints use write_u64");
+    }
+
+    fn write_u64(&mut self, fingerprint: u64) {
+        self.0 = fingerprint;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 enum ExactRows {
@@ -559,11 +591,13 @@ impl Index {
         budget: &BuildBudget<'_>,
     ) -> Option<Self> {
         let mut index = Self {
-            exact: vec![HashMap::new()],
+            exact: vec![ExactTable::default()],
             ..Self::default()
         };
         let mut work = 0;
         let mut utf32 = Vec::new();
+        let mut fold_buffer = String::new();
+        let exact_hasher = &*EXACT_FINGERPRINTS;
         let mut path_run = PathGramRun {
             prefix: Vec::new(),
             first: u32::try_from(start).ok()?,
@@ -576,8 +610,13 @@ impl Index {
         for (offset, entry) in entries.iter().enumerate() {
             let row = u32::try_from(start + offset).ok()?;
             let original = entry_text(entry, target, root);
-            let text = folded(&original);
-            index.characters.insert(&original, &text, row, &mut utf32);
+            let text: &str = if is_folded_ascii(&original) {
+                &original
+            } else {
+                fold_into(&original, &mut fold_buffer);
+                &fold_buffer
+            };
+            index.characters.insert(&original, text, row, &mut utf32);
             let gram_count = index.grams.len();
             let text_bytes = text.as_bytes();
             let suffix = if root.is_some() {
@@ -589,16 +628,15 @@ impl Index {
                 index.grams.entry(gram).or_default().insert(row);
             }
             work += text.len() * 4 + (index.grams.len() - gram_count) * 256;
-            match index.exact[0].entry(text) {
+            match index.exact[0].entry(ExactFingerprint(exact_hasher.hash_one(text))) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    index.exact_payload_bytes += entry.key().capacity();
                     entry.insert(ExactRows::One(row));
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let rows = entry.get_mut();
                     let allocated = rows.allocation_bytes();
                     rows.push(row);
-                    index.exact_payload_bytes += rows.allocation_bytes() - allocated;
+                    index.exact_row_bytes += rows.allocation_bytes() - allocated;
                 }
             }
             index.kinds[kind_index(entry.kind)].insert(row);
@@ -606,7 +644,13 @@ impl Index {
                 index.attrs.entry(bit).or_default().insert(row);
             }
             if let Some(extension) = extension(entry) {
-                index.extensions.entry(extension).or_default().insert(row);
+                if let Some(rows) = index.extensions.get_mut(extension.as_ref()) {
+                    rows.insert(row);
+                } else {
+                    index
+                        .extensions
+                        .insert(extension.into_owned(), RoaringBitmap::from_iter([row]));
+                }
             }
             if (offset + 1).is_multiple_of(BUDGET_CHECK_ROWS) || work >= BUDGET_CHECK_WORK {
                 if !budget.active() {
@@ -630,9 +674,9 @@ impl Index {
 
     fn estimated_bytes(&self) -> usize {
         size_of::<Self>()
-            + self.exact.capacity() * size_of::<HashMap<String, ExactRows>>()
+            + self.exact.capacity() * size_of::<ExactTable>()
             + self.exact.iter().map(map_bytes).sum::<usize>()
-            + self.exact_payload_bytes
+            + self.exact_row_bytes
             + map_bytes(&self.grams)
             + map_bytes(&self.extensions)
             + self.extensions.keys().map(String::capacity).sum::<usize>()
@@ -650,7 +694,7 @@ impl Index {
 
     fn merge(&mut self, other: Self) {
         self.exact.extend(other.exact);
-        self.exact_payload_bytes += other.exact_payload_bytes;
+        self.exact_row_bytes += other.exact_row_bytes;
         rayon::join(
             || merge_postings(&mut self.grams, other.grams),
             || {
@@ -664,12 +708,20 @@ impl Index {
         );
     }
 
-    pub(super) fn exact<'a>(&'a self, query: &'a str) -> impl Iterator<Item = u32> + 'a {
+    // A fingerprint collision can supply extra rows. Verify each candidate
+    // against its current name or path before it counts as a match.
+    pub(super) fn exact_candidates(&self, query: &str) -> impl Iterator<Item = u32> + '_ {
+        let fingerprint = exact_fingerprint(query);
         self.exact
             .iter()
-            .filter_map(|shard| shard.get(query))
+            .filter_map(move |shard| shard.get(&fingerprint))
             .flat_map(ExactRows::as_slice)
             .copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_exact_candidates(&mut self, query: &str, rows: Vec<u32>) {
+        self.exact[0].insert(exact_fingerprint(query), ExactRows::Many(rows));
     }
 
     pub(super) fn contains(
@@ -764,7 +816,7 @@ fn build_shards(rows: usize, workers: usize, budget: usize) -> usize {
         .min((budget / BYTES_PER_BUILD_SHARD).max(BASE_BUILD_SHARDS))
 }
 
-fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+fn map_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
     let capacity = map.capacity();
     if capacity == 0 {
         return 0;
@@ -932,20 +984,41 @@ fn character_slot(character: char) -> usize {
     ASCII_CHARACTERS + ((value ^ (value >> 8)) as usize % UNICODE_BUCKETS)
 }
 
-pub(super) fn folded(text: &str) -> String {
+fn exact_fingerprint(text: &str) -> ExactFingerprint {
+    ExactFingerprint(EXACT_FINGERPRINTS.hash_one(text))
+}
+
+fn fold_into(text: &str, folded: &mut String) {
+    folded.clear();
     if text.is_ascii() {
-        text.to_ascii_lowercase()
+        folded.push_str(text);
+        folded.make_ascii_lowercase();
     } else {
-        text.chars().flat_map(char::to_lowercase).collect()
+        folded.extend(text.chars().flat_map(char::to_lowercase));
     }
 }
 
-pub(super) fn extension(entry: &Entry) -> Option<String> {
+pub(super) fn folded(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    fold_into(text, &mut folded);
+    folded
+}
+
+fn is_folded_ascii(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
+}
+
+pub(super) fn extension(entry: &Entry) -> Option<Cow<'_, str>> {
     if entry.kind != EntryKind::File {
         return None;
     }
     let extension = Path::new(&entry.name).extension()?.to_string_lossy();
-    Some(folded(&extension))
+    Some(if is_folded_ascii(&extension) {
+        extension
+    } else {
+        Cow::Owned(folded(&extension))
+    })
 }
 
 fn grams(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
@@ -976,6 +1049,58 @@ fn set_bits(mut mask: u32) -> impl Iterator<Item = u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_borrows_lowercase_ascii_and_folds_other_file_names() {
+        let entry = |name: &str, kind| Entry::new(PathBuf::from(name), name.into(), kind);
+        assert_eq!(
+            extension(&entry("a.txt", EntryKind::File)),
+            Some(Cow::Borrowed("txt"))
+        );
+        assert_eq!(
+            extension(&entry("a.TXT", EntryKind::File)).as_deref(),
+            Some("txt")
+        );
+        assert_eq!(
+            extension(&entry("a.Ä", EntryKind::File)).as_deref(),
+            Some("ä")
+        );
+        assert!(extension(&entry("folder.txt", EntryKind::Directory)).is_none());
+    }
+
+    #[test]
+    fn compact_exact_path_table_uses_less_than_half_the_old_allocation() {
+        let root = Path::new("root");
+        let entries: Vec<_> = (0..4096u32)
+            .map(|row| {
+                let file_name = format!("compiled-dependency-artifact-{row:08x}.bin");
+                Entry::new(
+                    root.join("projects")
+                        .join("some-long-dependency-name")
+                        .join("release-build-cache")
+                        .join("intermediate-artifacts")
+                        .join(&file_name),
+                    file_name.into(),
+                    EntryKind::File,
+                )
+            })
+            .collect();
+        let legacy: HashMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .map(|(row, entry)| {
+                (
+                    folded(&entry_text(entry, Target::Path, Some(root))),
+                    ExactRows::One(row as u32),
+                )
+            })
+            .collect();
+        let index = Index::serial_for_test(&entries, Some(root));
+        let old = map_bytes(&legacy) + legacy.keys().map(String::capacity).sum::<usize>();
+        let new = index.exact.iter().map(map_bytes).sum::<usize>() + index.exact_row_bytes;
+        eprintln!("{} exact paths: {old} -> {new} bytes", entries.len());
+        assert!(new <= old / 2);
+    }
 
     #[test]
     fn disk_preview_uses_required_regex_text() {
