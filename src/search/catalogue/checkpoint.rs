@@ -13,11 +13,18 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{Directories, Entry, EntryKind, EntryMetadata, ScanProgress, Snapshot, entry_memory};
-use crate::search::{disk_index, journal, resident_watch};
+use crate::search::{disk_index, journal, local_directory::ChildPaths, resident_watch};
 
-const VERSION: u8 = 2;
+const LEGACY_VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const PAGE_ROWS: usize = 256;
 const BUNDLE_BYTES: usize = 1024 * 1024;
+const WIDE_STRING: u32 = 1 << 31;
+const HAS_SIZE: u8 = 1 << 2;
+const CREATED_SHIFT: u8 = 3;
+const MODIFIED_SHIFT: u8 = 5;
+const TIME_MASK: u8 = 0b11;
+const RESERVED_FLAG: u8 = 1 << 7;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Stamp {
@@ -47,7 +54,9 @@ impl Stamp {
 
     pub(super) fn parse(raw: &[u8], limit: usize) -> Option<Self> {
         let stamp: Self = serde_json::from_slice(raw).ok()?;
-        (stamp.version == VERSION && stamp.memory <= limit && stamp.directories > 0)
+        (matches!(stamp.version, LEGACY_VERSION | VERSION)
+            && stamp.memory <= limit
+            && stamp.directories > 0)
             .then_some(stamp)
     }
 }
@@ -100,17 +109,20 @@ fn records<'a>(
             for (row, id) in rows[start..end].iter().zip(&file_ids[start..end]) {
                 output.extend_from_slice(&id.to_le_bytes());
                 output.extend_from_slice(&row.metadata.attributes.to_le_bytes());
-                output.push(match row.kind {
+                let mut flags = match row.kind {
                     EntryKind::Directory => 0,
                     EntryKind::File => 1,
                     EntryKind::Other => 2,
-                });
-                output.push(u8::from(row.metadata.size.is_some()));
+                };
+                let flags_offset = output.len();
+                output.push(0);
                 if let Some(size) = row.metadata.size {
+                    flags |= HAS_SIZE;
                     output.extend_from_slice(&size.to_le_bytes());
                 }
-                time(&mut output, row.metadata.created);
-                time(&mut output, row.metadata.modified);
+                flags |= time(&mut output, row.metadata.created) << CREATED_SHIFT;
+                flags |= time(&mut output, row.metadata.modified) << MODIFIED_SHIFT;
+                output[flags_offset] = flags;
                 string(&mut output, &row.name);
             }
             output
@@ -130,6 +142,11 @@ fn records<'a>(
 }
 
 fn string(output: &mut Vec<u8>, value: &std::ffi::OsStr) {
+    if let Some(text) = value.to_str() {
+        output.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        output.extend_from_slice(text.as_bytes());
+        return;
+    }
     #[cfg(windows)]
     let units = {
         use std::os::windows::ffi::OsStrExt;
@@ -137,29 +154,28 @@ fn string(output: &mut Vec<u8>, value: &std::ffi::OsStr) {
     };
     #[cfg(not(windows))]
     let units = value.to_str().unwrap_or_default().encode_utf16();
-    output.extend_from_slice(&(units.clone().count() as u16).to_le_bytes());
+    output.extend_from_slice(&(WIDE_STRING | units.clone().count() as u32).to_le_bytes());
     for unit in units {
         output.extend_from_slice(&unit.to_le_bytes());
     }
 }
 
-fn time(output: &mut Vec<u8>, value: Option<SystemTime>) {
+fn time(output: &mut Vec<u8>, value: Option<SystemTime>) -> u8 {
     let Some(value) = value else {
-        output.push(0);
-        return;
+        return 0;
     };
-    let duration = match value.duration_since(UNIX_EPOCH) {
-        Ok(duration) => {
-            output.push(1);
-            duration
-        }
-        Err(error) => {
-            output.push(2);
-            error.duration()
-        }
+    let (duration, before_epoch) = match value.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (duration, false),
+        Err(error) => (error.duration(), true),
     };
+    if let Ok(nanos) = i64::try_from(duration.as_nanos()) {
+        let nanos = if before_epoch { -nanos } else { nanos };
+        output.extend_from_slice(&nanos.to_le_bytes());
+        return 1;
+    }
     output.extend_from_slice(&duration.as_secs().to_le_bytes());
     output.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
+    if before_epoch { 3 } else { 2 }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -171,10 +187,27 @@ impl Reader<'_> {
         Some(*value)
     }
 
-    fn string(&mut self) -> Option<OsString> {
-        let length = usize::from(u16::from_le_bytes(self.take()?));
-        let (bytes, rest) = self.0.split_at_checked(length * 2)?;
+    fn bytes(&mut self, length: usize) -> Option<&[u8]> {
+        let (bytes, rest) = self.0.split_at_checked(length)?;
         self.0 = rest;
+        Some(bytes)
+    }
+
+    fn string<const COMPACT: bool>(&mut self) -> Option<OsString> {
+        let length = if COMPACT {
+            let length = u32::from_le_bytes(self.take()?);
+            if length & WIDE_STRING == 0 {
+                let bytes = self.bytes(length as usize)?;
+                if bytes.contains(&0) {
+                    return None;
+                }
+                return Some(std::str::from_utf8(bytes).ok()?.into());
+            }
+            (length & !WIDE_STRING) as usize
+        } else {
+            usize::from(u16::from_le_bytes(self.take()?))
+        };
+        let bytes = self.bytes(length.checked_mul(2)?)?;
         let mut inline = [0_u16; 256];
         let mut long = Vec::new();
         let units = if length <= inline.len() {
@@ -198,22 +231,47 @@ impl Reader<'_> {
         Some(String::from_utf16(units).ok()?.into())
     }
 
-    fn time(&mut self) -> Option<Option<SystemTime>> {
+    fn legacy_time(&mut self) -> Option<Option<SystemTime>> {
         let [sign] = self.take()?;
         if sign == 0 {
             return Some(None);
         }
+        match sign {
+            1 => self.wide_time(false),
+            2 => self.wide_time(true),
+            _ => None,
+        }
+    }
+
+    fn time(&mut self, code: u8) -> Option<Option<SystemTime>> {
+        match code {
+            0 => Some(None),
+            1 => {
+                let nanos = i64::from_le_bytes(self.take()?);
+                let duration = Duration::from_nanos(nanos.unsigned_abs());
+                from_epoch(duration, nanos.is_negative()).map(Some)
+            }
+            2 => self.wide_time(false),
+            3 => self.wide_time(true),
+            _ => None,
+        }
+    }
+
+    fn wide_time(&mut self, before_epoch: bool) -> Option<Option<SystemTime>> {
         let seconds = u64::from_le_bytes(self.take()?);
         let nanos = u32::from_le_bytes(self.take()?);
         if nanos >= 1_000_000_000 {
             return None;
         }
-        let duration = Duration::new(seconds, nanos);
-        match sign {
-            1 => UNIX_EPOCH.checked_add(duration).map(Some),
-            2 => UNIX_EPOCH.checked_sub(duration).map(Some),
-            _ => None,
-        }
+        from_epoch(Duration::new(seconds, nanos), before_epoch).map(Some)
+    }
+}
+
+fn from_epoch(duration: Duration, before_epoch: bool) -> Option<SystemTime> {
+    if before_epoch {
+        UNIX_EPOCH.checked_sub(duration)
+    } else {
+        UNIX_EPOCH.checked_add(duration)
     }
 }
 
@@ -225,9 +283,13 @@ struct Page {
     denied: Option<i32>,
 }
 
-fn parse_page(root: &Path, bytes: &[u8], progress: &ScanProgress<'_>) -> Option<Page> {
+fn parse_page<const COMPACT: bool>(
+    root: &Path,
+    bytes: &[u8],
+    progress: &ScanProgress<'_>,
+) -> Option<Page> {
     let mut reader = Reader(bytes);
-    let relative = PathBuf::from(reader.string()?);
+    let relative = PathBuf::from(reader.string::<COMPACT>()?);
     if !relative.components().all(
         |part| matches!(part, Component::Normal(name) if !name.as_encoded_bytes().contains(&b':')),
     ) {
@@ -251,40 +313,56 @@ fn parse_page(root: &Path, bytes: &[u8], progress: &ScanProgress<'_>) -> Option<
     }
     let mut rows = Vec::with_capacity(count);
     let mut ids = Vec::with_capacity(count);
+    let child_paths = (count != 0).then(|| ChildPaths::new(&path));
+    let mut memory = count * size_of::<u64>();
     for _ in 0..count {
         let id = u64::from_le_bytes(reader.take()?);
         if id == 0 {
             return None;
         }
         let attributes = u32::from_le_bytes(reader.take()?);
-        let kind = match reader.take()? {
-            [0] => EntryKind::Directory,
-            [1] => EntryKind::File,
-            [2] => EntryKind::Other,
-            _ => return None,
-        };
-        let size = match reader.take()? {
-            [0] => None,
-            [1] => Some(u64::from_le_bytes(reader.take()?)),
-            _ => return None,
-        };
-        let created = reader.time()?;
-        let modified = reader.time()?;
-        let name = reader.string()?;
-        if name.as_encoded_bytes().contains(&b':') {
+        let [flags] = reader.take()?;
+        if COMPACT && flags & RESERVED_FLAG != 0 {
             return None;
         }
-        let mut components = Path::new(&name).components();
-        if !matches!(components.next(), Some(Component::Normal(part)) if part == name)
-            || components.next().is_some()
+        let kind = match if COMPACT { flags & 0b11 } else { flags } {
+            0 => EntryKind::Directory,
+            1 => EntryKind::File,
+            2 => EntryKind::Other,
+            _ => return None,
+        };
+        let size = if COMPACT {
+            if flags & HAS_SIZE != 0 {
+                Some(u64::from_le_bytes(reader.take()?))
+            } else {
+                None
+            }
+        } else {
+            match reader.take()? {
+                [0] => None,
+                [1] => Some(u64::from_le_bytes(reader.take()?)),
+                _ => return None,
+            }
+        };
+        let (created, modified) = if COMPACT {
+            (
+                reader.time((flags >> CREATED_SHIFT) & TIME_MASK)?,
+                reader.time((flags >> MODIFIED_SHIFT) & TIME_MASK)?,
+            )
+        } else {
+            (reader.legacy_time()?, reader.legacy_time()?)
+        };
+        let name = reader.string::<COMPACT>()?;
+        let bytes = name.as_encoded_bytes();
+        if matches!(bytes, b"" | b"." | b"..")
+            || bytes
+                .iter()
+                .any(|&byte| matches!(byte, b'/' | b':') || (cfg!(windows) && byte == b'\\'))
         {
             return None;
         }
-        let mut child = PathBuf::with_capacity(path.as_os_str().len() + 1 + name.len());
-        child.as_mut_os_string().push(path.as_os_str());
-        child.push(&name);
-        rows.push(Entry {
-            path: child,
+        let entry = Entry {
+            path: child_paths.as_ref()?.join(&name),
             name,
             kind,
             metadata: EntryMetadata {
@@ -293,19 +371,17 @@ fn parse_page(root: &Path, bytes: &[u8], progress: &ScanProgress<'_>) -> Option<
                 created,
                 modified,
             },
-        });
+        };
+        memory += entry_memory(&entry);
+        rows.push(entry);
         ids.push(id);
     }
     if !reader.0.is_empty() {
         return None;
     }
-    let path_memory = if start == 0 {
-        super::directory_range_memory(&path) + path.as_os_str().len()
-    } else {
-        0
-    };
-    let memory =
-        rows.iter().map(entry_memory).sum::<usize>() + path_memory + count * size_of::<u64>();
+    if start == 0 {
+        memory += super::directory_range_memory(&path) + path.as_os_str().len();
+    }
     progress.record(memory, count).ok()?;
     Some(Page {
         path,
@@ -316,14 +392,18 @@ fn parse_page(root: &Path, bytes: &[u8], progress: &ScanProgress<'_>) -> Option<
     })
 }
 
-fn parse_bundle(root: &Path, bytes: &[u8], progress: &ScanProgress<'_>) -> Option<Vec<Page>> {
+fn parse_bundle<const COMPACT: bool>(
+    root: &Path,
+    bytes: &[u8],
+    progress: &ScanProgress<'_>,
+) -> Option<Vec<Page>> {
     let mut reader = Reader(bytes);
     let mut pages = Vec::new();
     while !reader.0.is_empty() {
         let size = u32::from_le_bytes(reader.take()?) as usize;
         let (record, remaining) = reader.0.split_at_checked(size)?;
         reader.0 = remaining;
-        pages.push(parse_page(root, record, progress)?);
+        pages.push(parse_page::<COMPACT>(root, record, progress)?);
     }
     (!pages.is_empty()).then_some(pages)
 }
@@ -342,10 +422,12 @@ pub(super) fn restore(
         should_stop,
         limit,
     };
-    let pages = pages.decode(
-        |bytes| parse_bundle(root, bytes, &progress),
-        super::directory_pool(),
-    )?;
+    let pool = super::directory_pool();
+    let pages = if stamp.version == VERSION {
+        pages.decode(|bytes| parse_bundle::<true>(root, bytes, &progress), pool)?
+    } else {
+        pages.decode(|bytes| parse_bundle::<false>(root, bytes, &progress), pool)?
+    };
     Ok(pages.and_then(|pages| assemble(root, stamp, pages, progress)))
 }
 
@@ -449,13 +531,89 @@ mod tests {
             should_stop: &|| false,
             limit: &|| usize::MAX,
         };
-        let restored = parse_page(root, &bytes, &progress).unwrap();
+        let restored = parse_page::<true>(root, &bytes, &progress).unwrap();
         assert_eq!(restored.rows, rows.as_ref());
         assert_eq!(restored.ids, [42, 42]);
-        assert!(parse_page(root, &bytes[..bytes.len() - 1], &progress).is_none());
+        assert!(parse_page::<true>(root, &bytes[..bytes.len() - 1], &progress).is_none());
         let mut unexpected = bytes;
         unexpected.push(0);
-        assert!(parse_page(root, &unexpected, &progress).is_none());
+        assert!(parse_page::<true>(root, &unexpected, &progress).is_none());
+    }
+
+    #[test]
+    fn legacy_checkpoint_keeps_rows_readable_after_the_format_change() {
+        let root = Path::new("root");
+        let name = "旧版.bin";
+        let mut bytes = vec![0; 10]; // Empty path, no error and first row.
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&42_u64.to_le_bytes());
+        bytes.extend_from_slice(&32_u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 1]); // File with a size.
+        bytes.extend_from_slice(&123_u64.to_le_bytes());
+        bytes.extend_from_slice(&[0, 2]); // No creation time, modified before epoch.
+        bytes.extend_from_slice(&1_u64.to_le_bytes());
+        bytes.extend_from_slice(&100_u32.to_le_bytes());
+        bytes.extend_from_slice(&(name.encode_utf16().count() as u16).to_le_bytes());
+        bytes.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        let processed = AtomicUsize::new(0);
+        let progress = ScanProgress {
+            memory: AtomicUsize::new(0),
+            processed: &processed,
+            should_stop: &|| false,
+            limit: &|| usize::MAX,
+        };
+        let restored = parse_page::<false>(root, &bytes, &progress).unwrap();
+        assert_eq!(restored.ids, [42]);
+        assert_eq!(restored.rows[0].path, root.join(name));
+        assert_eq!(restored.rows[0].metadata.size, Some(123));
+        assert_eq!(restored.rows[0].metadata.created, None);
+        assert_eq!(
+            restored.rows[0].metadata.modified,
+            UNIX_EPOCH.checked_sub(Duration::new(1, 100))
+        );
+    }
+
+    #[test]
+    fn compact_fields_preserve_unicode_and_wide_timestamps() {
+        use std::ffi::OsStr;
+
+        for name in ["", "Report.json", "資料-📁"] {
+            let mut bytes = Vec::new();
+            string(&mut bytes, OsStr::new(name));
+            assert_eq!(bytes.len(), 4 + name.len());
+            assert_eq!(
+                Reader(&bytes).string::<true>().as_deref(),
+                Some(OsStr::new(name))
+            );
+        }
+        assert!(Reader(&[1, 0, 0, 0, 0xff]).string::<true>().is_none());
+        assert!(Reader(&[1, 0, 0, 0, 0]).string::<true>().is_none());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let name = OsString::from_wide(&[0xd800, b'.' as u16]);
+            let mut bytes = Vec::new();
+            string(&mut bytes, &name);
+            assert_eq!(bytes.len(), 8);
+            assert_eq!(Reader(&bytes).string::<true>(), Some(name));
+        }
+
+        let near = Duration::new(1, 100);
+        let far = Duration::new(10_000_000_000, 100);
+        for (value, expected, byte_count) in [
+            (None, 0, 0),
+            (Some(UNIX_EPOCH), 1, 8),
+            (Some(UNIX_EPOCH.checked_sub(near).unwrap()), 1, 8),
+            (Some(UNIX_EPOCH.checked_add(far).unwrap()), 2, 12),
+            (Some(UNIX_EPOCH.checked_sub(far).unwrap()), 3, 12),
+        ] {
+            let mut bytes = Vec::new();
+            assert_eq!(time(&mut bytes, value), expected);
+            assert_eq!(bytes.len(), byte_count);
+            assert_eq!(Reader(&bytes).time(expected), Some(value));
+        }
+        assert!(Reader(&[0; 7]).time(1).is_none());
     }
 
     #[test]
@@ -492,9 +650,10 @@ mod tests {
         };
         let decoding = progress();
         let pages = records(root, &directories, &file_identities)
-            .map(|record| vec![parse_page(root, &record, &decoding).unwrap()])
+            .map(|record| vec![parse_page::<true>(root, &record, &decoding).unwrap()])
             .collect();
         let restored = assemble(root, &stamp, pages, decoding).unwrap();
+        assert!(!restored.can_save_listings());
         assert_eq!(restored.directories[root], listing);
         let layout = super::super::directory_layout(
             root,

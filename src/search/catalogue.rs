@@ -1,6 +1,7 @@
 //! Shared, losslessly persisted directory snapshots for nested searches.
 
 use std::{
+    cell::LazyCell,
     collections::{HashMap, HashSet, VecDeque},
     fs, io,
     ops::Range,
@@ -915,7 +916,6 @@ fn rebuild_scope(
         relisted: AtomicUsize::new(0),
         relist_limit: None,
     };
-    let mut resumed = false;
     let snapshot = watch_ready.then(|| {
         if resident.is_some() && previous.is_none() {
             let elapsed = Instant::now();
@@ -945,7 +945,6 @@ fn rebuild_scope(
                 );
             }
             if let Some(restored) = restored {
-                resumed = true;
                 return Ok(restored);
             }
             coverage.verified.clear();
@@ -1045,10 +1044,9 @@ fn rebuild_scope(
         .filter(|snapshot| {
             super::disk_index::enabled()
                 && snapshot.directories.contains_key(&scope.key.root)
+                // Saved listings must include every change before the new watch cursor.
+                && snapshot.can_save_listings()
                 && (previous.is_none() || dirty.all)
-                // A retained checkpoint can be reused for quiet restarts. Save
-                // a new generation after substantial replay to bound future work.
-                && (!resumed || coverage.relisted.load(Ordering::Relaxed) >= 256)
         })
         .map(|snapshot| Persist::Snapshot {
             key: scope.key.clone(),
@@ -1112,9 +1110,7 @@ fn restore_catalogue(
             snapshot.directories.len()
         );
     }
-    let mut journal = stamp
-        .journal
-        .and_then(|position| super::journal::read(root, position, preempt));
+    let mut journal = stamp.journal;
     for attempt in 0..2 {
         let probe_count = AtomicUsize::new(if attempt == 0 {
             stamp.rows
@@ -1249,13 +1245,13 @@ fn restored_dirty(
     key: &Key,
     base: &Snapshot,
     paths: Vec<super::resident_watch::WatchChange>,
-    journal: Option<Vec<super::journal::Change>>,
+    journal: Option<super::journal::Position>,
     progress: &ScanProgress<'_>,
 ) -> Option<Dirty> {
     let root = &key.root;
     let identities = base.file_identities.as_ref()?;
     let mut dirty = Dirty::default();
-    let mut changed_ids = HashSet::new();
+    let mut changed_ids = HashMap::<u64, IdentityChange>::new();
     let mut verified_ancestors = HashMap::new();
     for change in paths {
         let path = change.path;
@@ -1278,7 +1274,8 @@ fn restored_dirty(
         if let Some(entries) = base.directories.get(parent) {
             dirty.dirs.insert(parent.to_owned());
             if let Some(index) = entries.iter().position(|entry| entry.path == path) {
-                changed_ids.insert(identities.files.get(parent)?.get(index).copied()?);
+                let id = *identities.files.get(parent)?.get(index)?;
+                changed_ids.entry(id).or_default().relist_parent = true;
                 if change.subtree && can_descend(&entries[index]) {
                     dirty.subtrees.insert(path);
                 }
@@ -1286,7 +1283,7 @@ fn restored_dirty(
             }
             if let Ok(metadata) = fs::symlink_metadata(&path) {
                 let id = super::local_directory::file_id(&path)?;
-                changed_ids.insert(id);
+                changed_ids.entry(id).or_default().relist_parent = true;
                 if change.subtree && metadata.is_dir() {
                     // Resolve aliases using the old directory IDs. A genuinely
                     // new path is discovered by re-opening its parent and has
@@ -1330,47 +1327,119 @@ fn restored_dirty(
             dirty.subtrees.insert(ancestor);
         }
     }
-    let (mut changed_parents, mut changed_branches, mut link_changes) =
-        (HashSet::new(), HashSet::new(), HashSet::new());
+    if changed_ids.is_empty() {
+        return (dirty.dirs.len() + dirty.subtrees.len() <= MAX_DIRTY_PATHS).then_some(dirty);
+    }
+    let journal =
+        journal.and_then(|position| super::journal::read(root, position, progress.should_stop));
     for change in journal.into_iter().flatten() {
         // The volume journal includes unrelated changes during the initial
         // walk. Use it to find further parents of items the watcher marked dirty.
-        if !changed_ids.contains(&change.file) {
+        let Some(file) = changed_ids
+            .get_mut(&change.file)
+            .filter(|file| file.relist_parent)
+        else {
             continue;
-        }
-        changed_parents.insert(change.parent);
-        if change.subtree {
-            changed_branches.insert(change.file);
-        }
-        if change.hard_links {
-            link_changes.insert(change.file);
-        }
+        };
+        file.relist_subtree |= change.subtree;
+        file.hard_link_change |= change.hard_links;
+        changed_ids
+            .entry(change.parent)
+            .or_default()
+            .relist_directory = true;
     }
-    if !changed_ids.is_empty() {
-        for (parent, ids) in &identities.files {
-            for (index, id) in ids.iter().enumerate() {
-                if changed_ids.contains(id) {
-                    // A hard-link topology change may involve paths absent
-                    // from the old generation. Use the normal walk in that case.
-                    if link_changes.contains(id) {
-                        return None;
+    let listings = identities.files.len();
+    // Rayon borrows the listings into a temporary contiguous array.
+    let parallel_memory = base
+        .memory
+        .saturating_add(listings.saturating_mul(size_of::<(&PathBuf, &Arc<[u64]>)>()));
+    let pool = (listings >= super::PARALLEL_THRESHOLD
+        && progress.check_memory(parallel_memory).is_ok())
+    .then(directory_pool)
+    .flatten();
+    dirty.merge(replay_identity_changes(
+        &base.directories,
+        &identities.files,
+        &changed_ids,
+        progress,
+        pool,
+    )?);
+    (!dirty.all).then_some(dirty)
+}
+
+#[derive(Default)]
+struct IdentityChange {
+    relist_parent: bool,
+    relist_directory: bool,
+    relist_subtree: bool,
+    hard_link_change: bool,
+}
+
+fn replay_identity_changes(
+    directories: &Directories,
+    files: &checkpoint::Identities,
+    changes: &HashMap<u64, IdentityChange>,
+    progress: &ScanProgress<'_>,
+    pool: Option<&rayon::ThreadPool>,
+) -> Option<Dirty> {
+    let started = catalogue_timing();
+    let collect = |mut dirty: Dirty, (parent, ids): (&PathBuf, &Arc<[u64]>)| {
+        progress.check().ok()?;
+        let listing = LazyCell::new(|| directories.get(parent).map(Arc::as_ref));
+        let mut relist_parent = false;
+        for (index, id) in ids.iter().enumerate() {
+            if index != 0 && index.is_multiple_of(1_024) {
+                progress.check().ok()?;
+            }
+            let Some(change) = changes.get(id) else {
+                continue;
+            };
+            // A hard-link topology change can introduce paths absent from the checkpoint.
+            if change.hard_link_change {
+                return None;
+            }
+            relist_parent |= change.relist_parent;
+            if change.relist_directory || change.relist_subtree {
+                let entry = (*listing)?.get(index)?;
+                if can_descend(entry) {
+                    if change.relist_subtree {
+                        dirty.subtrees.insert(entry.path.clone());
+                    } else {
+                        dirty.dirs.insert(entry.path.clone());
                     }
-                    dirty.dirs.insert(parent.clone());
-                }
-                if changed_parents.contains(id) || changed_branches.contains(id) {
-                    let entry = &base.directories.get(parent)?.get(index)?;
-                    if can_descend(entry) {
-                        if changed_branches.contains(id) {
-                            dirty.subtrees.insert(entry.path.clone());
-                        } else {
-                            dirty.dirs.insert(entry.path.clone());
-                        }
+                    if dirty.dirs.len() + dirty.subtrees.len() > MAX_DIRTY_PATHS {
+                        return None;
                     }
                 }
             }
         }
+        if relist_parent {
+            dirty.dirs.insert(parent.clone());
+        }
+        (dirty.dirs.len() + dirty.subtrees.len() <= MAX_DIRTY_PATHS).then_some(dirty)
+    };
+    let dirty = if let Some(pool) = pool {
+        pool.install(|| {
+            files
+                .par_iter()
+                .try_fold(Dirty::default, collect)
+                .try_reduce(Dirty::default, |mut left, right| {
+                    left.merge(right);
+                    (!left.all).then_some(left)
+                })
+        })
+    } else {
+        files.iter().try_fold(Dirty::default(), collect)
+    };
+    if let Some(started) = started {
+        eprintln!(
+            "altove_perf search_checkpoint_identity_fanout {:.3} {} {}",
+            elapsed_ms(started),
+            files.len(),
+            u8::from(pool.is_some()),
+        );
     }
-    (dirty.dirs.len() + dirty.subtrees.len() <= MAX_DIRTY_PATHS).then_some(dirty)
+    dirty
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1930,6 +1999,12 @@ fn reconcile_fallback(_code: &'static str) -> Result<Option<Snapshot>, ScanAbort
 }
 
 impl Snapshot {
+    fn can_save_listings(&self) -> bool {
+        // Replay may retain saved file IDs even when a live listing has the
+        // same names and metadata. Keep its generation and cursor together.
+        !self.restored && self.metadata.is_empty() && self.folder_deltas.is_empty()
+    }
+
     fn update_metadata(&mut self, base: &Entry, metadata: EntryMetadata) {
         let latest = self.metadata.get(&base.path).unwrap_or(&base.metadata);
         if &metadata != latest {
@@ -2827,6 +2902,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restored_identity_fanout_matches_serial_and_rejects_link_topology_changes() {
+        let root = PathBuf::from("scope");
+        let left = root.join("left");
+        let right = root.join("right");
+        let directory = root.join("directory");
+        let nested = right.join("nested");
+        let left_link = left.join("first.txt");
+        let right_link = right.join("second.txt");
+        let dirs = Directories::from([
+            (
+                root.clone(),
+                Arc::from([Entry::new(
+                    directory.clone(),
+                    "directory".into(),
+                    EntryKind::Directory,
+                )]),
+            ),
+            (
+                left.clone(),
+                Arc::from([Entry::new(left_link, "first.txt".into(), EntryKind::File)]),
+            ),
+            (
+                right.clone(),
+                Arc::from([
+                    Entry::new(right_link, "second.txt".into(), EntryKind::File),
+                    Entry::new(nested.clone(), "nested".into(), EntryKind::Directory),
+                ]),
+            ),
+        ]);
+        let identities = checkpoint::Identities::from([
+            (root, Arc::from([10])),
+            (left.clone(), Arc::from([42])),
+            (right.clone(), Arc::from([42, 11])),
+        ]);
+        let mut changes = HashMap::from([
+            (
+                10,
+                IdentityChange {
+                    relist_directory: true,
+                    ..IdentityChange::default()
+                },
+            ),
+            (
+                11,
+                IdentityChange {
+                    relist_subtree: true,
+                    ..IdentityChange::default()
+                },
+            ),
+            (
+                42,
+                IdentityChange {
+                    relist_parent: true,
+                    ..IdentityChange::default()
+                },
+            ),
+        ]);
+        let progress = ScanProgress {
+            memory: AtomicUsize::new(0),
+            processed: &AtomicUsize::new(0),
+            should_stop: &|| false,
+            limit: &unbounded,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        for pool in [None, Some(&pool)] {
+            let dirty =
+                replay_identity_changes(&dirs, &identities, &changes, &progress, pool).unwrap();
+            assert_eq!(
+                dirty.dirs,
+                HashSet::from([left.clone(), right.clone(), directory.clone()])
+            );
+            assert_eq!(dirty.subtrees, HashSet::from([nested.clone()]));
+        }
+        changes.get_mut(&42).unwrap().hard_link_change = true;
+        assert!(
+            replay_identity_changes(&dirs, &identities, &changes, &progress, Some(&pool)).is_none()
+        );
+    }
+
+    #[test]
     fn listing_cache_filter_only_checks_the_parent_and_cache_subtree() {
         let root = Path::new("data");
         let parent = root.join("Altove");
@@ -3262,6 +3420,8 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&before.rows, &updated.rows));
         assert_eq!(updated.metadata[&file].size, Some(15));
+        assert!(before.can_save_listings());
+        assert!(!updated.can_save_listings());
         assert!(updated.memory > before.memory);
 
         fs::write(&file, b"fixture").unwrap();
@@ -3276,6 +3436,7 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&before.rows, &restored.rows));
         assert!(restored.metadata.is_empty());
+        assert!(restored.can_save_listings());
         assert_eq!(restored.memory, before.memory);
     }
 
@@ -3367,6 +3528,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&original.rows, &second.rows));
+        assert!(!second.can_save_listings());
         assert_eq!(second.delta.removed.iter().collect::<Vec<_>>(), [1]);
         assert_eq!(second.delta.added.len(), 3);
         let mut added = second.delta.added.iter().peekable();
@@ -3399,6 +3561,7 @@ mod tests {
         )
         .unwrap();
         assert!(rebased.delta.added.is_empty() && rebased.delta.removed.is_empty());
+        assert!(rebased.can_save_listings());
         assert!(rebased.rows.iter().eq(actual.rows.iter()));
     }
 

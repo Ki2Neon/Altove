@@ -1,4 +1,8 @@
-use std::{fs, io, path::Path};
+use std::{
+    ffi::{OsStr, OsString},
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::browser::Entry;
 
@@ -84,16 +88,52 @@ fn invalid_directory() -> io::Error {
     io::Error::other("再解析ポイントは再帰検索の対象外です")
 }
 
+pub(in crate::search) enum ChildPaths {
+    Prefix(OsString),
+    #[cfg(windows)]
+    Verbatim(PathBuf),
+}
+
+impl ChildPaths {
+    pub(in crate::search) fn new(root: &Path) -> Self {
+        #[cfg(windows)]
+        if matches!(root.components().next(), Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim())
+        {
+            // Preserve the standard library's verbatim path normalization.
+            return Self::Verbatim(root.to_path_buf());
+        }
+        let mut prefix = PathBuf::with_capacity(root.as_os_str().len() + 1);
+        prefix.as_mut_os_string().push(root.as_os_str());
+        // Resolve the separator once, including the drive-relative `C:` case.
+        prefix.push("");
+        Self::Prefix(prefix.into_os_string())
+    }
+
+    /// Joins a validated single relative path component.
+    pub(in crate::search) fn join(&self, name: &OsStr) -> PathBuf {
+        match self {
+            Self::Prefix(prefix) => {
+                let mut path = OsString::with_capacity(prefix.len() + name.len());
+                path.push(prefix);
+                path.push(name);
+                path.into()
+            }
+            #[cfg(windows)]
+            Self::Verbatim(root) => root.join(name),
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows_directory {
     use std::{
         cell::RefCell,
-        ffi::{OsStr, OsString},
+        ffi::OsString,
         fs::{File, OpenOptions},
         io,
         mem::{align_of, offset_of, size_of, size_of_val},
         os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
-        path::{Path, PathBuf},
+        path::Path,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -115,7 +155,7 @@ mod windows_directory {
         core::HRESULT,
     };
 
-    use super::invalid_directory;
+    use super::{ChildPaths, invalid_directory};
     use crate::browser::{Entry, EntryKind, EntryMetadata, REPARSE_POINT};
 
     const HEADER_SIZE: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
@@ -366,41 +406,6 @@ mod windows_directory {
         }
     }
 
-    enum ChildPaths {
-        Prefix(OsString),
-        Verbatim(PathBuf),
-    }
-
-    impl ChildPaths {
-        fn new(root: &Path) -> Self {
-            use std::path::Component;
-
-            if matches!(root.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim())
-            {
-                // Preserve the standard library's verbatim path normalization.
-                return Self::Verbatim(root.to_path_buf());
-            }
-            let mut prefix = PathBuf::with_capacity(root.as_os_str().len() + 1);
-            prefix.as_mut_os_string().push(root.as_os_str());
-            // Resolve the separator once, including the drive-relative `C:` case.
-            prefix.push("");
-            Self::Prefix(prefix.into_os_string())
-        }
-
-        fn join(&self, name: &OsStr) -> PathBuf {
-            match self {
-                Self::Prefix(prefix) => {
-                    // The native record has already validated a single relative name.
-                    let mut path = OsString::with_capacity(prefix.len() + name.len());
-                    path.push(prefix);
-                    path.push(name);
-                    path.into()
-                }
-                Self::Verbatim(root) => root.join(name),
-            }
-        }
-    }
-
     struct Record<'a> {
         next: Option<usize>,
         name: &'a [u16],
@@ -529,6 +534,7 @@ mod windows_directory {
     mod tests {
         use std::{
             fs,
+            path::PathBuf,
             sync::atomic::{AtomicUsize, Ordering},
         };
 
