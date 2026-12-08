@@ -341,10 +341,10 @@ fn search_case(
                 let cpu_ms = process_cpu_ms() - cpu_started;
                 if let Some(expected) = &case.expected {
                     assert!(
-                        live || result.warning.is_none(),
+                        live || !result.coverage.is_partial(),
                         "{}: {:?}",
                         case.id,
-                        result.warning
+                        result.coverage
                     );
                     assert!(
                         paths_match(&result, root, expected, live),
@@ -360,19 +360,22 @@ fn search_case(
                         .map(|path| path.to_string_lossy().to_ascii_lowercase())
                         .collect()
                 });
-                let warning = result.warning.map(|warning| {
-                    if live && case.expected.is_some() {
-                        if let Some(count) = warning.split_whitespace().next()
-                            && let Ok(count) = count.parse::<usize>()
-                        {
-                            format!("{count} unreadable scopes")
-                        } else {
-                            "Incomplete live scope".into()
-                        }
-                    } else {
-                        warning
-                    }
-                });
+                let denied = result.coverage.denied;
+                let mut warning = if live && case.expected.is_some() {
+                    result
+                        .coverage
+                        .warning
+                        .map(|_| "Incomplete live scope".into())
+                } else {
+                    result.coverage.warning
+                };
+                if denied > 0 {
+                    let denied = format!("{denied} unreadable scopes");
+                    warning = Some(match warning {
+                        Some(warning) => format!("{denied} · {warning}"),
+                        None => denied,
+                    });
+                }
                 if !result.entries.is_empty() {
                     first_nonempty.get_or_insert(VisibleResult {
                         ms: finished_ms,

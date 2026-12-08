@@ -406,7 +406,7 @@ pub(super) fn restore(
         folder_deltas: Arc::default(),
         delta: Arc::default(),
         delta_memory: 0,
-        warning: None,
+        coverage: Default::default(),
         memory: progress.memory.into_inner(),
         file_identities: Some(Arc::new(FileIdentities { files, denied })),
         restored: true,

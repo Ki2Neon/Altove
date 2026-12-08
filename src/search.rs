@@ -216,10 +216,33 @@ pub struct Finished {
     pub key: RequestKey,
     pub query_generation: u64,
     pub entries: Arc<[Entry]>,
-    pub warning: Option<String>,
+    pub coverage: Coverage,
     pub invalid_pattern: Option<String>,
     pub previews: HashMap<PathBuf, Preview>,
     pub skipped: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Coverage {
+    pub denied: usize,
+    pub warning: Option<String>,
+}
+
+impl Coverage {
+    fn is_partial(&self) -> bool {
+        self.denied > 0 || self.warning.is_some()
+    }
+
+    fn unavailable(root: &Path, error: &io::Error) -> Self {
+        Self {
+            denied: 0,
+            warning: Some(format!(
+                "検索先を読み取れません · {} · {}",
+                root.display(),
+                read_error_label(error)
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -633,7 +656,7 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
 #[derive(Default)]
 struct Outcome {
     entries: Vec<Entry>,
-    warning: Option<String>,
+    coverage: Coverage,
     invalid_pattern: Option<String>,
     previews: HashMap<PathBuf, Preview>,
     skipped: usize,
@@ -644,7 +667,7 @@ fn completion(request: &Request, outcome: Outcome) -> Finished {
         key: request.key,
         query_generation: request.query_generation,
         entries: outcome.entries.into(),
-        warning: outcome.warning,
+        coverage: outcome.coverage,
         invalid_pattern: outcome.invalid_pattern,
         previews: outcome.previews,
         skipped: outcome.skipped,
@@ -725,19 +748,19 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
     let input = match &request.source {
         Source::Listing(entries) => Some(CachedRows {
             entries: entries.clone(),
-            warning: None,
+            coverage: Coverage::default(),
             metadata: None,
             delta: None,
             restored: false,
         }),
         Source::Tree { root, options } if !remote => {
             match catalogue::read(root, *options, &request.cancelled, &mut |_| {})? {
-                catalogue::Read::Ready(entries, warning, metadata, delta, restored)
+                catalogue::Read::Ready(entries, coverage, metadata, delta, restored)
                     if !restored || matches!(&prepared, Prepared::Name(_)) =>
                 {
                     Some(CachedRows {
                         entries,
-                        warning,
+                        coverage,
                         metadata: (!metadata.is_empty()).then_some(metadata),
                         delta: (!delta.added.is_empty() || !delta.removed.is_empty())
                             .then_some(delta),
@@ -791,7 +814,7 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
 
 struct CachedRows {
     entries: Arc<[Entry]>,
-    warning: Option<String>,
+    coverage: Coverage,
     metadata: Option<Arc<HashMap<PathBuf, EntryMetadata>>>,
     delta: Option<Arc<catalogue::RowDelta>>,
     restored: bool,
@@ -847,7 +870,7 @@ fn search_cached(
         }
     };
     refresh(&mut outcome);
-    outcome.warning = cached.warning;
+    outcome.coverage = cached.coverage;
     Some(outcome)
 }
 
@@ -875,7 +898,7 @@ fn scan_tree(
     options: ListingOptions,
     cancelled: &AtomicBool,
     visit: impl FnMut(usize, Entry),
-) -> Option<Option<String>> {
+) -> Option<Coverage> {
     walk_tree(root, options, cancelled, None, visit)
 }
 
@@ -885,15 +908,14 @@ fn walk_tree(
     cancelled: &AtomicBool,
     path: Option<&path_query::AnchoredPath>,
     mut visit: impl FnMut(usize, Entry),
-) -> Option<Option<String>> {
+) -> Option<Coverage> {
     let first = match open_tree_directory(root) {
         Ok(directory) => directory,
-        Err(error) => return Some(Some(format!("{}: {error}", root.display()))),
+        Err(error) => return Some(Coverage::unavailable(root, &error)),
     };
     let mut directories = vec![first];
     let mut order = 0;
-    let mut failures = 0;
-    let mut first_error = None;
+    let mut issues = TreeReadIssues::default();
 
     // Keep only ancestor iterators, so a wide tree does not queue every directory path.
     while let Some(index) = directories.len().checked_sub(1) {
@@ -905,7 +927,11 @@ fn walk_tree(
         let item = match directory.next() {
             Some(Ok(item)) => item,
             Some(Err(error)) => {
-                record_error(&mut failures, &mut first_error, error);
+                if index == 0 {
+                    issues.record_failure(&error);
+                } else {
+                    issues.record(&error);
+                }
                 directories.pop();
                 continue;
             }
@@ -920,7 +946,7 @@ fn walk_tree(
         let entry = match Entry::from_dir_entry(&item) {
             Ok(entry) => entry,
             Err(error) => {
-                record_error(&mut failures, &mut first_error, error);
+                issues.record(&error);
                 continue;
             }
         };
@@ -930,7 +956,7 @@ fn walk_tree(
         if path.is_none_or(|path| path.descend(depth)) && tree_folder(&entry) {
             match fs::read_dir(&entry.path) {
                 Ok(directory) => directories.push(directory),
-                Err(error) => record_error(&mut failures, &mut first_error, error),
+                Err(error) => issues.record(&error),
             }
         }
         if path.is_none_or(|path| path.visit(depth)) {
@@ -938,9 +964,7 @@ fn walk_tree(
             order += 1;
         }
     }
-    let warning =
-        first_error.map(|error| format!("{failures} 件の項目を検索できませんでした: {error}"));
-    Some(warning)
+    Some(issues.finish())
 }
 
 fn open_tree_directory(path: &Path) -> io::Result<fs::ReadDir> {
@@ -1012,17 +1036,16 @@ fn walk_local_tree(
     cancelled: &AtomicBool,
     pool: &rayon::ThreadPool,
     mut visit: impl FnMut(usize, Entry),
-) -> Option<Option<String>> {
+) -> Option<Coverage> {
     let first = match LocalDirectory::open(root) {
         Ok(directory) => directory,
-        Err(error) => return Some(Some(format!("{}: {error}", root.display()))),
+        Err(error) => return Some(Coverage::unavailable(root, &error)),
     };
     let slots = pool.current_num_threads().saturating_mul(2);
     let mut stack = vec![first];
     let mut prefetched = HashMap::new();
     let mut order = 0;
-    let mut failures = 0;
-    let mut first_error = None;
+    let mut issues = TreeReadIssues::default();
 
     while !stack.is_empty() {
         if cancelled.load(Ordering::Relaxed) {
@@ -1093,7 +1116,11 @@ fn walk_local_tree(
         let entry = match result {
             Ok(entry) => entry,
             Err(error) => {
-                record_error(&mut failures, &mut first_error, error);
+                if stack.len() == 1 {
+                    issues.record_failure(&error);
+                } else {
+                    issues.record(&error);
+                }
                 continue;
             }
         };
@@ -1103,20 +1130,53 @@ fn walk_local_tree(
                 .unwrap_or_else(|| LocalDirectory::open(&entry.path));
             match child {
                 Ok(directory) => stack.push(directory),
-                Err(error) => record_error(&mut failures, &mut first_error, error),
+                Err(error) => issues.record(&error),
             }
         }
         visit(order, entry);
         order += 1;
     }
-    let warning =
-        first_error.map(|error| format!("{failures} 件の項目を検索できませんでした: {error}"));
-    Some(warning)
+    Some(issues.finish())
 }
 
-fn record_error(failures: &mut usize, first_error: &mut Option<io::Error>, error: io::Error) {
-    *failures += 1;
-    first_error.get_or_insert(error);
+#[derive(Default)]
+struct TreeReadIssues {
+    denied: usize,
+    failures: usize,
+    first_failure: Option<String>,
+}
+
+impl TreeReadIssues {
+    fn record(&mut self, error: &io::Error) {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            self.denied += 1;
+        } else {
+            self.record_failure(error);
+        }
+    }
+
+    fn record_failure(&mut self, error: &io::Error) {
+        self.failures += 1;
+        self.first_failure
+            .get_or_insert_with(|| read_error_label(error));
+    }
+
+    fn finish(self) -> Coverage {
+        Coverage {
+            denied: self.denied,
+            warning: self
+                .first_failure
+                .map(|error| format!("{} 件の範囲を読み取れませんでした · {error}", self.failures)),
+        }
+    }
+}
+
+fn read_error_label(error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        "アクセス権がありません".into()
+    } else {
+        error.to_string()
+    }
 }
 
 fn rank_tree(
@@ -1187,7 +1247,7 @@ fn rank_tree(
         }
         (report.progress)(index + 1);
     };
-    let warning = if let Some(pool) = local_pool {
+    let coverage = if let Some(pool) = local_pool {
         walk_local_tree(root, *options, &request.cancelled, pool, visit)
     } else {
         walk_tree(root, *options, &request.cancelled, path, visit)
@@ -1198,11 +1258,11 @@ fn rank_tree(
     if !request.cancelled.load(Ordering::Relaxed)
         && let Some(disk) = disk
     {
-        disk.finish(warning.is_some());
+        disk.finish(coverage.is_partial());
     }
     Some(Outcome {
         entries: top.finish().collect(),
-        warning,
+        coverage,
         ..Outcome::default()
     })
 }
@@ -1677,7 +1737,7 @@ impl<'a> ContentSearch<'a> {
         let mut wave_size = if self.remote { 1 } else { LOCAL_READS };
         let mut wave = Vec::with_capacity(CONTENT_BATCH);
         let mut start = 0;
-        let warning = scan_tree(root, *options, &self.request.cancelled, |index, entry| {
+        let coverage = scan_tree(root, *options, &self.request.cancelled, |index, entry| {
             if wave.is_empty() {
                 start = index;
             }
@@ -1694,7 +1754,7 @@ impl<'a> ContentSearch<'a> {
             self.wave(start, &wave, report)?;
         }
         let mut result = self.outcome();
-        result.warning = warning;
+        result.coverage = coverage;
         Some(result)
     }
 
@@ -2075,7 +2135,7 @@ mod tests {
         };
         let outcome = perform(&request, |_| {}).unwrap();
         assert!(outcome.invalid_pattern.is_some());
-        assert!(outcome.warning.is_none());
+        assert!(!outcome.coverage.is_partial());
         assert!(outcome.entries.is_empty());
     }
 
@@ -2123,7 +2183,7 @@ mod tests {
         assert_eq!(event.query_generation, 12);
         assert_eq!(event.entries.len(), 1);
         assert_eq!(event.entries[0].path, report);
-        assert!(event.warning.is_none());
+        assert!(!event.coverage.is_partial());
     }
 
     #[test]
@@ -2158,7 +2218,7 @@ mod tests {
         let event = finished(&results);
         assert_eq!(event.key, key);
         assert_eq!(event.query_generation, 5);
-        assert!(event.warning.is_none());
+        assert!(!event.coverage.is_partial());
         assert_eq!(event.entries[0].path, nested);
         assert_eq!(event.entries.len(), 1);
         search.request_recursive(key, 6, "report".into(), child.join("missing"));
@@ -2168,7 +2228,8 @@ mod tests {
         fs::remove_dir(root).unwrap();
         assert_eq!(processed, [1, 2]);
         assert_eq!(event.query_generation, 6);
-        assert!(event.warning.is_some());
+        assert!(event.coverage.warning.is_some());
+        assert_eq!(event.coverage.denied, 0);
         assert!(event.entries.is_empty());
     }
 
@@ -2221,13 +2282,13 @@ mod tests {
         let mut serial = Vec::new();
         let mut parallel = Vec::new();
         let stable_row = |order, row: Entry| (order, row.path, row.kind, row.metadata.size);
-        let expected_warning = scan_tree(&root, options, &requested, |order, row| {
+        let expected_coverage = scan_tree(&root, options, &requested, |order, row| {
             serial.push(stable_row(order, row))
         });
-        let actual_warning = walk_local_tree(&root, options, &requested, &pool, |order, row| {
+        let actual_coverage = walk_local_tree(&root, options, &requested, &pool, |order, row| {
             parallel.push(stable_row(order, row))
         });
-        assert_eq!(actual_warning, expected_warning);
+        assert_eq!(actual_coverage, expected_coverage);
         assert_eq!(parallel.len(), serial.len());
         for (actual, expected) in parallel.iter().zip(&serial) {
             assert_eq!(actual, expected);
@@ -2302,7 +2363,7 @@ mod tests {
             };
             let scan = rank_tree(&request, &plan, None, false, &mut reporter).unwrap();
             let pruned = perform(&request, |_| {}).unwrap();
-            assert!(pruned.warning.is_none());
+            assert!(!pruned.coverage.is_partial());
             assert_eq!(pruned.entries.len(), 1);
             assert_eq!(pruned.entries[0].path, program.join("Runner.exe"));
             assert_eq!(pruned.entries[0].path, scan.entries[0].path);
@@ -2359,7 +2420,7 @@ mod tests {
             "report",
             CachedRows {
                 entries: entries.clone(),
-                warning: None,
+                coverage: Coverage::default(),
                 metadata: Some(Arc::new(HashMap::from([(path, metadata)]))),
                 delta: None,
                 restored: false,

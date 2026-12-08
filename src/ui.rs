@@ -297,7 +297,7 @@ struct SearchCheckpoint {
     results: Arc<[Entry]>,
     previews: Arc<HashMap<PathBuf, search::Preview>>,
     skipped: usize,
-    warning: Option<String>,
+    coverage: search::Coverage,
     selected: HashSet<ItemId>,
     cursor: Option<usize>,
     anchor: Option<usize>,
@@ -313,7 +313,7 @@ impl SearchCheckpoint {
         self.results = Arc::from([]);
         self.previews = Arc::default();
         self.skipped = 0;
-        self.warning = None;
+        self.coverage = search::Coverage::default();
         self.selected.clear();
         self.cursor = None;
         self.anchor = None;
@@ -374,7 +374,7 @@ struct Tab {
     results: Arc<[Entry]>,
     search_previews: Arc<HashMap<PathBuf, search::Preview>>,
     search_skipped: usize,
-    search_warning: Option<String>,
+    search_coverage: search::Coverage,
     recursive: bool,
     selected: HashSet<ItemId>,
     cursor: Option<usize>,
@@ -413,7 +413,7 @@ impl Tab {
             results: Arc::from([]),
             search_previews: Arc::default(),
             search_skipped: 0,
-            search_warning: None,
+            search_coverage: search::Coverage::default(),
             recursive: false,
             selected: HashSet::new(),
             cursor: None,
@@ -504,7 +504,7 @@ impl Tab {
             results: self.results.clone(),
             previews: self.search_previews.clone(),
             skipped: self.search_skipped,
-            warning: self.search_warning.clone(),
+            coverage: self.search_coverage.clone(),
             selected: self.selected.clone(),
             cursor: self.cursor,
             anchor: self.anchor,
@@ -525,7 +525,7 @@ impl Tab {
         self.results = previous.results;
         self.search_previews = previous.previews;
         self.search_skipped = previous.skipped;
-        self.search_warning = previous.warning;
+        self.search_coverage = previous.coverage;
         self.selected = previous.selected;
         self.cursor = previous.cursor;
         self.anchor = previous.anchor;
@@ -544,7 +544,7 @@ impl Tab {
         self.results = self.ranked_results.clone();
         self.search_previews = Arc::default();
         self.search_skipped = 0;
-        self.search_warning = None;
+        self.search_coverage = search::Coverage::default();
         self.search_disk_preview = false;
     }
 
@@ -1526,7 +1526,7 @@ impl Explorer {
         tab.search_skipped = event.skipped;
         tab.search_viewport = viewport;
         tab.search_error = event.invalid_pattern;
-        tab.search_warning = event.warning;
+        tab.search_coverage = event.coverage;
         tab.search_disk_preview = disk_preview;
         let first_visible = (finished || !tab.results.is_empty())
             && !std::mem::replace(&mut tab.search_batch_seen, true);

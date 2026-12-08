@@ -17,6 +17,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
+use super::{Coverage, TreeReadIssues};
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
 
 mod checkpoint;
@@ -34,7 +35,7 @@ const DEBOUNCE: Duration = Duration::from_millis(75);
 pub(super) enum Read {
     Ready(
         Arc<[Entry]>,
-        Option<String>,
+        Coverage,
         Arc<MetadataOverrides>,
         Arc<RowDelta>,
         bool,
@@ -175,7 +176,7 @@ struct Snapshot {
     folder_deltas: Arc<HashMap<PathBuf, RowDelta>>,
     delta: Arc<RowDelta>,
     delta_memory: usize,
-    warning: Option<String>,
+    coverage: Coverage,
     memory: usize,
     file_identities: Option<Arc<checkpoint::FileIdentities>>,
     restored: bool,
@@ -551,7 +552,7 @@ fn read_scope(
             if let Some(snapshot) = &state.snapshot {
                 return Some(Read::Ready(
                     snapshot.rows.clone(),
-                    snapshot.warning.clone(),
+                    snapshot.coverage.clone(),
                     snapshot.metadata.clone(),
                     snapshot.delta.clone(),
                     snapshot.restored,
@@ -1031,7 +1032,7 @@ fn rebuild_scope(
         .map(|snapshot| Persist::Snapshot {
             key: scope.key.clone(),
             directories: snapshot.directories.clone(),
-            partial: snapshot.warning.is_some(),
+            partial: snapshot.coverage.is_partial(),
             checkpoint: resident.and_then(|(watch, journal)| {
                 Some((
                     checkpoint::Stamp::new(snapshot, watch, journal),
@@ -1182,7 +1183,7 @@ fn restore_catalogue(
             }
             snapshot.ranges = layout.ranges;
             snapshot.rows = layout.rows;
-            snapshot.warning = layout.warning;
+            snapshot.coverage = layout.coverage;
             coverage
                 .relisted
                 .fetch_add(dirty.dirs.len(), Ordering::Relaxed);
@@ -2072,7 +2073,7 @@ fn scan_with_coverage(
         folder_deltas: Arc::default(),
         delta: Arc::default(),
         delta_memory: 0,
-        warning: layout.warning,
+        coverage: layout.coverage,
         memory: progress.memory.into_inner(),
         file_identities,
         restored: !dirty.all && previous.is_some_and(|snapshot| snapshot.restored),
@@ -2082,7 +2083,7 @@ fn scan_with_coverage(
 struct DirectoryLayout {
     ranges: Arc<HashMap<PathBuf, Range<usize>>>,
     rows: Arc<[Entry]>,
-    warning: Option<String>,
+    coverage: Coverage,
 }
 
 fn directory_layout(
@@ -2097,7 +2098,12 @@ fn directory_layout(
     // Retain depth-first row order independently of directory I/O completion order.
     let mut ordered = Vec::with_capacity(progress.processed.load(Ordering::Relaxed));
     let mut ranges = HashMap::with_capacity(opened.len() + incomplete.len());
-    let mut first_error = incomplete.get(root);
+    let mut issues = TreeReadIssues::default();
+    let root_error = incomplete.get(root);
+    let root_unavailable = root_error.filter(|_| opened[root].is_empty());
+    if let Some(error) = root_error.filter(|_| root_unavailable.is_none()) {
+        issues.record_failure(error);
+    }
     let mut stack = vec![(root, opened[root].iter(), 0)];
     while let Some((path, folder, start)) = stack.last_mut() {
         let Some(entry) = folder.next() else {
@@ -2111,8 +2117,8 @@ fn directory_layout(
         ordered.push(entry);
         if can_descend(entry) {
             let error = incomplete.get(&entry.path);
-            if first_error.is_none() {
-                first_error = error;
+            if let Some(error) = error {
+                issues.record(error);
             }
             if let Some(child) = opened.get(&entry.path) {
                 stack.push((&entry.path, child.iter(), ordered.len()));
@@ -2146,12 +2152,10 @@ fn directory_layout(
     Ok(DirectoryLayout {
         rows: rows.into(),
         ranges: Arc::new(ranges),
-        warning: first_error.map(|error| {
-            format!(
-                "{} 件の範囲を検索できませんでした: {error}",
-                incomplete.len()
-            )
-        }),
+        coverage: root_unavailable.map_or_else(
+            || issues.finish(),
+            |error| Coverage::unavailable(root, error),
+        ),
     })
 }
 
@@ -2391,7 +2395,7 @@ fn read_listing(
         Err(error) => return Ok((Vec::new(), Some(error), None)),
     };
     let mut entries = Vec::new();
-    let mut first_error = None;
+    let mut first_error: Option<io::Error> = None;
     let mut ids = capture_ids.then(Vec::new);
     let mut memory = if capture_ids {
         identity_memory(path, 0)
@@ -2425,7 +2429,14 @@ fn read_listing(
             }
             Ok(_) => {}
             Err(error) => {
-                first_error.get_or_insert(error);
+                // A permission error in this folder must not hide a later
+                // read failure when the two are reported differently.
+                if first_error.as_ref().is_none_or(|first| {
+                    first.kind() == io::ErrorKind::PermissionDenied
+                        && error.kind() != io::ErrorKind::PermissionDenied
+                }) {
+                    first_error = Some(error);
+                }
             }
         }
     }
@@ -2755,6 +2766,62 @@ mod tests {
     }
 
     #[test]
+    fn directory_layout_separates_denied_children_from_read_failures() {
+        let root = PathBuf::from("scope");
+        let denied = root.join("denied");
+        let broken = root.join("broken");
+        let visible = root.join("visible.txt");
+        let opened = Directories::from([(
+            root.clone(),
+            Arc::from([
+                Entry::new(denied.clone(), "denied".into(), EntryKind::Directory),
+                Entry::new(broken.clone(), "broken".into(), EntryKind::Directory),
+                Entry::new(visible.clone(), "visible.txt".into(), EntryKind::File),
+            ]),
+        )]);
+        let progress = ScanProgress {
+            memory: AtomicUsize::new(0),
+            processed: &AtomicUsize::new(3),
+            should_stop: &|| false,
+            limit: &unbounded,
+        };
+        let mut incomplete =
+            HashMap::from([(denied, io::Error::from(io::ErrorKind::PermissionDenied))]);
+        let layout = directory_layout(&root, &opened, &incomplete, &progress).unwrap();
+        assert_eq!(layout.rows[2].path, visible);
+        assert_eq!(layout.coverage.denied, 1);
+        assert!(layout.coverage.warning.is_none());
+        assert!(layout.coverage.is_partial());
+
+        incomplete.insert(broken, io::Error::other("directory read failed"));
+        let layout = directory_layout(&root, &opened, &incomplete, &progress).unwrap();
+        assert_eq!(layout.coverage.denied, 1);
+        assert!(
+            layout
+                .coverage
+                .warning
+                .unwrap()
+                .contains("directory read failed")
+        );
+
+        let unreadable_root = Directories::from([(root.clone(), Arc::from([]))]);
+        let incomplete = HashMap::from([(
+            root.clone(),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        )]);
+        let layout = directory_layout(&root, &unreadable_root, &incomplete, &progress).unwrap();
+        assert!(layout.rows.is_empty());
+        assert_eq!(layout.coverage.denied, 0);
+        assert!(
+            layout
+                .coverage
+                .warning
+                .unwrap()
+                .contains("アクセス権がありません")
+        );
+    }
+
+    #[test]
     fn catalogue_reuses_only_verified_empty_denials() {
         let fixture = Fixture::new();
         let root = &fixture.0;
@@ -3080,13 +3147,13 @@ mod tests {
         let processed = AtomicUsize::new(1_000);
         let snapshot = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
         let mut depth_first = Vec::new();
-        let warning = super::super::scan_tree(
+        let coverage = super::super::scan_tree(
             &fixture.0,
             key.options(),
             &AtomicBool::new(false),
             |_, entry| depth_first.push(entry.path),
         );
-        assert_eq!(warning, Some(None));
+        assert_eq!(coverage, Some(Coverage::default()));
         assert!(
             snapshot
                 .rows
@@ -3373,18 +3440,39 @@ mod tests {
                 folder_deltas: Arc::default(),
                 delta: Arc::default(),
                 delta_memory: 0,
-                warning: None,
+                coverage: Coverage::default(),
                 memory: 0,
                 file_identities: None,
                 restored: false,
             });
         });
-        assert!(matches!(result, Some(Read::Ready(_, None, _, _, false))));
+        assert!(matches!(
+            result,
+            Some(Read::Ready(
+                _,
+                Coverage {
+                    denied: 0,
+                    warning: None
+                },
+                _,
+                _,
+                false
+            ))
+        ));
         assert!(matches!(
             read_scope(&scope, &cancelled, &mut |_| panic!(
                 "warm read reported progress"
             )),
-            Some(Read::Ready(_, None, _, _, false))
+            Some(Read::Ready(
+                _,
+                Coverage {
+                    denied: 0,
+                    warning: None
+                },
+                _,
+                _,
+                false
+            ))
         ));
     }
 

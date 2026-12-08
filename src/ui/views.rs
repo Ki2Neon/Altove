@@ -19,6 +19,7 @@ use crate::input::InputEvent;
 use crate::native_menu::MenuAction;
 use crate::prefs::{Appearance, Column, DisplayMode, GroupBy, Layout, ViewPrefs};
 use crate::presentation::{AssetTarget, Event, IconImage, ItemDetails, Preview, Request};
+use crate::search::Coverage;
 use crate::theme::{self, Role, color};
 
 use super::columns::{CELL_PADDING, HEADER_BORDER};
@@ -2432,6 +2433,32 @@ impl Explorer {
     }
 }
 
+fn search_status(results: usize, selected: usize, skipped: usize, coverage: &Coverage) -> String {
+    if results == 0
+        && skipped == 0
+        && coverage.denied == 0
+        && let Some(warning) = &coverage.warning
+    {
+        return warning.clone();
+    }
+    let mut status = if results == 100 {
+        format!("上位100件 · {selected} 件選択")
+    } else {
+        format!("{results} 件 · {selected} 件選択")
+    };
+    if skipped > 0 {
+        status.push_str(&format!(" · 未検索 {skipped} 件"));
+    }
+    if coverage.denied > 0 {
+        status.push_str(&format!(" · アクセス権で除外 {} 件", coverage.denied));
+    }
+    if let Some(warning) = &coverage.warning {
+        status.push_str(" · ");
+        status.push_str(warning);
+    }
+    status
+}
+
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::set_active(self.resolved_theme(window));
@@ -2513,20 +2540,15 @@ impl Render for Explorer {
             "検索中…".into()
         } else if let Some(error) = &tab.search_error {
             format!("正規表現が無効 · {error}")
-        } else if tab.search_skipped > 0 {
-            let partial = format!(
-                "{} 件 · 未検索 {} 件",
+        } else if tab.is_searching() {
+            search_status(
                 tab.results.len(),
-                tab.search_skipped
-            );
-            tab.search_warning.as_ref().map_or_else(
-                || partial.clone(),
-                |warning| format!("{partial} · {warning}"),
+                tab.selected.len(),
+                tab.search_skipped,
+                &tab.search_coverage,
             )
-        } else if let Some(warning) = tab.search_warning.as_ref().or(tab.warning.as_ref()) {
+        } else if let Some(warning) = &tab.warning {
             warning.clone()
-        } else if tab.is_searching() && tab.results.len() == 100 {
-            format!("上位100件 · {} 件選択", tab.selected.len())
         } else {
             format!(
                 "{} 件 · {} 件選択",
@@ -3348,11 +3370,62 @@ mod tests {
 
     use crate::prefs::{GroupBy, Layout, ViewPrefs};
     use crate::presentation::ShellRow;
+    use crate::search::Coverage;
     use unicode_segmentation::UnicodeSegmentation;
 
     use super::{
-        DisplayRow, FittedText, Items, Metrics, Projection, file_list, fit_caption, wheel_layout,
+        DisplayRow, FittedText, Items, Metrics, Projection, file_list, fit_caption, search_status,
+        wheel_layout,
     };
+
+    #[test]
+    fn search_status_with_denied_descendants_keeps_zero_and_nonzero_result_counts() {
+        let coverage = Coverage {
+            denied: 48,
+            warning: None,
+        };
+        assert_eq!(
+            search_status(0, 0, 0, &coverage),
+            "0 件 · 0 件選択 · アクセス権で除外 48 件"
+        );
+        assert_eq!(
+            search_status(8, 1, 0, &coverage),
+            "8 件 · 1 件選択 · アクセス権で除外 48 件"
+        );
+        assert_eq!(
+            search_status(0, 0, 0, &Coverage::default()),
+            "0 件 · 0 件選択"
+        );
+    }
+
+    #[test]
+    fn search_status_keeps_root_errors_and_combines_partial_warning_counts() {
+        let warning = "検索範囲を開けません";
+        assert_eq!(
+            search_status(
+                0,
+                0,
+                0,
+                &Coverage {
+                    denied: 0,
+                    warning: Some(warning.into())
+                }
+            ),
+            warning,
+        );
+        assert_eq!(
+            search_status(
+                100,
+                2,
+                3,
+                &Coverage {
+                    denied: 4,
+                    warning: Some("入出力エラー".into())
+                }
+            ),
+            "上位100件 · 2 件選択 · 未検索 3 件 · アクセス権で除外 4 件 · 入出力エラー",
+        );
+    }
 
     #[test]
     fn icon_captions_keep_graphemes_and_fit_the_last_line() {
