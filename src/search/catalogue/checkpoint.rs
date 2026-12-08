@@ -19,7 +19,7 @@ use super::{
 use crate::search::{disk_index, journal, local_directory::ChildPaths, resident_watch};
 
 mod layout;
-use layout::{LayoutBuilder, RecordOrder, Run};
+use layout::{LayoutBuilder, RecordOrder, Run, Runs};
 
 const LEGACY_VERSION: u8 = 2;
 const COMPACT_VERSION: u8 = 3;
@@ -103,7 +103,13 @@ fn records<'a>(
     ids: &'a FileIdentities,
     ranges: &'a HashMap<PathBuf, Range<usize>>,
 ) -> impl Iterator<Item = Vec<u8>> + 'a {
-    let entries = dirs.iter().flat_map(move |(path, rows)| {
+    let mut directories: Vec<_> = dirs
+        .iter()
+        .map(|(path, rows)| (ranges[path].start, path, rows))
+        .collect();
+    // A fresh checkpoint puts nearby DFS positions in nearby bundles.
+    directories.sort_unstable_by_key(|&(start, _, _)| start);
+    let entries = directories.into_iter().flat_map(move |(_, path, rows)| {
         let file_ids = &ids.files[path];
         let range = &ranges[path];
         let mut position = range.start;
@@ -337,11 +343,51 @@ fn from_epoch(duration: Duration, before_epoch: bool) -> Option<SystemTime> {
     }
 }
 
+enum PageSlice<T> {
+    Shared(Arc<[T]>),
+    NeedsJoin(Vec<T>),
+}
+
+impl<T> PageSlice<T> {
+    fn new(items: Vec<T>, complete: bool) -> Self {
+        if complete {
+            Self::Shared(items.into())
+        } else {
+            Self::NeedsJoin(items)
+        }
+    }
+
+    fn into_arc(self) -> Arc<[T]> {
+        match self {
+            Self::Shared(items) => items,
+            Self::NeedsJoin(items) => items.into(),
+        }
+    }
+
+    fn into_vec(self) -> Option<Vec<T>> {
+        match self {
+            Self::Shared(_) => None,
+            Self::NeedsJoin(items) => Some(items),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for PageSlice<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(items) => items,
+            Self::NeedsJoin(items) => items,
+        }
+    }
+}
+
 struct Page {
     path: PathBuf,
     start: usize,
-    rows: Vec<Entry>,
-    ids: Vec<u64>,
+    rows: PageSlice<Entry>,
+    ids: PageSlice<u64>,
     denied: Option<i32>,
     order: Option<RecordOrder>,
 }
@@ -452,11 +498,14 @@ fn parse_page<const COMPACT: bool, const LAYOUT: bool>(
         memory += super::directory_range_memory(&path) + path.as_os_str().len();
     }
     progress.record(memory, count).ok()?;
+    // Continuations always start on a full page boundary. Short ordinary
+    // records already hold the complete listing and can leave the decoder shared.
+    let complete = code == 0 && start == 0 && count < PAGE_ROWS;
     Some(Page {
         path,
         start,
-        rows,
-        ids,
+        rows: PageSlice::new(rows, complete),
+        ids: PageSlice::new(ids, complete),
         denied: (code != 0).then_some(code),
         order,
     })
@@ -485,7 +534,7 @@ fn parse_order(
     if run_count > count {
         return None;
     }
-    let mut runs = Vec::with_capacity(run_count);
+    let mut runs = Runs::with_capacity(run_count);
     let mut previous_end = None;
     let mut row_count = 0;
     for _ in 0..run_count {
@@ -545,6 +594,7 @@ pub(super) fn restore(
         limit,
     };
     let pool = super::directory_pool();
+    let decoding = super::catalogue_timing();
     let pages = match stamp.version {
         VERSION => pages.decode(
             |bytes| parse_bundle::<true, true>(root, bytes, stamp.rows, &progress),
@@ -560,7 +610,26 @@ pub(super) fn restore(
         )?,
         _ => return Ok(None),
     };
-    Ok(pages.and_then(|pages| assemble(root, stamp, pages, progress)))
+    let Some(pages) = pages else {
+        return Ok(None);
+    };
+    if let Some(started) = decoding {
+        eprintln!(
+            "altove_perf search_checkpoint_pages {:.3} {}",
+            super::elapsed_ms(started),
+            pages.len(),
+        );
+    }
+    let assembly = super::catalogue_timing();
+    let snapshot = assemble(root, stamp, pages, progress);
+    if let Some(started) = assembly.filter(|_| snapshot.is_some()) {
+        eprintln!(
+            "altove_perf search_checkpoint_assemble {:.3} {}",
+            super::elapsed_ms(started),
+            stamp.directories,
+        );
+    }
+    Ok(snapshot)
 }
 
 fn assemble(
@@ -574,61 +643,131 @@ fn assemble(
     }
     let count = pages.iter().map(Vec::len).sum();
     let capacity = stamp.directories.min(count);
-    let mut directories = HashMap::with_capacity(capacity);
-    let mut files = HashMap::with_capacity(capacity);
-    let mut denied = HashMap::new();
+    let pool = (capacity >= crate::search::PARALLEL_THRESHOLD)
+        .then(super::directory_pool)
+        .flatten()
+        .filter(|_| {
+            // Parallel assembly keeps the original paths until the maps are built.
+            let staging = pages.iter().flatten().fold(
+                count.saturating_mul(size_of::<RestoredFolder>()),
+                |bytes, page| bytes.saturating_add(page.path.as_os_str().len()),
+            );
+            let memory = progress
+                .memory
+                .load(Ordering::Relaxed)
+                .saturating_add(staging);
+            progress.check_memory(memory).is_ok()
+        });
+    let mut pages = pages.into_iter().flatten().peekable();
+    let folders = std::iter::from_fn(|| {
+        let page = pages.next()?;
+        Some(
+            progress
+                .check()
+                .ok()
+                .and_then(|()| read_folder(page, &mut pages)),
+        )
+    });
     let mut layout = if stamp.version == VERSION {
         Some(LayoutBuilder::new(stamp.rows, capacity)?)
     } else {
         None
     };
-    let mut pages = pages.into_iter().flatten().peekable();
-    while let Some(Page {
-        path,
-        start,
-        mut rows,
-        mut ids,
-        denied: error,
-        mut order,
-    }) = pages.next()
-    {
-        progress.check().ok()?;
-        if start != 0 || directories.contains_key(&path) || denied.contains_key(&path) {
+    let (directories, files, denied) = if let Some(pool) = pool {
+        let mut staged = Vec::new();
+        staged.try_reserve_exact(count).ok()?;
+        for folder in folders {
+            staged.push(folder?);
+        }
+        let folders = staged;
+        let (entries, (files, loaded_order)) = pool.install(|| {
+            rayon::join(
+                || {
+                    let mut directories = HashMap::with_capacity(capacity);
+                    let mut denied = HashMap::new();
+                    for (index, folder) in folders.iter().enumerate() {
+                        if index.is_multiple_of(1_024) {
+                            progress.check().ok()?;
+                        }
+                        match &folder.data {
+                            FolderData::Listed { rows, .. } => {
+                                directories.insert(folder.path.clone(), rows.clone());
+                            }
+                            FolderData::Denied(error) => {
+                                denied.insert(folder.path.clone(), *error);
+                            }
+                        }
+                    }
+                    Some((directories, denied))
+                },
+                || {
+                    rayon::join(
+                        || {
+                            let mut files = HashMap::with_capacity(capacity);
+                            for (index, folder) in folders.iter().enumerate() {
+                                if index.is_multiple_of(1_024) {
+                                    progress.check().ok()?;
+                                }
+                                if let FolderData::Listed { ids, .. } = &folder.data {
+                                    files.insert(folder.path.clone(), ids.clone());
+                                }
+                            }
+                            Some(files)
+                        },
+                        || {
+                            let mut layout = layout.take();
+                            if let Some(builder) = &mut layout {
+                                for (index, folder) in folders.iter().enumerate() {
+                                    if index.is_multiple_of(1_024) {
+                                        progress.check().ok()?;
+                                    }
+                                    folder.add_order(builder)?;
+                                }
+                            }
+                            Some(layout)
+                        },
+                    )
+                },
+            )
+        });
+        let (directories, denied) = entries?;
+        layout = loaded_order?;
+        if directories.len().checked_add(denied.len())? != folders.len()
+            || denied.keys().any(|path| directories.contains_key(path))
+        {
             return None;
         }
-        if let Some(error) = error {
+        (directories, files?, denied)
+    } else {
+        let mut directories = HashMap::with_capacity(capacity);
+        let mut files = HashMap::with_capacity(capacity);
+        let mut denied = HashMap::new();
+        for folder in folders {
+            let folder = folder?;
             if let Some(layout) = &mut layout {
-                layout.add_denied(&path, order?)?;
+                folder.add_order(layout)?;
             }
-            denied.insert(path, error);
-            continue;
-        }
-        // The writer emits all continuation pages of a directory consecutively.
-        while let Some(page) = pages.next_if(|page| page.start != 0) {
-            if page.path != path
-                || page.rows.is_empty()
-                || !page.start.is_multiple_of(PAGE_ROWS)
-                || rows.len() != page.start
-            {
-                return None;
-            }
-            match (&mut order, page.order) {
-                (Some(order), Some(RecordOrder { range: None, runs })) => {
-                    append_runs(&mut order.runs, runs)?;
+            match folder.data {
+                FolderData::Listed { rows, ids } => {
+                    if denied.contains_key(&folder.path)
+                        || files.insert(folder.path.clone(), ids).is_some()
+                    {
+                        return None;
+                    }
+                    directories.insert(folder.path, rows);
                 }
-                (None, None) => {}
-                _ => return None,
+                FolderData::Denied(error) => {
+                    if directories.contains_key(&folder.path)
+                        || denied.insert(folder.path, error).is_some()
+                    {
+                        return None;
+                    }
+                }
             }
-            rows.extend(page.rows);
-            ids.extend(page.ids);
         }
-        let rows: Arc<[Entry]> = rows.into();
-        if let Some(layout) = &mut layout {
-            layout.add_directory(&path, &rows, order?)?;
-        }
-        files.insert(path.clone(), ids.into());
-        directories.insert(path, rows);
-    }
+        (directories, files, denied)
+    };
+    progress.check().ok()?;
     if directories.len() != stamp.directories || !directories.contains_key(root) {
         return None;
     }
@@ -654,7 +793,78 @@ fn assemble(
     })
 }
 
-fn append_runs(base: &mut Vec<Run>, next: Vec<Run>) -> Option<()> {
+struct RestoredFolder {
+    path: PathBuf,
+    data: FolderData,
+    order: Option<RecordOrder>,
+}
+
+enum FolderData {
+    Listed { rows: Arc<[Entry]>, ids: Arc<[u64]> },
+    Denied(i32),
+}
+
+impl RestoredFolder {
+    fn add_order(&self, layout: &mut LayoutBuilder) -> Option<()> {
+        let order = self.order.as_ref()?;
+        match &self.data {
+            FolderData::Listed { rows, .. } => layout.add_directory(&self.path, rows, order),
+            FolderData::Denied(_) => layout.add_denied(&self.path, order),
+        }
+    }
+}
+
+fn read_folder(
+    Page {
+        path,
+        start,
+        rows,
+        ids,
+        denied,
+        mut order,
+    }: Page,
+    pages: &mut std::iter::Peekable<impl Iterator<Item = Page>>,
+) -> Option<RestoredFolder> {
+    if start != 0 {
+        return None;
+    }
+    let data = if let Some(error) = denied {
+        FolderData::Denied(error)
+    } else if pages.peek().is_some_and(|page| page.start != 0) {
+        let mut rows = rows.into_vec()?;
+        let mut ids = ids.into_vec()?;
+        while let Some(page) = pages.next_if(|page| page.start != 0) {
+            if page.path != path
+                || page.rows.is_empty()
+                || !page.start.is_multiple_of(PAGE_ROWS)
+                || rows.len() != page.start
+            {
+                return None;
+            }
+            match (&mut order, page.order) {
+                (Some(order), Some(RecordOrder { range: None, runs })) => {
+                    append_runs(&mut order.runs, runs)?;
+                }
+                (None, None) => {}
+                _ => return None,
+            }
+            rows.extend(page.rows.into_vec()?);
+            ids.extend(page.ids.into_vec()?);
+        }
+        FolderData::Listed {
+            rows: rows.into(),
+            ids: ids.into(),
+        }
+    } else {
+        FolderData::Listed {
+            rows: rows.into_arc(),
+            ids: ids.into_arc(),
+        }
+    };
+    Some(RestoredFolder { path, data, order })
+}
+
+fn append_runs(base: &mut Runs, next: Runs) -> Option<()> {
     for run in next {
         if let Some(last) = base.last_mut() {
             let end = last.first.checked_add(u32::from(last.len))?;
@@ -676,6 +886,70 @@ fn append_runs(base: &mut Vec<Run>, next: Vec<Run>) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_checkpoint_maps_preserve_rows_and_reject_duplicate_directories() {
+        let root = Path::new("root");
+        let count = crate::search::PARALLEL_THRESHOLD;
+        let mut directories = HashMap::new();
+        let mut files = HashMap::new();
+        let mut ranges = HashMap::new();
+        let mut entries = Vec::with_capacity(count);
+        for row in 0..count {
+            let name = format!("child-{row:04}");
+            let path = root.join(&name);
+            entries.push(Entry::new(path.clone(), name.into(), EntryKind::Directory));
+            directories.insert(path.clone(), Arc::from([]));
+            files.insert(path.clone(), Arc::from([]));
+            ranges.insert(path, row + 1..row + 1);
+        }
+        let entries: Arc<[Entry]> = entries.into();
+        directories.insert(root.to_path_buf(), entries.clone());
+        files.insert(
+            root.to_path_buf(),
+            (1..=count as u64).collect::<Vec<_>>().into(),
+        );
+        ranges.insert(root.to_path_buf(), 0..count);
+        let ids = FileIdentities {
+            files,
+            denied: HashMap::new(),
+        };
+        let stamp = Stamp {
+            watch: serde_json::from_value(serde_json::json!({"watch": vec![0; 16], "sequence": 0}))
+                .unwrap(),
+            journal: None,
+            version: VERSION,
+            directories: count + 1,
+            rows: count,
+            memory: usize::MAX,
+        };
+
+        let restore = |duplicate| {
+            let processed = AtomicUsize::new(0);
+            let progress = ScanProgress {
+                memory: AtomicUsize::new(0),
+                processed: &processed,
+                should_stop: &|| false,
+                limit: &|| usize::MAX,
+            };
+            let mut decoded = pages(root, &directories, &ids, &ranges)
+                .map(|bytes| parse_bundle::<true, true>(root, &bytes, count, &progress).unwrap())
+                .collect::<Vec<_>>();
+            if duplicate {
+                let mut records = decoded.iter_mut().flatten().rev();
+                let last = records.next().unwrap();
+                last.path.clone_from(&records.next().unwrap().path);
+            }
+            assemble(root, &stamp, decoded, progress)
+        };
+
+        let snapshot = restore(false).unwrap();
+        assert_eq!(snapshot.directories.len(), directories.len());
+        assert_eq!(snapshot.ranges.as_ref(), &ranges);
+        assert_eq!(snapshot.file_identities.unwrap().files, ids.files);
+        assert!(snapshot.rows.iter().eq(entries.iter()));
+        assert!(restore(true).is_none());
+    }
 
     #[test]
     fn checkpoint_keeps_same_file_id_under_distinct_names_in_native_order() {
@@ -712,8 +986,9 @@ mod tests {
             limit: &|| usize::MAX,
         };
         let restored = parse_page::<true, true>(root, &bytes, 2, &progress).unwrap();
-        assert_eq!(restored.rows, rows.as_ref());
-        assert_eq!(restored.ids, [42, 42]);
+        assert!(matches!(&restored.rows, PageSlice::Shared(_)));
+        assert_eq!(&*restored.rows, rows.as_ref());
+        assert_eq!(&*restored.ids, &[42, 42]);
         let order = restored.order.unwrap();
         assert_eq!(order.range, Some(0..2));
         assert_eq!(order.runs.len(), 1);
@@ -726,8 +1001,8 @@ mod tests {
             2 * size_of::<u32>() + size_of::<u16>() + size_of::<u32>() + size_of::<u16>();
         let v3 = &bytes[..bytes.len() - layout_bytes];
         let legacy = parse_page::<true, false>(root, v3, 2, &progress).unwrap();
-        assert_eq!(legacy.rows, rows.as_ref());
-        assert_eq!(legacy.ids, [42, 42]);
+        assert_eq!(&*legacy.rows, rows.as_ref());
+        assert_eq!(&*legacy.ids, &[42, 42]);
         assert!(legacy.order.is_none());
         let mut unexpected = bytes;
         unexpected.push(0);
@@ -757,7 +1032,7 @@ mod tests {
             limit: &|| usize::MAX,
         };
         let restored = parse_page::<false, false>(root, &bytes, 1, &progress).unwrap();
-        assert_eq!(restored.ids, [42]);
+        assert_eq!(&*restored.ids, &[42]);
         assert_eq!(restored.rows[0].path, root.join(name));
         assert_eq!(restored.rows[0].metadata.size, Some(123));
         assert_eq!(restored.rows[0].metadata.created, None);
@@ -845,7 +1120,11 @@ mod tests {
         };
         let decoding = progress();
         let pages = records(root, &directories, &file_identities, &ranges)
-            .map(|record| vec![parse_page::<true, true>(root, &record, total, &decoding).unwrap()])
+            .map(|record| {
+                let page = parse_page::<true, true>(root, &record, total, &decoding).unwrap();
+                assert!(matches!(&page.rows, PageSlice::NeedsJoin(_)));
+                vec![page]
+            })
             .collect();
         let restored = assemble(root, &stamp, pages, decoding).unwrap();
         assert!(!restored.can_save_listings());

@@ -1,3 +1,4 @@
+use smallvec::SmallVec;
 use std::{
     collections::HashMap,
     ops::Range,
@@ -15,8 +16,10 @@ pub(super) struct Run {
 
 pub(super) struct RecordOrder {
     pub(super) range: Option<Range<usize>>,
-    pub(super) runs: Vec<Run>,
+    pub(super) runs: Runs,
 }
+
+pub(super) type Runs = SmallVec<[Run; 2]>;
 
 const UNASSIGNED: u32 = u32::MAX;
 
@@ -55,9 +58,9 @@ impl LayoutBuilder {
         &mut self,
         path: &Path,
         entries: &Arc<[Entry]>,
-        order: RecordOrder,
+        order: &RecordOrder,
     ) -> Option<()> {
-        let range = order.range?;
+        let range = order.range.clone()?;
         if range.is_empty() != entries.is_empty()
             || order.runs.first().map(|run| run.first as usize)
                 != (!entries.is_empty()).then_some(range.start)
@@ -70,7 +73,7 @@ impl LayoutBuilder {
         let row_count = u32::try_from(entries.len()).ok()?;
         let mut local = 0_u32;
         let mut previous_end = range.start;
-        for run in order.runs {
+        for run in &order.runs {
             let first = run.first as usize;
             let end = first.checked_add(usize::from(run.len))?;
             let local_end = local.checked_add(u32::from(run.len))?;
@@ -98,8 +101,8 @@ impl LayoutBuilder {
         Some(())
     }
 
-    pub(super) fn add_denied(&mut self, path: &Path, order: RecordOrder) -> Option<()> {
-        let range = order.range?;
+    pub(super) fn add_denied(&mut self, path: &Path, order: &RecordOrder) -> Option<()> {
+        let range = order.range.clone()?;
         if !range.is_empty() || !order.runs.is_empty() {
             return None;
         }
@@ -165,12 +168,12 @@ mod tests {
 
         let mut builder = LayoutBuilder::new(5, 2).unwrap();
         builder
-            .add_directory(&child, &child_rows, order(1..3, &[(1, 2)]))
+            .add_directory(&child, &child_rows, &order(1..3, &[(1, 2)]))
             .unwrap();
         builder
-            .add_directory(root, &parent_rows, order(0..5, &[(0, 1), (3, 2)]))
+            .add_directory(root, &parent_rows, &order(0..5, &[(0, 1), (3, 2)]))
             .unwrap();
-        builder.add_denied(&denied, order(5..5, &[])).unwrap();
+        builder.add_denied(&denied, &order(5..5, &[])).unwrap();
         let layout = builder.finish(root, 1).unwrap();
         assert_eq!(layout.coverage.denied, 1);
         assert_eq!(layout.ranges[&child], 1..3);
@@ -185,17 +188,17 @@ mod tests {
 
         let mut duplicate = LayoutBuilder::new(5, 2).unwrap();
         duplicate
-            .add_directory(&child, &child_rows, order(1..3, &[(1, 2)]))
+            .add_directory(&child, &child_rows, &order(1..3, &[(1, 2)]))
             .unwrap();
         assert!(
             duplicate
-                .add_directory(root, &parent_rows, order(0..5, &[(0, 2), (3, 1)]))
+                .add_directory(root, &parent_rows, &order(0..5, &[(0, 2), (3, 1)]))
                 .is_none()
         );
 
         let mut missing = LayoutBuilder::new(5, 2).unwrap();
         missing
-            .add_directory(root, &parent_rows, order(0..5, &[(0, 1), (3, 2)]))
+            .add_directory(root, &parent_rows, &order(0..5, &[(0, 1), (3, 2)]))
             .unwrap();
         assert!(missing.finish(root, 0).is_none());
     }
