@@ -11,6 +11,7 @@ mod marquee;
 mod model;
 mod navigation;
 mod scrolling;
+mod search_panel;
 mod tab_drop;
 mod views;
 mod window_chrome;
@@ -279,10 +280,14 @@ struct Pending {
 struct SearchCheckpoint {
     query: String,
     options: search::Options,
+    spec: search::Spec,
     recursive: bool,
     order: Option<(Column, bool)>,
     ranked_results: Arc<[Entry]>,
     results: Arc<[Entry]>,
+    previews: Arc<HashMap<PathBuf, search::Preview>>,
+    skipped: usize,
+    warning: Option<String>,
     selected: HashSet<ItemId>,
     cursor: Option<usize>,
     anchor: Option<usize>,
@@ -290,6 +295,20 @@ struct SearchCheckpoint {
     horizontal: Point<Pixels>,
     viewport: Option<SearchViewport>,
     error: Option<String>,
+}
+
+impl SearchCheckpoint {
+    fn invalidate_results(&mut self) {
+        self.ranked_results = Arc::from([]);
+        self.results = Arc::from([]);
+        self.previews = Arc::default();
+        self.skipped = 0;
+        self.warning = None;
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
+        self.viewport = None;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,13 +350,18 @@ struct Tab {
     virtual_entries: Arc<[ShellRow]>,
     query: String,
     search_options: search::Options,
+    search_spec: search::Spec,
     search_error: Option<String>,
     search_viewport: Option<SearchViewport>,
     query_generation: u64,
     search_run: Option<loading::Work>,
+    search_batch_seen: bool,
     search_order: Option<(Column, bool)>,
     ranked_results: Arc<[Entry]>,
     results: Arc<[Entry]>,
+    search_previews: Arc<HashMap<PathBuf, search::Preview>>,
+    search_skipped: usize,
+    search_warning: Option<String>,
     recursive: bool,
     selected: HashSet<ItemId>,
     cursor: Option<usize>,
@@ -362,13 +386,18 @@ impl Tab {
             virtual_entries: Arc::from([]),
             query: String::new(),
             search_options: search::Options::default(),
+            search_spec: search::Spec::default(),
             search_error: None,
             search_viewport: None,
             query_generation: 0,
             search_run: None,
+            search_batch_seen: false,
             search_order: None,
             ranked_results: Arc::from([]),
             results: Arc::from([]),
+            search_previews: Arc::default(),
+            search_skipped: 0,
+            search_warning: None,
             recursive: false,
             selected: HashSet::new(),
             cursor: None,
@@ -438,16 +467,22 @@ impl Tab {
 
     fn is_searching(&self) -> bool {
         !self.search_options.pattern(&self.query).is_empty()
+            || self.search_spec.target != search::Target::Content
+                && !self.search_spec.filter.is_empty()
     }
 
     fn search_checkpoint(&self) -> Option<SearchCheckpoint> {
         (self.path().is_some() && self.is_searching()).then(|| SearchCheckpoint {
             query: self.query.clone(),
             options: self.search_options,
+            spec: self.search_spec.clone(),
             recursive: self.recursive,
             order: self.search_order,
             ranked_results: self.ranked_results.clone(),
             results: self.results.clone(),
+            previews: self.search_previews.clone(),
+            skipped: self.search_skipped,
+            warning: self.search_warning.clone(),
             selected: self.selected.clone(),
             cursor: self.cursor,
             anchor: self.anchor,
@@ -461,10 +496,14 @@ impl Tab {
     fn restore_search(&mut self, previous: SearchCheckpoint) {
         self.query = previous.query;
         self.search_options = previous.options;
+        self.search_spec = previous.spec;
         self.recursive = previous.recursive;
         self.search_order = previous.order;
         self.ranked_results = previous.ranked_results;
         self.results = previous.results;
+        self.search_previews = previous.previews;
+        self.search_skipped = previous.skipped;
+        self.search_warning = previous.warning;
         self.selected = previous.selected;
         self.cursor = previous.cursor;
         self.anchor = previous.anchor;
@@ -481,6 +520,9 @@ impl Tab {
     fn clear_search_results(&mut self) {
         self.ranked_results = Arc::from([]);
         self.results = self.ranked_results.clone();
+        self.search_previews = Arc::default();
+        self.search_skipped = 0;
+        self.search_warning = None;
     }
 
     fn replace_search_results(&mut self, ranked: Arc<[Entry]>) {
@@ -633,6 +675,7 @@ pub struct Explorer {
     address: Entity<Input>,
     completion: address::Completion,
     query: Entity<Input>,
+    search_panel: search_panel::SearchPanel,
     name: Entity<Input>,
     editor: Option<NameEdit>,
     list_focus: FocusHandle,
@@ -684,7 +727,8 @@ impl Explorer {
         let (presentation, presentation_events) = presentation::start();
         let (native, native_events) = native_menu::start();
         let address = cx.new(|cx| Input::new("フォルダーのパス", cx).with_composition_events());
-        let query = cx.new(|cx| Input::new("フォルダー内を検索", cx));
+        let query = cx.new(|cx| Input::new("検索", cx));
+        let search_panel = search_panel::SearchPanel::new(window, cx);
         let name = cx.new(|cx| Input::new("名前", cx));
         let settings_panel = SettingsPanel::new(window, cx);
         let explorer_migration = explorer_migration::Migration::new(cx);
@@ -756,6 +800,7 @@ impl Explorer {
             address,
             completion: address::Completion::default(),
             query,
+            search_panel,
             name,
             editor: None,
             list_focus: cx.focus_handle(),
@@ -934,6 +979,7 @@ impl Explorer {
         if index == self.active {
             self.dismiss_menu();
             self.popup = None;
+            self.search_panel.open = false;
             self.completion.invalidate();
             if !matches!(navigation, Navigation::Refresh)
                 || self.tabs[index].location.as_ref() != Some(&location)
@@ -1233,6 +1279,7 @@ impl Explorer {
             tab.horizontal_scroll = ScrollHandle::default();
             tab.scroll_wheel = scrolling::WheelState::default();
             tab.query.clear();
+            tab.search_spec.filter = search::Filter::default();
             tab.search_order = None;
             tab.clear_search_results();
             tab.search_error = None;
@@ -1337,53 +1384,46 @@ impl Explorer {
     }
 
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
-        let options = self.current().path().map(|path| self.listing_options(path));
+        let listing_options = self.current().path().map(|path| self.listing_options(path));
+        let cache_content = self.settings.0.0.borrow().cache_search_content;
         let tab = &mut self.tabs[self.active];
         tab.query_generation += 1;
         tab.search_run = None;
+        tab.search_batch_seen = false;
         if tab.pending.is_none()
             && tab.is_searching()
             && let Some(path) = tab.path()
+            && let Some(listing_options) = listing_options
         {
             let root = path.to_path_buf();
-            if tab.recursive
-                && let Some(options) = options
-            {
-                tab.search_run = Some(loading::Work::new(
-                    loading::Kind::Search,
-                    Instant::now(),
-                    None,
-                ));
-                self.search.request_recursive_filtered(
-                    tab.key(),
-                    tab.query_generation,
-                    tab.query.clone(),
-                    tab.search_options,
-                    root,
-                    options,
-                );
-            } else {
-                tab.search_run = Some(loading::Work::new(
-                    loading::Kind::Search,
-                    Instant::now(),
-                    Some(tab.entries.len()),
-                ));
-                self.search.request(
-                    tab.key(),
-                    tab.query_generation,
-                    tab.query.clone(),
-                    tab.search_options,
-                    tab.entries.clone(),
-                );
-            }
+            let total = (!tab.recursive).then_some(tab.entries.len());
+            tab.search_run = Some(loading::Work::new(
+                loading::Kind::Search,
+                Instant::now(),
+                total,
+            ));
+            self.search.request_with_spec(
+                tab.key(),
+                tab.query_generation,
+                tab.query.clone(),
+                tab.search_options,
+                search::Spec {
+                    cache_content,
+                    ..tab.search_spec.clone()
+                },
+                root,
+                tab.recursive,
+                tab.entries.clone(),
+                listing_options,
+            );
         } else {
             self.search.cancel(tab.id);
         }
         cx.notify();
     }
 
-    fn search_event(&mut self, event: search::Event, _: &mut Window, cx: &mut Context<Self>) {
-        let event = match event {
+    fn search_event(&mut self, event: search::Event, window: &mut Window, cx: &mut Context<Self>) {
+        let (event, finished) = match event {
             search::Event::Progress {
                 key,
                 query_generation,
@@ -1399,7 +1439,12 @@ impl Explorer {
                 }
                 return;
             }
-            search::Event::Finished(event) => event,
+            search::Event::ScopeChanged(root) => {
+                self.search_scope_changed(&root, cx);
+                return;
+            }
+            search::Event::Batch(event) => (event, false),
+            search::Event::Finished(event) => (event, true),
         };
         let Some(index) = self.find_tab(event.key.view) else {
             return;
@@ -1407,6 +1452,14 @@ impl Explorer {
         if !self.tabs[index].accepts_search(event.key, event.query_generation) {
             return;
         }
+        // A restored or selected row might not be included in a provisional batch.
+        if !finished
+            && (!self.tabs[index].selected.is_empty() || self.tabs[index].search_viewport.is_some())
+        {
+            return;
+        }
+        let key = event.key;
+        let generation = event.query_generation;
         let viewport = self.tabs[index].search_viewport.clone().or_else(|| {
             (index == self.active)
                 .then(|| self.search_viewport())
@@ -1414,25 +1467,89 @@ impl Explorer {
         });
         let tab = &mut self.tabs[index];
         tab.replace_search_results(event.entries);
+        tab.search_previews = Arc::new(event.previews);
+        tab.search_skipped = event.skipped;
         tab.search_viewport = viewport;
         tab.search_error = event.invalid_pattern;
-        if event.warning.is_some() {
-            tab.warning = event.warning;
-        }
-        if let Some(run) = tab.search_run.take()
-            && self.perf
+        tab.search_warning = event.warning;
+        let first_visible = (finished || !tab.results.is_empty())
+            && !std::mem::replace(&mut tab.search_batch_seen, true);
+        let run = if finished {
+            tab.search_run.take()
+        } else {
+            tab.search_run
+        };
+        if self.perf
+            && let Some(run) = run
         {
-            let event = if tab.search_error.is_some() {
-                "search_invalid_pattern"
-            } else {
-                "search_results"
-            };
-            perf_sample(event, run.started, tab.results.len());
+            if finished {
+                let event = if tab.search_error.is_some() {
+                    "search_invalid_pattern"
+                } else {
+                    "search_results"
+                };
+                perf_sample(event, run.started, tab.results.len());
+            } else if first_visible {
+                perf_sample("search_first_batch", run.started, tab.results.len());
+            }
+            if index == self.active && tab.search_error.is_none() && (first_visible || finished) {
+                window.on_next_frame(move |window, cx| {
+                    let Some(explorer) = window.root::<Explorer>().flatten() else {
+                        return;
+                    };
+                    let tab = explorer.read(cx).current();
+                    if !tab.accepts_search(key, generation) || tab.search_error.is_some() {
+                        return;
+                    }
+                    if first_visible {
+                        perf_sample("search_first_frame", run.started, tab.results.len());
+                    }
+                    if finished {
+                        perf_sample("search_final_frame", run.started, tab.results.len());
+                    }
+                });
+            }
         }
         if index == self.active {
             self.reset_selection_panes(cx);
         }
         cx.notify();
+    }
+
+    fn search_scope_changed(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let overlaps = |path: &Path| path.starts_with(root) || root.starts_with(path);
+        let mut restart = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            for history in &mut tab.history {
+                if history.location.path().is_some_and(overlaps)
+                    && let Some(previous) = &mut history.search
+                    && previous.recursive
+                {
+                    previous.invalidate_results();
+                }
+            }
+            if tab.recursive && tab.is_searching() && tab.path().is_some_and(overlaps) {
+                if let Some(previous) = tab
+                    .pending
+                    .as_mut()
+                    .and_then(|pending| pending.search_departure.as_mut())
+                {
+                    previous.invalidate_results();
+                }
+                if index == self.active && tab.pending.is_none() {
+                    restart = true;
+                } else {
+                    tab.query_generation += 1;
+                    tab.search_run = None;
+                    tab.clear_search_results();
+                    tab.clear_selection();
+                    tab.search_viewport = None;
+                }
+            }
+        }
+        if restart {
+            self.restart_search(cx);
+        }
     }
 
     fn presentation_event(
@@ -1823,6 +1940,7 @@ impl Explorer {
             InputEvent::Revert => {
                 let tab = self.current_mut();
                 tab.query.clear();
+                tab.search_spec.filter = search::Filter::default();
                 tab.search_order = None;
                 tab.clear_search_results();
                 tab.search_error = None;
@@ -1905,6 +2023,7 @@ impl Explorer {
             self.current().scroll_wheel.cancel_animation();
             self.dismiss_menu();
             self.popup = None;
+            self.search_panel.open = false;
             self.search.cancel(self.current().id);
             self.current_mut().search_run = None;
             self.active = index;
@@ -2404,6 +2523,7 @@ impl Explorer {
     fn reload_settings_views(&mut self, before: &Preferences, cx: &mut Context<Self>) {
         let after = self.settings.0.0.borrow();
         let app_icon = after.appearance.app_icon;
+        let search_storage_changed = before.cache_search_content != after.cache_search_content;
         let visibility =
             before.show_hidden != after.show_hidden || before.show_system != after.show_system;
         let home = before.quick_access() != after.quick_access()
@@ -2444,6 +2564,12 @@ impl Explorer {
             } else {
                 self.navigate_to(index, location, Navigation::Refresh, cx);
             }
+        }
+        if search_storage_changed
+            && self.current().search_spec.target == search::Target::Content
+            && self.current().is_searching()
+        {
+            self.schedule_search(cx);
         }
     }
 
@@ -2504,7 +2630,12 @@ impl Explorer {
                     self.visit_location(parent, cx);
                 }
             }
-            Refresh => self.refresh_current(cx),
+            Refresh => {
+                if let Some(path) = self.current().path() {
+                    search::invalidate_scope(path);
+                }
+                self.refresh_current(cx);
+            }
             ChooseFolder => self.choose(window, cx),
             FocusAddress => self.edit_address(AddressClick::SelectAll, window, cx),
             Settings => self.toggle_settings(window, cx),
@@ -2512,8 +2643,10 @@ impl Explorer {
                 self.toggle_pane_preference(command, cx)
             }
             FocusSearch => {
+                self.search_panel.open = false;
                 window.focus(&self.query.read(cx).focus);
                 self.query.update(cx, Input::select_all);
+                cx.notify();
             }
             NewTab => self.add_tab(self.current_location(), window, cx),
             NewWindow => {
@@ -2815,6 +2948,15 @@ mod tests {
             whole_word: true,
             regex: true,
         };
+        tab.search_spec = search::Spec {
+            target: search::Target::Content,
+            filter: search::Filter {
+                extension: Some("txt".into()),
+                ..search::Filter::default()
+            },
+            cp932: true,
+            ..search::Spec::default()
+        };
         tab.recursive = true;
         let path = root.join("cat.txt");
         tab.search_order = Some((Column::Size, true));
@@ -2823,6 +2965,14 @@ mod tests {
             "cat.txt".into(),
             browser::EntryKind::File,
         )]));
+        tab.search_previews = Arc::new(HashMap::from([(
+            path.clone(),
+            search::Preview {
+                location: "行 5".into(),
+                snippet: "cat.txt".into(),
+            },
+        )]));
+        tab.search_skipped = 2;
         tab.selected.insert(ItemId::File(path));
         tab.cursor = Some(0);
         tab.anchor = Some(0);
@@ -2839,6 +2989,21 @@ mod tests {
         restored.restore_search(checkpoint.clone());
         assert_eq!(restored.search_checkpoint(), Some(checkpoint));
         assert!(Arc::ptr_eq(&restored.results, &tab.results));
+        assert!(Arc::ptr_eq(&restored.search_previews, &tab.search_previews));
+    }
+
+    #[test]
+    fn search_filter_only_applies_to_names_and_paths_not_content() {
+        let mut tab = Tab::new(1);
+        assert!(!tab.is_searching());
+        tab.search_spec.filter.extension = Some("txt".into());
+        assert!(tab.is_searching());
+        tab.search_spec.target = search::Target::Path;
+        assert!(tab.is_searching());
+        tab.search_spec.target = search::Target::Content;
+        assert!(!tab.is_searching());
+        tab.query = "検索語".into();
+        assert!(tab.is_searching());
     }
 
     #[test]

@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -154,6 +155,9 @@ namespace Altove.UiTests
                     break;
                 case "SearchOptions":
                     SearchOptions(executable, artifactDirectory);
+                    break;
+                case "SearchTargets":
+                    SearchTargets(executable, artifactDirectory);
                     break;
                 case "DetailsColumns":
                     DetailsColumns(executable, artifactDirectory);
@@ -312,6 +316,137 @@ namespace Altove.UiTests
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
             desktop.TypeText(owner, "^cat\\.txt$");
             WaitForState(() => SearchResultCount(desktop, 1) > matches, "A valid anchored pattern did not recover from the syntax error.");
+            RequireCleanExit(desktop);
+        }
+
+        private static void SearchTargets(string executable, string artifacts)
+        {
+            const string needle = "anchorqz31";
+            const string marker = "markerqz55";
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, "search-targets")).FullName;
+            string child = Directory.CreateDirectory(Path.Combine(root, marker, "inner")).FullName;
+            File.WriteAllText(Path.Combine(child, "opaque.txt"), "Different text");
+            File.WriteAllText(Path.Combine(root, needle + ".txt"), "Different text");
+            File.WriteAllText(Path.Combine(root, "text.txt"), "first\r\n" + needle);
+
+            void Package(string name, params (string Part, string Xml)[] members)
+            {
+                using var stream = File.Create(Path.Combine(root, name));
+                using var package = new ZipArchive(stream, ZipArchiveMode.Create);
+                foreach (var (path, xml) in members)
+                {
+                    using var document = new StreamWriter(package.CreateEntry(path).Open());
+                    document.Write(xml);
+                }
+            }
+            Package("word.docx", ("word/document.xml",
+                    "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" +
+                    $"<w:body><w:p><w:r><w:t>{needle[..5]}</w:t></w:r>" +
+                    $"<w:r><w:t>{needle[5..]}</w:t></w:r></w:p></w:body></w:document>"));
+            const string documentRelationships = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+            const string packageRelationships = "http://schemas.openxmlformats.org/package/2006/relationships";
+            const string spreadsheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+            Package("spreadsheet.xlsx",
+                ("_rels/.rels", $"<Relationships xmlns=\"{packageRelationships}\">" +
+                    $"<Relationship Id=\"rId1\" Type=\"{documentRelationships}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"),
+                ("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
+                    "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>" +
+                    "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"),
+                ("xl/workbook.xml", $"<workbook xmlns=\"{spreadsheet}\" xmlns:r=\"{documentRelationships}\">" +
+                    "<sheets><sheet name=\"Test\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+                ("xl/_rels/workbook.xml.rels", $"<Relationships xmlns=\"{packageRelationships}\">" +
+                    $"<Relationship Id=\"rId1\" Type=\"{documentRelationships}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+                ("xl/worksheets/sheet1.xml", $"<worksheet xmlns=\"{spreadsheet}\"><sheetData>" +
+                    $"<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{needle}</t></is></c></row></sheetData></worksheet>"));
+            Package("presentation.pptx",
+                ("ppt/presentation.xml", "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"" +
+                    $" xmlns:r=\"{documentRelationships}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId3\"/></p:sldIdLst></p:presentation>"),
+                ("ppt/_rels/presentation.xml.rels", $"<Relationships xmlns=\"{packageRelationships}\">" +
+                    $"<Relationship Id=\"rId3\" Type=\"{documentRelationships}/slide\" Target=\"slides/slide2.xml\"/></Relationships>"),
+                ("ppt/slides/slide2.xml", "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"" +
+                    " xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">" +
+                    $"<p:cSld><a:p><a:r><a:t>{needle}</a:t></a:r></a:p></p:cSld></p:sld>"));
+
+            string page = $"BT /F1 12 Tf 72 720 Td ({needle}) Tj ET\n";
+            string[] objects = {
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+                $"<< /Length {page.Length} >>\nstream\n{page}endstream"
+            };
+            var pdf = new System.Text.StringBuilder("%PDF-1.4\n");
+            var offsets = new List<int>();
+            foreach (var item in objects)
+            {
+                offsets.Add(pdf.Length);
+                pdf.Append($"{offsets.Count} 0 obj\n{item}\nendobj\n");
+            }
+            int xref = pdf.Length;
+            pdf.Append($"xref\n0 {objects.Length + 1}\n0000000000 65535 f \n");
+            foreach (int offset in offsets)
+                pdf.Append($"{offset:D10} 00000 n \n");
+            pdf.Append($"trailer\n<< /Size {objects.Length + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+            File.WriteAllText(Path.Combine(root, "document.pdf"), pdf.ToString(), System.Text.Encoding.ASCII);
+
+            string settings = DraculaSettings.Insert(1, "\"cache_search_content\":true,");
+            using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
+            IntPtr owner = desktop.WaitForWindow("search-targets");
+            WaitForWatchedListing(desktop);
+            var client = desktop.Client(owner);
+            var scale = new Scale(client.Dpi);
+            var popup = new Region(client.Width - scale.Pixels(465), scale.Pixels(101),
+                scale.Pixels(300), scale.Pixels(105));
+            var query = new Region(client.Width - scale.Pixels(307), scale.Pixels(56),
+                scale.Pixels(114), scale.Pixels(29));
+
+            void TypeQuery(string value, string capture)
+            {
+                desktop.Chord(owner, ConsoleModifiers.Control, 'F');
+                WaitForFrame(owner, artifacts, capture, frame =>
+                    query.Count(frame, DraculaAccent, 14) >= scale.Pixels(5)
+                    || query.Count(frame, DraculaSelected, 6) >= scale.Pixels(32)
+                        ? null : "The search field did not gain focus.");
+                desktop.Chord(owner, ConsoleModifiers.Control, 'A');
+                desktop.TypeText(owner, value);
+            }
+            void Mode(string capture, int offset)
+            {
+                desktop.Click(owner, client.Width - scale.Pixels(159), scale.Pixels(70));
+                WaitForFrame(owner, artifacts, capture, frame =>
+                    popup.Count(frame, DraculaPanel, 6) > popup.Area / 3
+                        ? null : "The search target selector did not open.");
+                desktop.Click(owner, client.Width - scale.Pixels(offset), scale.Pixels(116));
+            }
+            TypeQuery(needle, "search-targets-name-focus");
+            WaitForState(() => SearchResultCount(desktop, 1) > 0, "Default target did not search filenames.");
+            int prior = SearchResultCount(desktop, 5);
+            Mode("search-targets-content-menu", 195);
+            WaitForState(() => SearchResultCount(desktop, 5) > prior,
+                "Content search did not find the text, PDF, Word, Excel, and PowerPoint documents.");
+            string bodyIndex = Path.Combine(Path.GetDirectoryName(desktop.PreferencesPath)!,
+                "search-cache", "content-v1.redb");
+            WaitForState(() => File.Exists(bodyIndex), "Enabling the content index did not create its database.");
+            prior = SearchResultCount(desktop, 6);
+            File.WriteAllText(Path.Combine(root, needle + ".txt"), "Changed to include " + needle);
+            WaitForState(() => SearchResultCount(desktop, 6) > prior,
+                "An edited file was still excluded by its earlier content index.");
+
+            Mode("search-targets-path-menu", 302);
+            desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
+            prior = SearchResultCount(desktop, 3);
+            TypeQuery(marker, "search-targets-path-focus");
+            WaitForState(() => SearchResultCount(desktop, 3) > prior,
+                "Nested path search did not return descendants with unrelated filenames.");
+            string added = Path.Combine(child, "added.txt");
+            prior = SearchResultCount(desktop, 4);
+            File.WriteAllText(added, "A nested update");
+            WaitForState(() => SearchResultCount(desktop, 4) > prior,
+                "A new grandchild file did not refresh the active path search.");
+            prior = SearchResultCount(desktop, 3);
+            File.Delete(added);
+            WaitForState(() => SearchResultCount(desktop, 3) > prior,
+                "A deleted grandchild remained in active search results.");
             RequireCleanExit(desktop);
         }
 
@@ -1073,7 +1208,7 @@ namespace Altove.UiTests
                 && address.CountDifferent(breadcrumbs, frame, 8) < scale.Pixels(10)
                     ? null : "Blank click did not restore the breadcrumbs and hide address suggestions.");
 
-            var query = new Region(client.Width - scale.Pixels(293), scale.Pixels(54), scale.Pixels(145), scale.Pixels(30));
+            var query = new Region(client.Width - scale.Pixels(293), scale.Pixels(54), scale.Pixels(94), scale.Pixels(30));
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46); // Ctrl+F
             desktop.TypeText(owner, "find-target");
             WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf search_results [\d.]+ 1"),

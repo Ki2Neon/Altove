@@ -170,10 +170,11 @@ enum Category {
     ContextMenu,
     Places,
     KeyboardShortcuts,
+    Search,
 }
 
 impl Category {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Interaction,
         Self::Display,
         Self::Theme,
@@ -181,6 +182,7 @@ impl Category {
         Self::ContextMenu,
         Self::Places,
         Self::KeyboardShortcuts,
+        Self::Search,
     ];
 
     fn title(self) -> &'static str {
@@ -192,6 +194,7 @@ impl Category {
             Self::Toolbar => "ツールバー",
             Self::ContextMenu => "右クリック",
             Self::Places => "場所と履歴",
+            Self::Search => "検索",
         }
     }
 
@@ -204,6 +207,7 @@ impl Category {
             Self::Toolbar => "toolbar 項目の表示",
             Self::ContextMenu => "context menu コンテキストメニュー right click",
             Self::Places => "places history",
+            Self::Search => "search index ファイル内 検索 索引",
         }
     }
 }
@@ -418,6 +422,7 @@ impl Explorer {
 
     pub(super) fn set_settings(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menu();
+        self.search_panel.open = false;
         self.reset_item_mode_selection();
         self.settings_panel.clear_shortcut_edit();
         if show && !self.modal_settings {
@@ -809,6 +814,77 @@ impl Explorer {
         let mut rows = Vec::new();
         match category {
             Category::KeyboardShortcuts => return self.shortcut_settings(filter, prefs, cx),
+            Category::Search => {
+                use crate::ui::views::{ButtonState, button_frame};
+
+                if includes(&["本文索引を保存", "永続化 storage index save"]) {
+                    let enabled = !self.search_panel.clearing;
+                    rows.push(
+                        setting_row(
+                            "本文索引を保存",
+                            button_frame(
+                                "persist-content-index",
+                                if enabled {
+                                    ButtonState::toggle(prefs.cache_search_content)
+                                } else {
+                                    ButtonState::Disabled
+                                },
+                                false,
+                            )
+                            .child(toggle_value(prefs.cache_search_content))
+                            .when(enabled, |button| {
+                                button.tab_index(0).on_click(cx.listener(|this, _, _, cx| {
+                                    let enabled = !this.settings.0.0.borrow().cache_search_content;
+                                    this.change_preferences(
+                                        |prefs| prefs.cache_search_content = enabled,
+                                        cx,
+                                    );
+                                    if !enabled {
+                                        this.clear_content_index(cx);
+                                    }
+                                }))
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                    rows.push(
+                        div()
+                            .text_color(color(Role::Muted))
+                            .text_xs()
+                            .child("一致候補を絞る索引を保存します。抜粋は検索時に原本から取得します。")
+                            .into_any_element(),
+                    );
+                }
+                if includes(&["本文索引を消去", "clear delete cache"]) {
+                    let clearing = self.search_panel.clearing;
+                    rows.push(
+                        setting_row(
+                            "本文索引",
+                            button_frame(
+                                "clear-content-index",
+                                ButtonState::from_enabled(!clearing),
+                                true,
+                            )
+                            .child(if clearing { "消去中…" } else { "消去" })
+                            .when(!clearing, |button| {
+                                button.tab_index(0).on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_content_index(cx);
+                                }))
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                    if let Some(message) = &self.search_panel.cache_message {
+                        rows.push(
+                            div()
+                                .text_color(color(Role::Muted))
+                                .text_xs()
+                                .child(message.clone())
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
             Category::Theme => {
                 rows.extend(self.custom_theme_settings(filter, prefs, cx));
                 if self.settings_panel.theme_editor.is_some() && !filter.searching() {

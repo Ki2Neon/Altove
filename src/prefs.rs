@@ -481,6 +481,7 @@ pub struct Preferences {
     pub show_extensions: bool,
     pub show_hidden: bool,
     pub show_system: bool,
+    pub cache_search_content: bool,
     pub sidebar: bool,
     pub details: bool,
     pub preview: bool,
@@ -541,6 +542,7 @@ impl Default for Preferences {
             show_extensions: false,
             show_hidden: false,
             show_system: false,
+            cache_search_content: false,
             sidebar: true,
             details: false,
             preview: false,
@@ -878,6 +880,16 @@ mod tests {
     use super::*;
     use crate::theme::Theme;
     use std::ffi::OsString;
+
+    #[test]
+    fn search_content_index_is_opt_in_and_survives_restart() {
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!prefs.cache_search_content);
+        prefs.cache_search_content = true;
+        let serialized = serde_json::to_vec(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_slice(&serialized).unwrap();
+        assert!(restored.cache_search_content);
+    }
 
     #[test]
     fn group_direction_is_independent_of_item_direction_in_saved_views() {

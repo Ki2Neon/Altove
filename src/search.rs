@@ -1,4 +1,6 @@
 use std::{
+    borrow::Cow,
+    cell::RefCell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, VecDeque},
     fs, io,
@@ -17,16 +19,78 @@ use nucleo_matcher::{
     Config, Matcher, Utf32Str,
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
 };
+use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
+use roaring::RoaringBitmap;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
 use crate::browser::{self, Entry, EntryKind, ListingOptions, RequestKey};
 
+mod catalogue;
+mod content;
+mod name_index;
+
+pub use content::Preview;
+pub(crate) use content::run_extract_worker;
+
 const RESULT_LIMIT: usize = 100;
 const QUEUE_CAPACITY: usize = 16;
 const DELIVERY_INTERVAL: Duration = Duration::from_millis(25);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const PARALLEL_THRESHOLD: usize = 4_096;
+const RANK_CHUNK: usize = 1_024;
+const LOCAL_READS: usize = 4;
+const CONTENT_BATCH: usize = 32;
+
+static SEARCH_CPU: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
+    let workers = cores.saturating_sub(2).max(1);
+    #[cfg(feature = "ui-test-visuals")]
+    let workers = std::env::var("ALTOVE_TEST_SEARCH_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&count| (1..=workers).contains(&count))
+        .unwrap_or(workers);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|index| format!("altove-search-cpu-{index}"))
+        .build()
+        .ok()
+});
+
+static LOCAL_CONTENT: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(LOCAL_READS)
+        .thread_name(|index| format!("altove-search-read-{index}"))
+        .build()
+        .ok()
+});
+static REMOTE_CONTENT: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT));
+}
+
+fn search_pool(rows: usize) -> Option<&'static rayon::ThreadPool> {
+    if rows < PARALLEL_THRESHOLD {
+        return None;
+    }
+    SEARCH_CPU
+        .as_ref()
+        .filter(|pool| pool.current_num_threads() > 1)
+}
+
+fn lower_index_priority() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // The current-thread pseudo-handle stays valid for this call and is not owned.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+}
 
 pub enum Event {
     Progress {
@@ -34,7 +98,9 @@ pub enum Event {
         query_generation: u64,
         processed: usize,
     },
+    Batch(Finished),
     Finished(Finished),
+    ScopeChanged(PathBuf),
 }
 
 pub struct Finished {
@@ -43,6 +109,8 @@ pub struct Finished {
     pub entries: Arc<[Entry]>,
     pub warning: Option<String>,
     pub invalid_pattern: Option<String>,
+    pub previews: HashMap<PathBuf, Preview>,
+    pub skipped: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,13 +126,77 @@ impl Options {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Target {
+    #[default]
+    Name,
+    Path,
+    Content,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub extension: Option<String>,
+    pub kind: Option<EntryKind>,
+    pub required_attributes: u32,
+}
+
+impl Filter {
+    pub fn is_empty(&self) -> bool {
+        self.extension.is_none() && self.kind.is_none() && self.required_attributes == 0
+    }
+
+    fn normalize(&mut self) {
+        self.extension = self.extension.take().and_then(|extension| {
+            let extension = extension.trim().trim_start_matches('.');
+            (!extension.is_empty()).then(|| name_index::folded(extension))
+        });
+    }
+
+    fn matches(&self, entry: &Entry) -> bool {
+        self.kind.is_none_or(|kind| kind == entry.kind)
+            && entry.metadata.attributes & self.required_attributes == self.required_attributes
+            && self
+                .extension
+                .as_ref()
+                .is_none_or(|ext| name_index::extension(entry).as_ref() == Some(ext))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Spec {
+    pub target: Target,
+    pub filter: Filter,
+    pub cp932: bool,
+    pub cache_content: bool,
+}
+
 struct Request {
     key: RequestKey,
     query_generation: u64,
     query: String,
     options: Options,
+    spec: Spec,
+    listing_root: Option<PathBuf>,
     source: Source,
     cancelled: Arc<AtomicBool>,
+}
+
+impl Request {
+    fn root(&self) -> Option<&Path> {
+        match &self.source {
+            Source::Listing(_) => self.listing_root.as_deref(),
+            Source::Tree { root, .. } => Some(root),
+        }
+    }
+}
+
+pub fn clear_content_cache() -> Result<(), String> {
+    content::clear_cache()
+}
+
+pub fn invalidate_scope(path: &Path) {
+    catalogue::invalidate(path);
 }
 
 enum Source {
@@ -140,6 +272,7 @@ pub fn start() -> (Search, flume::Receiver<Event>) {
         available: Condvar::new(),
     });
     let (send, receive) = flume::bounded(QUEUE_CAPACITY);
+    catalogue::subscribe(send.clone());
     for lane in [Lane::Listing, Lane::Local, Lane::Remote] {
         let worker = shared.clone();
         let sender = send.clone();
@@ -160,6 +293,7 @@ pub fn start() -> (Search, flume::Receiver<Event>) {
 }
 
 impl Search {
+    #[cfg(test)]
     pub fn request(
         &self,
         key: RequestKey,
@@ -169,11 +303,16 @@ impl Search {
         entries: Arc<[Entry]>,
     ) {
         self.enqueue(
-            key,
-            query_generation,
-            query,
-            options,
-            Source::Listing(entries),
+            Request {
+                key,
+                query_generation,
+                query,
+                options,
+                spec: Spec::default(),
+                listing_root: None,
+                source: Source::Listing(entries),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
             Lane::Listing,
         );
     }
@@ -186,57 +325,71 @@ impl Search {
         query: String,
         root: PathBuf,
     ) {
-        self.request_recursive_filtered(
+        self.request_with_spec(
             key,
             query_generation,
             query,
             Options::default(),
+            Spec::default(),
             root,
+            true,
+            Arc::from([]),
             ListingOptions::default(),
         );
     }
 
-    pub fn request_recursive_filtered(
-        &self,
-        key: RequestKey,
-        query_generation: u64,
-        query: String,
-        search_options: Options,
-        root: PathBuf,
-        options: ListingOptions,
-    ) {
-        let lane = browser::route(&root, self.system_drive).into();
-        self.enqueue(
-            key,
-            query_generation,
-            query,
-            search_options,
-            Source::Tree { root, options },
-            lane,
-        );
-    }
-
-    fn enqueue(
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_with_spec(
         &self,
         key: RequestKey,
         query_generation: u64,
         query: String,
         options: Options,
-        source: Source,
-        lane: Lane,
+        mut spec: Spec,
+        root: PathBuf,
+        recursive: bool,
+        entries: Arc<[Entry]>,
+        listing_options: ListingOptions,
     ) {
+        let lane = if recursive || spec.target == Target::Content {
+            browser::route(&root, self.system_drive).into()
+        } else {
+            Lane::Listing
+        };
+        let (source, listing_root) = if recursive {
+            (
+                Source::Tree {
+                    root,
+                    options: listing_options,
+                },
+                None,
+            )
+        } else {
+            (Source::Listing(entries), Some(root))
+        };
+        spec.filter.normalize();
+        self.enqueue(
+            Request {
+                key,
+                query_generation,
+                query,
+                options,
+                spec,
+                listing_root,
+                source,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            lane,
+        );
+    }
+
+    fn enqueue(&self, request: Request, lane: Lane) {
         let mut state = self.shared.state.lock().unwrap();
-        state.cancel(key.view);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        state.active.insert(key.view, cancelled.clone());
-        state.queue(lane).push_back(Request {
-            key,
-            query_generation,
-            query,
-            options,
-            source,
-            cancelled,
-        });
+        state.cancel(request.key.view);
+        state
+            .active
+            .insert(request.key.view, request.cancelled.clone());
+        state.queue(lane).push_back(request);
         self.shared.available.notify_all();
     }
 
@@ -269,7 +422,7 @@ fn next(shared: &Shared, lane: Lane) -> Option<Request> {
 
 fn classify(shared: &Shared) {
     while let Some(request) = next(shared, Lane::Classify) {
-        let Source::Tree { root, .. } = &request.source else {
+        let Some(root) = request.root() else {
             continue;
         };
         if request.cancelled.load(Ordering::Relaxed) {
@@ -285,7 +438,6 @@ fn classify(shared: &Shared) {
 }
 
 fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
-    let mut matcher = Matcher::new(Config::DEFAULT);
     while let Some(request) = next(shared, lane) {
         let mut last_progress = Instant::now();
         #[cfg(feature = "ui-test-visuals")]
@@ -295,7 +447,7 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
             }
             _ => None,
         };
-        let Some(outcome) = perform(&request, &mut matcher, |processed| {
+        let mut progress = |processed| {
             let now = Instant::now();
             let report = now.duration_since(last_progress) >= PROGRESS_INTERVAL;
             #[cfg(feature = "ui-test-visuals")]
@@ -315,16 +467,21 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
                 pause_after = None;
                 thread::sleep(crate::loading_test::DELAY);
             }
-        }) else {
+        };
+        let mut batch = |outcome| {
+            if !request.cancelled.load(Ordering::Relaxed) {
+                let _ = sender.try_send(Event::Batch(completion(&request, outcome)));
+            }
+        };
+        let mut report = Reporter {
+            progress: &mut progress,
+            batch: &mut batch,
+            last_batch: None,
+        };
+        let Some(outcome) = execute(&request, matches!(lane, Lane::Remote), &mut report) else {
             continue;
         };
-        let mut event = Event::Finished(Finished {
-            key: request.key,
-            query_generation: request.query_generation,
-            entries: outcome.entries.into(),
-            warning: outcome.warning,
-            invalid_pattern: outcome.invalid_pattern,
-        });
+        let mut event = Event::Finished(completion(&request, outcome));
         while !request.cancelled.load(Ordering::Relaxed) {
             match sender.send_timeout(event, DELIVERY_INTERVAL) {
                 Ok(()) => break,
@@ -340,25 +497,78 @@ struct Outcome {
     entries: Vec<Entry>,
     warning: Option<String>,
     invalid_pattern: Option<String>,
+    previews: HashMap<PathBuf, Preview>,
+    skipped: usize,
 }
 
-fn perform(
-    request: &Request,
-    matcher: &mut Matcher,
-    mut progress: impl FnMut(usize),
-) -> Option<Outcome> {
+fn completion(request: &Request, outcome: Outcome) -> Finished {
+    Finished {
+        key: request.key,
+        query_generation: request.query_generation,
+        entries: outcome.entries.into(),
+        warning: outcome.warning,
+        invalid_pattern: outcome.invalid_pattern,
+        previews: outcome.previews,
+        skipped: outcome.skipped,
+    }
+}
+
+struct Reporter<'a> {
+    progress: &'a mut dyn FnMut(usize),
+    batch: &'a mut dyn FnMut(Outcome),
+    last_batch: Option<Instant>,
+}
+
+impl Reporter<'_> {
+    fn batch(&mut self, make_outcome: impl FnOnce() -> Outcome) {
+        let now = Instant::now();
+        if self
+            .last_batch
+            .is_none_or(|last| now - last >= PROGRESS_INTERVAL)
+        {
+            (self.batch)(make_outcome());
+            self.last_batch = Some(now);
+        }
+    }
+}
+
+fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option<Outcome> {
     if request.cancelled.load(Ordering::Relaxed) {
         return None;
     }
-    let query = request.options.pattern(&request.query);
-    if query.is_empty() {
+    let raw = request.options.pattern(&request.query);
+    if raw.is_empty() && (request.spec.target == Target::Content || request.spec.filter.is_empty())
+    {
         return Some(Outcome::default());
     }
+    let query = if request.spec.target == Target::Path
+        && cfg!(windows)
+        && !request.options.regex
+        && raw.contains('/')
+    {
+        Cow::Owned(raw.replace('/', "\\"))
+    } else {
+        Cow::Borrowed(raw)
+    };
 
-    let mode = match MatchMode::new(query, request.options, matcher) {
-        Ok(mode) => mode,
-        Err(error) => {
-            let details = error.to_string();
+    // Validate the pattern before reading directory or file data.
+    let prepared = if request.spec.target == Target::Content {
+        content::Query::new(
+            &query,
+            request.options,
+            request.spec.cp932,
+            request.spec.cache_content && !remote,
+        )
+        .map(Box::new)
+        .map(Prepared::Content)
+    } else {
+        MatchPlan::new(&query, request.options)
+            .map(Prepared::Name)
+            .map_err(|err| err.to_string())
+    };
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(details) => {
             return Some(Outcome {
                 invalid_pattern: Some(
                     details
@@ -372,53 +582,63 @@ fn perform(
             });
         }
     };
-    let (entries, warning) = match &request.source {
-        Source::Listing(entries) => (
-            rank_listing(entries, mode, &request.cancelled, &mut progress)?,
-            None,
-        ),
-        Source::Tree { root, options } => {
-            walk_tree(root, *options, mode, &request.cancelled, &mut progress)?
+    let input = match &request.source {
+        Source::Listing(entries) => Some((entries.clone(), None)),
+        Source::Tree { root, options } if !remote => {
+            match catalogue::read(root, *options, &request.cancelled, &mut |_| {})? {
+                catalogue::Read::Ready(entries, warning) => Some((entries, warning)),
+                catalogue::Read::Direct => None,
+            }
+        }
+        Source::Tree { .. } => None,
+    };
+    let result = match (prepared, input) {
+        (Prepared::Name(plan), Some((entries, warning))) => {
+            let mut outcome = rank_names(request, &plan, &query, &entries, report)?;
+            outcome.warning = warning;
+            outcome
+        }
+        (Prepared::Content(query), Some((entries, warning))) => {
+            let mut search = ContentSearch::new(request, *query, remote);
+            search.list(&entries, report)?;
+            let mut outcome = search.outcome();
+            outcome.warning = warning;
+            outcome
+        }
+        (Prepared::Name(plan), None) => rank_tree(request, &plan, report)?,
+        (Prepared::Content(query), None) => {
+            let mut search = ContentSearch::new(request, *query, remote);
+            search.tree(report)?
         }
     };
-    (!request.cancelled.load(Ordering::Relaxed)).then_some(Outcome {
-        entries,
-        warning,
-        invalid_pattern: None,
-    })
+    (!request.cancelled.load(Ordering::Relaxed)).then_some(result)
 }
 
-fn rank_listing(
-    entries: &[Entry],
-    mode: MatchMode<'_>,
-    cancelled: &AtomicBool,
-    progress: &mut impl FnMut(usize),
-) -> Option<Vec<Entry>> {
-    let mut ranking = Ranking::<usize>::new(mode);
-    for (index, entry) in entries.iter().enumerate() {
-        if cancelled.load(Ordering::Relaxed) {
-            return None;
+enum Prepared {
+    Name(MatchPlan),
+    Content(Box<content::Query>),
+}
+
+fn entry_text<'a>(entry: &'a Entry, target: Target, root: Option<&Path>) -> Cow<'a, str> {
+    if target == Target::Path {
+        let path = root
+            .and_then(|root| entry.path.strip_prefix(root).ok())
+            .unwrap_or(&entry.path)
+            .to_string_lossy();
+        if cfg!(windows) && path.contains('/') {
+            return Cow::Owned(path.replace('/', "\\"));
         }
-        if let Some(rank) = ranking.score(index, &entry.name.to_string_lossy()) {
-            ranking.insert(rank, index);
-        }
-        progress(index + 1);
+        return path;
     }
-    Some(
-        ranking
-            .finish()
-            .map(|index| entries[index].clone())
-            .collect(),
-    )
+    entry.name.to_string_lossy()
 }
 
-fn walk_tree(
+fn scan_tree(
     root: &Path,
     options: ListingOptions,
-    mode: MatchMode<'_>,
     cancelled: &AtomicBool,
-    progress: &mut impl FnMut(usize),
-) -> Option<(Vec<Entry>, Option<String>)> {
+    mut visit: impl FnMut(usize, Entry),
+) -> Option<Option<String>> {
     let open_root = || {
         let metadata = fs::symlink_metadata(root)?;
         #[cfg(windows)]
@@ -432,10 +652,9 @@ fn walk_tree(
     };
     let first = match open_root() {
         Ok(directory) => directory,
-        Err(error) => return Some((Vec::new(), Some(format!("{}: {error}", root.display())))),
+        Err(error) => return Some(Some(format!("{}: {error}", root.display()))),
     };
     let mut directories = vec![first];
-    let mut ranking = Ranking::<Entry>::new(mode);
     let mut order = 0;
     let mut failures = 0;
     let mut first_error = None;
@@ -464,7 +683,9 @@ fn walk_tree(
                 continue;
             }
         };
-        if !options.is_visible(&entry) {
+        if !options.is_visible(&entry)
+            || (entry.kind == EntryKind::Directory && catalogue::is_cache_path(&entry.path))
+        {
             continue;
         }
         if entry.kind == EntryKind::Directory && !entry.metadata.is_reparse_point() {
@@ -473,15 +694,12 @@ fn walk_tree(
                 Err(error) => record_error(&mut failures, &mut first_error, error),
             }
         }
-        if let Some(rank) = ranking.score(order, &entry.name.to_string_lossy()) {
-            ranking.insert(rank, entry);
-        }
+        visit(order, entry);
         order += 1;
-        progress(order);
     }
     let warning =
         first_error.map(|error| format!("{failures} 件の項目を検索できませんでした: {error}"));
-    Some((ranking.finish().collect(), warning))
+    Some(warning)
 }
 
 fn record_error(failures: &mut usize, first_error: &mut Option<io::Error>, error: io::Error) {
@@ -489,7 +707,437 @@ fn record_error(failures: &mut usize, first_error: &mut Option<io::Error>, error
     first_error.get_or_insert(error);
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+fn rank_tree(request: &Request, plan: &MatchPlan, report: &mut Reporter<'_>) -> Option<Outcome> {
+    let Source::Tree { root, options } = &request.source else {
+        return None;
+    };
+    let mut wave = Vec::new();
+    let mut start = 0;
+    let mut wave_size = RANK_CHUNK;
+    let mut top = Top::new();
+    let flush = |wave: &[Entry], start, top: &mut Top<Entry>| {
+        let work = NameSearch {
+            request,
+            plan,
+            entries: wave,
+            pool: search_pool(wave.len()),
+        };
+        let mut local = Top::new();
+        work.pass(0..wave.len(), &mut local, false, None)?;
+        for Reverse(found) in local.best {
+            let rank = Rank {
+                index: Reverse(start + found.value),
+                ..found.rank
+            };
+            top.insert(rank, wave[found.value].clone());
+        }
+        Some(())
+    };
+    let warning = scan_tree(root, *options, &request.cancelled, |index, entry| {
+        if wave.is_empty() {
+            start = index;
+        }
+        wave.push(entry);
+        if wave.len() == wave_size {
+            let _ = flush(&wave, start, &mut top);
+            wave.clear();
+            wave_size = PARALLEL_THRESHOLD;
+            if !top.is_empty() {
+                report.batch(|| Outcome {
+                    entries: top.ordered().into_iter().cloned().collect(),
+                    ..Outcome::default()
+                });
+            }
+        }
+        (report.progress)(index + 1);
+    })?;
+    if !wave.is_empty() {
+        flush(&wave, start, &mut top)?;
+    }
+    Some(Outcome {
+        entries: top.finish().collect(),
+        warning,
+        ..Outcome::default()
+    })
+}
+
+struct NameSearch<'a> {
+    request: &'a Request,
+    plan: &'a MatchPlan,
+    entries: &'a [Entry],
+    pool: Option<&'a rayon::ThreadPool>,
+}
+
+impl NameSearch<'_> {
+    fn outcome(&self, top: &Top<usize>) -> Outcome {
+        Outcome {
+            entries: top
+                .ordered()
+                .into_iter()
+                .map(|&index| self.entries[index].clone())
+                .collect(),
+            ..Outcome::default()
+        }
+    }
+
+    fn pass(
+        &self,
+        mut rows: impl Iterator<Item = usize>,
+        top: &mut Top<usize>,
+        literal: bool,
+        mut report: Option<&mut Reporter<'_>>,
+    ) -> Option<()> {
+        let Some(pool) = self.pool else {
+            return MATCHER.with_borrow_mut(|matcher| {
+                let mut mode = self.plan.matcher(matcher);
+                for row in rows {
+                    if self.request.cancelled.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    self.score(&mut mode, top, row, literal);
+                    if let Some(report) = report.as_deref_mut() {
+                        (report.progress)(row + 1);
+                        if (row + 1).is_multiple_of(RANK_CHUNK) && !top.is_empty() {
+                            report.batch(|| self.outcome(top));
+                        }
+                    }
+                }
+                Some(())
+            });
+        };
+        let wave_size = pool.current_num_threads().saturating_mul(RANK_CHUNK);
+        let mut wave = Vec::with_capacity(wave_size);
+        loop {
+            if self.request.cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            wave.clear();
+            wave.extend(rows.by_ref().take(wave_size));
+            let Some(&last) = wave.last() else {
+                return Some(());
+            };
+            let chunks: Vec<_> = pool.install(|| {
+                wave.par_chunks(RANK_CHUNK)
+                    .map(|chunk| {
+                        MATCHER.with_borrow_mut(|matcher| {
+                            let mut local = Top::new();
+                            let mut mode = self.plan.matcher(matcher);
+                            for &row in chunk {
+                                if self.request.cancelled.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                self.score(&mut mode, &mut local, row, literal);
+                            }
+                            local
+                        })
+                    })
+                    .collect()
+            });
+            for chunk in chunks {
+                for Reverse(found) in chunk.best {
+                    top.insert(found.rank, found.value);
+                }
+            }
+            if let Some(report) = report.as_deref_mut() {
+                (report.progress)(last + 1);
+                if !top.is_empty() {
+                    report.batch(|| self.outcome(top));
+                }
+            }
+        }
+    }
+
+    fn score(&self, mode: &mut MatchMode<'_>, top: &mut Top<usize>, row: usize, literal: bool) {
+        let entry = &self.entries[row];
+        if self.request.spec.filter.matches(entry)
+            && let Some(rank) = mode.rank(
+                row,
+                &entry_text(entry, self.request.spec.target, self.request.root()),
+                literal,
+            )
+        {
+            top.insert(rank, row);
+        }
+    }
+}
+
+fn rank_names(
+    request: &Request,
+    plan: &MatchPlan,
+    query: &str,
+    entries: &Arc<[Entry]>,
+    report: &mut Reporter<'_>,
+) -> Option<Outcome> {
+    let parallel = entries.len() >= PARALLEL_THRESHOLD;
+    let work = NameSearch {
+        request,
+        plan,
+        entries,
+        pool: search_pool(entries.len()),
+    };
+    let path =
+        (request.spec.target == Target::Path).then(|| request.root().unwrap_or(Path::new("")));
+    let index = parallel
+        .then(|| name_index::lookup(entries, path))
+        .flatten();
+    rank_indexed(&work, query, index.as_deref(), report)
+}
+
+fn rank_indexed(
+    work: &NameSearch<'_>,
+    query: &str,
+    index: Option<&name_index::Index>,
+    report: &mut Reporter<'_>,
+) -> Option<Outcome> {
+    let NameSearch {
+        request,
+        plan,
+        entries,
+        ..
+    } = *work;
+    let eligible = index.and_then(|index| index.filter(&request.spec.filter, &request.cancelled));
+    let mut top = Top::new();
+    let mut already_matched = RoaringBitmap::new();
+    if let Some(index) = index
+        && (request.options.regex || request.options.whole_word)
+        && !query.is_empty()
+    {
+        let pattern: Cow<'_, str> = if request.options.regex {
+            Cow::Borrowed(query)
+        } else {
+            Cow::Owned(regex::escape(query))
+        };
+        if let Some(mut rows) =
+            index.regex_candidates(&pattern, !request.options.match_case, &request.cancelled)
+        {
+            if let Some(eligible) = &eligible {
+                rows &= eligible;
+            }
+            work.pass(
+                rows.iter().map(|row| row as usize),
+                &mut top,
+                false,
+                Some(report),
+            )?;
+            return Some(work.outcome(&top));
+        }
+    }
+    if let Some(index) = index
+        && !request.options.regex
+        && !request.options.whole_word
+        && query.len() >= 3
+    {
+        let query = name_index::folded(query);
+        let mut exact = index.exact(&query);
+        if let Some(eligible) = &eligible {
+            exact &= eligible;
+        }
+        // Test the exact-name bucket first. A case-sensitive query can reject
+        // folded candidates, so only verified exact matches can end the search.
+        MATCHER.with_borrow_mut(|matcher| {
+            let mut mode = plan.matcher(matcher);
+            for row in exact.iter() {
+                if request.cancelled.load(Ordering::Relaxed) || top.len() == RESULT_LIMIT {
+                    break;
+                }
+                let idx = row as usize;
+                let entry = &entries[idx];
+                if request.spec.filter.matches(entry)
+                    && let Some(rank) = mode.rank(
+                        idx,
+                        &entry_text(entry, request.spec.target, request.root()),
+                        true,
+                    )
+                    && rank.tier == 3
+                {
+                    top.insert(rank, idx);
+                    already_matched.insert(row);
+                }
+            }
+        });
+        if request.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        if top.len() < RESULT_LIMIT
+            && let Some(mut candidates) = index.contains(&query, &request.cancelled)
+        {
+            candidates -= &already_matched;
+            if let Some(eligible) = &eligible {
+                candidates &= eligible;
+            }
+            work.pass(
+                candidates.iter().map(|row| row as usize),
+                &mut top,
+                true,
+                None,
+            )?;
+            if top.len() < RESULT_LIMIT {
+                already_matched.extend(top.best.iter().map(|Reverse(found)| found.value as u32));
+            }
+        }
+        if top.len() == RESULT_LIMIT {
+            return Some(work.outcome(&top));
+        }
+    }
+    if let Some(eligible) = eligible {
+        work.pass(
+            (&eligible - &already_matched)
+                .iter()
+                .map(|row| row as usize),
+            &mut top,
+            false,
+            Some(report),
+        )?;
+    } else {
+        work.pass(
+            (0..entries.len())
+                .filter(|&row| !u32::try_from(row).is_ok_and(|row| already_matched.contains(row))),
+            &mut top,
+            false,
+            Some(report),
+        )?;
+    }
+    Some(work.outcome(&top))
+}
+
+struct ContentSearch<'a> {
+    request: &'a Request,
+    query: content::Query,
+    remote: bool,
+    best: Top<(Entry, Preview)>,
+    skipped: usize,
+}
+
+impl<'a> ContentSearch<'a> {
+    fn new(request: &'a Request, query: content::Query, remote: bool) -> Self {
+        Self {
+            request,
+            query,
+            remote,
+            best: Top::new(),
+            skipped: 0,
+        }
+    }
+
+    fn match_entry(&self, entry: &Entry) -> Result<Option<Preview>, content::ContentError> {
+        if self.request.cancelled.load(Ordering::Relaxed)
+            || entry.kind == EntryKind::Directory
+            || !self.request.spec.filter.matches(entry)
+        {
+            return Ok(None);
+        }
+        self.query.search(entry, &self.request.cancelled)
+    }
+
+    fn wave(&mut self, start: usize, entries: &[Entry], report: &mut Reporter<'_>) -> Option<()> {
+        if self.request.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let matches: Vec<_> = if self.remote {
+            let _slot = REMOTE_CONTENT.lock().unwrap();
+            entries
+                .iter()
+                .map(|entry| self.match_entry(entry))
+                .collect()
+        } else if entries.len() > 1
+            && let Some(pool) = LOCAL_CONTENT.as_ref()
+        {
+            pool.install(|| {
+                entries
+                    .par_iter()
+                    .map(|entry| self.match_entry(entry))
+                    .collect()
+            })
+        } else {
+            entries
+                .iter()
+                .map(|entry| self.match_entry(entry))
+                .collect()
+        };
+        if self.request.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut changed = false;
+        for (offset, matched) in matches.into_iter().enumerate() {
+            match matched {
+                Ok(Some(preview)) if self.best.len() < RESULT_LIMIT => {
+                    let rank = Rank {
+                        tier: 0,
+                        score: 0,
+                        index: Reverse(start + offset),
+                    };
+                    self.best.insert(rank, (entries[offset].clone(), preview));
+                    changed = true;
+                }
+                Err(_) => self.skipped += 1,
+                _ => {}
+            }
+        }
+        (report.progress)(start + entries.len());
+        if changed {
+            report.batch(|| self.outcome());
+        }
+        Some(())
+    }
+
+    fn list(&mut self, entries: &[Entry], report: &mut Reporter<'_>) -> Option<()> {
+        let first_size = entries.len().min(if self.remote { 1 } else { LOCAL_READS });
+        let (first, remaining) = entries.split_at(first_size);
+        if !first.is_empty() {
+            self.wave(0, first, report)?;
+        }
+        let size = if self.remote { 1 } else { CONTENT_BATCH };
+        for (chunk, batch) in remaining.chunks(size).enumerate() {
+            self.wave(first_size + chunk * size, batch, report)?;
+        }
+        Some(())
+    }
+
+    fn tree(&mut self, report: &mut Reporter<'_>) -> Option<Outcome> {
+        let Source::Tree { root, options } = &self.request.source else {
+            return None;
+        };
+        let mut wave_size = if self.remote { 1 } else { LOCAL_READS };
+        let mut wave = Vec::with_capacity(CONTENT_BATCH);
+        let mut start = 0;
+        let warning = scan_tree(root, *options, &self.request.cancelled, |index, entry| {
+            if wave.is_empty() {
+                start = index;
+            }
+            wave.push(entry);
+            if wave.len() == wave_size {
+                let _ = self.wave(start, &wave, report);
+                wave.clear();
+                if !self.remote {
+                    wave_size = CONTENT_BATCH;
+                }
+            }
+        })?;
+        if !wave.is_empty() {
+            self.wave(start, &wave, report)?;
+        }
+        let mut result = self.outcome();
+        result.warning = warning;
+        Some(result)
+    }
+
+    fn outcome(&self) -> Outcome {
+        let mut entries = Vec::with_capacity(self.best.len());
+        let mut previews = HashMap::with_capacity(self.best.len());
+        for (entry, preview) in self.best.ordered() {
+            entries.push(entry.clone());
+            previews.insert(entry.path.clone(), preview.clone());
+        }
+        Outcome {
+            entries,
+            previews,
+            skipped: self.skipped,
+            ..Outcome::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
     tier: u8,
     score: u32,
@@ -523,9 +1171,10 @@ impl<T> Ord for Ranked<T> {
 }
 
 enum MatchMode<'a> {
+    FilterOnly,
     Fuzzy {
         query: String,
-        pattern: Pattern,
+        pattern: Arc<Pattern>,
         match_case: bool,
         matcher: &'a mut Matcher,
         folded_name: String,
@@ -537,8 +1186,24 @@ enum MatchMode<'a> {
     },
 }
 
-impl<'a> MatchMode<'a> {
-    fn new(query: &str, options: Options, matcher: &'a mut Matcher) -> Result<Self, regex::Error> {
+enum MatchPlan {
+    FilterOnly,
+    Fuzzy {
+        query: String,
+        pattern: Arc<Pattern>,
+        match_case: bool,
+    },
+    Spans {
+        pattern: Regex,
+        whole_word: bool,
+    },
+}
+
+impl MatchPlan {
+    fn new(query: &str, options: Options) -> Result<Self, regex::Error> {
+        if query.is_empty() {
+            return Ok(Self::FilterOnly);
+        }
         if options.regex || options.whole_word {
             let literal;
             let pattern = if options.regex {
@@ -558,9 +1223,9 @@ impl<'a> MatchMode<'a> {
             query: if options.match_case {
                 query.to_owned()
             } else {
-                query.chars().flat_map(char::to_lowercase).collect()
+                name_index::folded(query)
             },
-            pattern: Pattern::new(
+            pattern: Arc::new(Pattern::new(
                 query,
                 if options.match_case {
                     CaseMatching::Respect
@@ -569,16 +1234,60 @@ impl<'a> MatchMode<'a> {
                 },
                 Normalization::Smart,
                 AtomKind::Fuzzy,
-            ),
+            )),
             match_case: options.match_case,
-            matcher,
-            folded_name: String::new(),
-            utf32: Vec::new(),
         })
     }
 
+    fn matcher<'a>(&self, matcher: &'a mut Matcher) -> MatchMode<'a> {
+        match self {
+            Self::FilterOnly => MatchMode::FilterOnly,
+            Self::Fuzzy {
+                query,
+                pattern,
+                match_case,
+            } => MatchMode::Fuzzy {
+                query: query.clone(),
+                pattern: pattern.clone(),
+                match_case: *match_case,
+                matcher,
+                folded_name: String::new(),
+                utf32: Vec::new(),
+            },
+            Self::Spans {
+                pattern,
+                whole_word,
+            } => MatchMode::Spans {
+                pattern: pattern.clone(),
+                whole_word: *whole_word,
+            },
+        }
+    }
+}
+
+impl<'a> MatchMode<'a> {
+    #[cfg(test)]
+    fn new(query: &str, options: Options, matcher: &'a mut Matcher) -> Result<Self, regex::Error> {
+        Ok(MatchPlan::new(query, options)?.matcher(matcher))
+    }
+
+    #[cfg(test)]
     fn score(&mut self, name: &str) -> Option<(u8, u32)> {
+        self.score_inner(name, false)
+    }
+
+    fn rank(&mut self, index: usize, name: &str, literal: bool) -> Option<Rank> {
+        let (tier, score) = self.score_inner(name, literal)?;
+        Some(Rank {
+            tier,
+            score,
+            index: Reverse(index),
+        })
+    }
+
+    fn score_inner(&mut self, name: &str, literal: bool) -> Option<(u8, u32)> {
         let (query, pattern, match_case, matcher, folded_name, utf32) = match self {
+            Self::FilterOnly => return Some((0, 0)),
             Self::Spans {
                 pattern,
                 whole_word,
@@ -617,6 +1326,8 @@ impl<'a> MatchMode<'a> {
             Some((3, 0))
         } else if comparable.contains(query.as_str()) {
             Some((2, 0))
+        } else if literal {
+            None
         } else {
             Some((1, pattern.score(Utf32Str::new(name, utf32), matcher)?))
         }
@@ -638,26 +1349,23 @@ fn is_whole_word(name: &str, start: usize, end: usize) -> bool {
         && !name[end..].chars().next().is_some_and(word_char)
 }
 
-struct Ranking<'a, T> {
-    mode: MatchMode<'a>,
+struct Top<T> {
     best: BinaryHeap<Reverse<Ranked<T>>>,
 }
 
-impl<'a, T> Ranking<'a, T> {
-    fn new(mode: MatchMode<'a>) -> Self {
+impl<T> Top<T> {
+    fn new() -> Self {
         Self {
-            mode,
             best: BinaryHeap::with_capacity(RESULT_LIMIT + 1),
         }
     }
 
-    fn score(&mut self, index: usize, name: &str) -> Option<Rank> {
-        let (tier, score) = self.mode.score(name)?;
-        Some(Rank {
-            tier,
-            score,
-            index: Reverse(index),
-        })
+    fn len(&self) -> usize {
+        self.best.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.best.is_empty()
     }
 
     fn insert(&mut self, rank: Rank, value: T) {
@@ -674,15 +1382,33 @@ impl<'a, T> Ranking<'a, T> {
             .into_iter()
             .map(|Reverse(item)| item.value)
     }
+
+    fn ordered(&self) -> Vec<&T> {
+        let mut ranked: Vec<_> = self.best.iter().map(|Reverse(item)| item).collect();
+        ranked.sort_unstable_by_key(|item| Reverse(item.rank));
+        ranked.into_iter().map(|item| &item.value).collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn add(ranking: &mut Ranking<'_, usize>, index: usize, name: &str) {
-        let rank = ranking.score(index, name).unwrap();
+    fn add(ranking: &mut Top<usize>, mode: &mut MatchMode<'_>, index: usize, name: &str) {
+        let rank = mode.rank(index, name, false).unwrap();
         ranking.insert(rank, index);
+    }
+
+    fn perform(request: &Request, mut progress: impl FnMut(usize)) -> Option<Outcome> {
+        execute(
+            request,
+            false,
+            &mut Reporter {
+                progress: &mut progress,
+                batch: &mut |_| {},
+                last_batch: None,
+            },
+        )
     }
 
     #[test]
@@ -731,7 +1457,6 @@ mod tests {
 
     #[test]
     fn invalid_regex_is_rejected_before_listing_the_root() {
-        let mut matcher = Matcher::new(Config::DEFAULT);
         let request = Request {
             key: RequestKey {
                 view: 1,
@@ -743,13 +1468,15 @@ mod tests {
                 regex: true,
                 ..Options::default()
             },
+            spec: Spec::default(),
+            listing_root: None,
             source: Source::Tree {
                 root: PathBuf::new(),
                 options: ListingOptions::default(),
             },
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        let outcome = perform(&request, &mut matcher, |_| {}).unwrap();
+        let outcome = perform(&request, |_| {}).unwrap();
         assert!(outcome.invalid_pattern.is_some());
         assert!(outcome.warning.is_none());
         assert!(outcome.entries.is_empty());
@@ -758,22 +1485,21 @@ mod tests {
     #[test]
     fn exact_precedes_substring_then_fuzzy_and_results_are_bounded() {
         let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut ranking =
-            Ranking::new(MatchMode::new("ABC", Options::default(), &mut matcher).unwrap());
-        add(&mut ranking, 1, "a-b-c");
+        let mut mode = MatchMode::new("ABC", Options::default(), &mut matcher).unwrap();
+        let mut ranking = Top::new();
+        add(&mut ranking, &mut mode, 1, "a-b-c");
         for id in 2..250 {
-            add(&mut ranking, id, "outside_abc");
+            add(&mut ranking, &mut mode, id, "outside_abc");
         }
-        add(&mut ranking, 1000, "abc");
+        add(&mut ranking, &mut mode, 1000, "abc");
         let ranks: Vec<_> = ranking.finish().collect();
         assert_eq!(ranks.len(), RESULT_LIMIT);
         assert_eq!(&ranks[..3], [1000, 2, 3]);
         assert!(!ranks.contains(&1));
-        let mut ranking =
-            Ranking::new(MatchMode::new("ABC", Options::default(), &mut matcher).unwrap());
-        add(&mut ranking, 1, "a-b-c");
-        add(&mut ranking, 2, "outside_abc");
-        add(&mut ranking, 3, "abc");
+        let mut ranking = Top::new();
+        add(&mut ranking, &mut mode, 1, "a-b-c");
+        add(&mut ranking, &mut mode, 2, "outside_abc");
+        add(&mut ranking, &mut mode, 3, "abc");
         assert_eq!(ranking.finish().collect::<Vec<_>>(), [3, 2, 1]);
     }
 
@@ -804,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn recursive_search_reads_children_without_persisting_index_data() {
+    fn recursive_search_reads_children_and_reports_missing_roots() {
         let root =
             std::env::temp_dir().join(format!("altove-recursive-search-{}", std::process::id()));
         let child = root.join("child");
@@ -821,15 +1547,16 @@ mod tests {
             query_generation: 5,
             query: "report".into(),
             options: Options::default(),
+            spec: Spec::default(),
+            listing_root: None,
             source: Source::Tree {
                 root: root.clone(),
                 options: ListingOptions::default(),
             },
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        let mut matcher = Matcher::new(Config::DEFAULT);
         let mut processed = Vec::new();
-        perform(&request, &mut matcher, |count| processed.push(count)).unwrap();
+        perform(&request, |count| processed.push(count)).unwrap();
         search.request_recursive(key, 5, "report".into(), root.clone());
         let event = finished(&results);
         assert_eq!(event.key, key);
@@ -850,7 +1577,6 @@ mod tests {
 
     #[test]
     fn cancelled_search_does_not_return_matches() {
-        let mut matcher = Matcher::new(Config::DEFAULT);
         let request = Request {
             key: RequestKey {
                 view: 1,
@@ -859,6 +1585,8 @@ mod tests {
             query_generation: 1,
             query: "file".into(),
             options: Options::default(),
+            spec: Spec::default(),
+            listing_root: None,
             source: Source::Listing(Arc::new([Entry::new(
                 "file".into(),
                 "file".into(),
@@ -867,7 +1595,7 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(true)),
         };
         assert!(
-            perform(&request, &mut matcher, |_| panic!(
+            perform(&request, |_| panic!(
                 "canceled search must not report progress"
             ))
             .is_none()
@@ -882,25 +1610,221 @@ mod tests {
                 .expect("the worker must return a result")
             {
                 Event::Finished(result) => return result,
-                Event::Progress { .. } => continue,
+                Event::Progress { .. } | Event::Batch(_) | Event::ScopeChanged(_) => continue,
             }
         }
     }
 
     #[test]
     fn listing_progress_counts_processed_entries_including_nonmatches() {
-        let entries = [
-            Entry::new("match.txt".into(), "match.txt".into(), EntryKind::File),
-            Entry::new("other.txt".into(), "other.txt".into(), EntryKind::File),
-        ];
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let mode = MatchMode::new("match", Options::default(), &mut matcher).unwrap();
+        let request = listing_request(
+            "match",
+            Arc::new([
+                Entry::new("match.txt".into(), "match.txt".into(), EntryKind::File),
+                Entry::new("other.txt".into(), "other.txt".into(), EntryKind::File),
+            ]),
+        );
         let mut processed = Vec::new();
-        let matches = rank_listing(&entries, mode, &AtomicBool::new(false), &mut |count| {
-            processed.push(count);
-        })
-        .unwrap();
+        let matches = perform(&request, |count| processed.push(count)).unwrap();
         assert_eq!(processed, [1, 2]);
-        assert_eq!(matches.len(), 1);
+        assert_eq!(matches.entries.len(), 1);
+    }
+
+    fn listing_request(query: &str, entries: Arc<[Entry]>) -> Request {
+        Request {
+            key: RequestKey {
+                view: 1,
+                generation: 1,
+            },
+            query_generation: 1,
+            query: query.to_owned(),
+            options: Options::default(),
+            spec: Spec::default(),
+            listing_root: Some(PathBuf::from("root")),
+            source: Source::Listing(entries),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn parallel_and_indexed_name_ranking_match_serial_with_fuzzy_and_ties() {
+        let entries: Arc<[Entry]> = (0..PARALLEL_THRESHOLD + 1)
+            .map(|row| {
+                let name = match row {
+                    0..=4 => "prefix_abc.txt",
+                    1_025..=1_050 => "a-b-c.txt",
+                    PARALLEL_THRESHOLD => "ABC",
+                    _ => "unrelated.txt",
+                };
+                Entry::new(
+                    format!("root/{row}/{name}").into(),
+                    name.into(),
+                    EntryKind::File,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let request = listing_request("abc", entries.clone());
+        let plan = MatchPlan::new("abc", request.options).unwrap();
+        let expected = NameSearch {
+            request: &request,
+            plan: &plan,
+            entries: &entries,
+            pool: None,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let parallel = NameSearch {
+            pool: Some(&pool),
+            ..expected
+        };
+        let index = name_index::Index::for_test(entries.clone());
+        let mut report = Reporter {
+            progress: &mut |_| {},
+            batch: &mut |_| {},
+            last_batch: None,
+        };
+        let serial = rank_indexed(&expected, "abc", None, &mut report)
+            .unwrap()
+            .entries;
+        let actual = rank_indexed(&parallel, "abc", Some(&index), &mut report)
+            .unwrap()
+            .entries;
+        assert_eq!(actual, serial);
+        assert_eq!(actual[0].name, "ABC");
+        assert!(actual.iter().any(|entry| entry.name == "a-b-c.txt"));
+    }
+
+    #[test]
+    fn path_and_filter_only_use_relative_path_and_match_all_filters() {
+        let mut report = Entry::new(
+            "root/team/Report.TXT".into(),
+            "Report.TXT".into(),
+            EntryKind::File,
+        );
+        report.metadata.attributes = 0x20;
+        let mut other = Entry::new(
+            "root/other/Report.TXT".into(),
+            "Report.TXT".into(),
+            EntryKind::File,
+        );
+        other.metadata.attributes = 0x1;
+        let entries: Arc<[Entry]> = Arc::new([report, other]);
+        let mut request = listing_request("team", entries);
+        request.spec.target = Target::Path;
+        assert_eq!(perform(&request, |_| {}).unwrap().entries.len(), 1);
+        request.query = "team/report".into();
+        assert_eq!(perform(&request, |_| {}).unwrap().entries.len(), 1);
+
+        request.query.clear();
+        request.spec.filter = Filter {
+            extension: Some("txt".into()),
+            kind: Some(EntryKind::File),
+            required_attributes: 0x20,
+        };
+        let result = perform(&request, |_| {}).unwrap();
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(
+            result.entries[0].path,
+            PathBuf::from("root/team/Report.TXT")
+        );
+    }
+
+    #[test]
+    fn regex_name_candidates_keep_unicode_and_skip_only_proven_nonmatches() {
+        let entries: Arc<[Entry]> = [
+            "Search-report.json",
+            "ſearch-report.json",
+            "search-notes.txt",
+            "logs.txt",
+        ]
+        .into_iter()
+        .map(|name| Entry::new(name.into(), name.into(), EntryKind::File))
+        .collect::<Vec<_>>()
+        .into();
+        let index = name_index::Index::for_test(entries.clone());
+        let mut request = listing_request(r"search-[a-z]+\.json$", entries.clone());
+        request.options.regex = true;
+        let plan = MatchPlan::new(&request.query, request.options).unwrap();
+        let work = NameSearch {
+            request: &request,
+            plan: &plan,
+            entries: &entries,
+            pool: None,
+        };
+        let mut report = Reporter {
+            progress: &mut |_| {},
+            batch: &mut |_| {},
+            last_batch: None,
+        };
+        let rows = index
+            .regex_candidates(&request.query, true, &request.cancelled)
+            .unwrap();
+        assert!(rows.len() < 4);
+        let expected = rank_indexed(&work, &request.query, None, &mut report)
+            .unwrap()
+            .entries;
+        let actual = rank_indexed(&work, &request.query, Some(&index), &mut report)
+            .unwrap()
+            .entries;
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 2);
+        assert!(
+            index
+                .regex_candidates("s|l", true, &request.cancelled)
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "opt-in search timing comparison"]
+    fn name_search_worker_timing() {
+        const COUNT: usize = 100_000;
+        let entries: Arc<[Entry]> = (0..COUNT)
+            .map(|i| {
+                let name = if i % 1_001 == 0 {
+                    format!("search-target-{i}.txt")
+                } else {
+                    format!("search-candidate-{i}.txt")
+                };
+                Entry::new(Path::new("root").join(&name), name.into(), EntryKind::File)
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let request = listing_request("searchtarget", entries.clone());
+        let plan = MatchPlan::new(&request.query, request.options).unwrap();
+        let serial = NameSearch {
+            request: &request,
+            plan: &plan,
+            entries: &entries,
+            pool: None,
+        };
+        let pool = SEARCH_CPU.as_ref().unwrap();
+        let parallel = NameSearch {
+            pool: Some(pool),
+            ..serial
+        };
+        let mut report = Reporter {
+            progress: &mut |_| {},
+            batch: &mut |_| {},
+            last_batch: None,
+        };
+        let mut samples = [(Duration::ZERO, Duration::ZERO); 7];
+        for sample in &mut samples {
+            let started = Instant::now();
+            let first = rank_indexed(&serial, &request.query, None, &mut report).unwrap();
+            let serial_elapsed = started.elapsed();
+            let started = Instant::now();
+            let second = rank_indexed(&parallel, &request.query, None, &mut report).unwrap();
+            *sample = (serial_elapsed, started.elapsed());
+            assert_eq!(first.entries, second.entries);
+            assert_eq!(first.entries.len(), RESULT_LIMIT);
+        }
+        eprintln!(
+            "name search {COUNT} entries, 1 vs {} workers; sample times {samples:?}",
+            pool.current_num_threads()
+        );
     }
 }

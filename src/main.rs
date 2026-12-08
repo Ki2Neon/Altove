@@ -21,6 +21,9 @@ use gpui::{App, Application};
 
 fn main() {
     let mut arguments = std::env::args_os().skip(1).peekable();
+    if search::run_extract_worker(&mut arguments) {
+        return;
+    }
     if arguments
         .peek()
         .is_some_and(|argument| argument == "--restore-explorer-integration")

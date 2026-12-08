@@ -1229,52 +1229,49 @@ impl Explorer {
             )
             .children(self.visible_control(browse.0, browse.1, fit, cx))
             .when(tab.path().is_some(), |row| {
-                row.child(
-                    div()
-                        .w(px(SEARCH_WIDTH))
-                        .flex_shrink_0()
-                        .child(self.query.clone()),
-                )
-                .child(search_option_button(
-                    "match-case",
-                    "Aa",
-                    "大文字と小文字を区別",
-                    tab.search_options.match_case,
-                    |options| options.match_case = !options.match_case,
-                    cx,
-                ))
-                .child(search_option_button(
-                    "whole-word",
-                    "ab",
-                    "単語単位で一致",
-                    tab.search_options.whole_word,
-                    |options| options.whole_word = !options.whole_word,
-                    cx,
-                ))
-                .child(search_option_button(
-                    "search-regex",
-                    ".*",
-                    "正規表現",
-                    tab.search_options.regex,
-                    |options| options.regex = !options.regex,
-                    cx,
-                ))
-                .when(
-                    self.bar_mode(NESTED_SEARCH.0, fit) != DisplayMode::Hidden,
-                    |row| {
-                        row.child(
-                            self.toolbar_button(
-                                NESTED_SEARCH,
-                                ButtonState::toggle(tab.recursive),
-                                false,
-                                fit,
+                row.child(self.search_field(px(SEARCH_WIDTH), cx))
+                    .child(search_option_button(
+                        "match-case",
+                        "Aa",
+                        "大文字と小文字を区別",
+                        tab.search_options.match_case,
+                        |options| options.match_case = !options.match_case,
+                        cx,
+                    ))
+                    .child(search_option_button(
+                        "whole-word",
+                        "ab",
+                        "単語単位で一致",
+                        tab.search_options.whole_word,
+                        |options| options.whole_word = !options.whole_word,
+                        cx,
+                    ))
+                    .child(search_option_button(
+                        "search-regex",
+                        ".*",
+                        "正規表現",
+                        tab.search_options.regex,
+                        |options| options.regex = !options.regex,
+                        cx,
+                    ))
+                    .when(
+                        self.bar_mode(NESTED_SEARCH.0, fit) != DisplayMode::Hidden,
+                        |row| {
+                            row.child(
+                                self.toolbar_button(
+                                    NESTED_SEARCH,
+                                    ButtonState::toggle(tab.recursive),
+                                    false,
+                                    fit,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_recursive(!this.current().recursive, cx)
+                                    },
+                                )),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_recursive(!this.current().recursive, cx)
-                            })),
-                        )
-                    },
-                )
+                        },
+                    )
             })
     }
 
@@ -1575,6 +1572,17 @@ impl Explorer {
         let id = item.id();
         let directory = item.directory();
         let path = item.path().map(Path::to_owned);
+        let search_hit = item
+            .path()
+            .and_then(|path| tab.search_previews.get(path))
+            .map(|preview| format!("{} · {}", preview.location, preview.snippet))
+            .or_else(|| {
+                if tab.search_spec.target != crate::search::Target::Path || !tab.is_searching() {
+                    return None;
+                }
+                let relative = item.path()?.strip_prefix(tab.path()?).ok()?;
+                (relative.as_os_str() != item.name()).then(|| relative.display().to_string())
+            });
         let allow_drag =
             tab.pending.is_none() && !matches!(tab.location, Some(Location::RecycleBin));
         let can_drop = directory && path.is_some();
@@ -1584,6 +1592,7 @@ impl Explorer {
             (prefs.show_extensions, prefs.checkboxes)
         };
         let label = item_name(item, show_extensions);
+        let hit_tooltip = search_hit.as_ref().map(|hit| format!("{label} · {hit}"));
         let modified = item.modified();
         let created = item.created();
         let size = item.size();
@@ -1764,7 +1773,12 @@ impl Explorer {
                     cell.child(selection_checkbox(index, selected, cx))
                 })
                 .child(icon)
-                .tooltip(move |_, app| app.new(|_| LabelTooltip(label.clone().into())).into())
+                .tooltip(move |_, app| {
+                    app.new(|_| {
+                        LabelTooltip(hit_tooltip.clone().unwrap_or_else(|| label.clone()).into())
+                    })
+                    .into()
+                })
                 .into_any_element();
         }
         match view.layout {
@@ -1795,7 +1809,25 @@ impl Explorer {
                                             cell.child(selection_checkbox(index, selected, cx))
                                         })
                                         .children(icon.take())
-                                        .child(div().min_w_0().truncate().child(label.clone())),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .when(search_hit.is_some(), |name| {
+                                                    name.max_w(relative(0.55))
+                                                })
+                                                .child(label.clone()),
+                                        )
+                                        .when_some(search_hit.clone(), |cell, hit| {
+                                            cell.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_color(secondary)
+                                                    .child(hit),
+                                            )
+                                        }),
                                     Column::Kind => cell.text_color(secondary).child(kind.clone()),
                                     Column::Modified => {
                                         cell.text_color(secondary).child(format_date(modified))
@@ -1844,11 +1876,13 @@ impl Explorer {
                                     .text_size(secondary_size)
                                     .text_color(secondary)
                                     .truncate()
-                                    .child(if view.layout == Layout::Content {
-                                        location.unwrap_or(kind)
-                                    } else {
-                                        kind
-                                    }),
+                                    .child(search_hit.clone().unwrap_or_else(|| {
+                                        if view.layout == Layout::Content {
+                                            location.unwrap_or(kind)
+                                        } else {
+                                            kind
+                                        }
+                                    })),
                             )
                             .when(view.layout == Layout::Content, |row| {
                                 row.child(
@@ -1875,7 +1909,28 @@ impl Explorer {
                         cell.child(selection_checkbox(index, selected, cx))
                     })
                     .child(icon)
-                    .child(div().min_w_0().truncate().child(label))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(search_hit.is_some(), |name| name.max_w(relative(0.55)))
+                            .child(label),
+                    )
+                    .when_some(search_hit, |card, hit| {
+                        let secondary = color(if selected {
+                            Role::SelectionText
+                        } else {
+                            Role::Muted
+                        });
+                        card.child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_color(secondary)
+                                .child(hit),
+                        )
+                    })
             }
             _ => {
                 let caption = metrics.caption.expect("an icon layout has a caption");
@@ -1922,7 +1977,10 @@ impl Explorer {
                     .tooltip(move |_, app| app.new(|_| LabelTooltip(label.clone().into())).into())
             }
         }
-        card.into_any_element()
+        card.when_some(hit_tooltip, |card, hit| {
+            card.tooltip(move |_, app| app.new(|_| LabelTooltip(hit.clone().into())).into())
+        })
+        .into_any_element()
     }
 
     fn files(&self, prefs: ViewPrefs, metrics: Metrics, cx: &Context<Self>) -> impl IntoElement {
@@ -2138,6 +2196,11 @@ impl Explorer {
             .current()
             .selected_entry()
             .map(|item| item.name().to_string_lossy().into_owned());
+        let search_preview = self
+            .current()
+            .selected_entry()
+            .and_then(Item::path)
+            .and_then(|path| self.current().search_previews.get(path));
         let mut pane = div()
             .w(px(self.layout.info_width()))
             .text_size(px(fit.size))
@@ -2152,18 +2215,34 @@ impl Explorer {
             .border_color(color(Role::Border))
             .bg(color(Role::Panel));
         let title: gpui::SharedString = title.unwrap_or_else(|| "項目を選択".into()).into();
-        pane = pane.child(
-            div()
-                .id("info-title")
-                .flex_shrink_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .truncate()
-                .when(self.layout.info.icons_only, |row| {
-                    row.child(icon(Icon::Info, px(16.), color(Role::Muted)))
-                })
-                .when(!self.layout.info.icons_only, |row| row.child(title.clone()))
-                .tooltip(move |_, app| app.new(|_| LabelTooltip(title.clone())).into()),
-        );
+        pane = pane
+            .child(
+                div()
+                    .id("info-title")
+                    .flex_shrink_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .when(self.layout.info.icons_only, |row| {
+                        row.child(icon(Icon::Info, px(16.), color(Role::Muted)))
+                    })
+                    .when(!self.layout.info.icons_only, |row| row.child(title.clone()))
+                    .tooltip(move |_, app| app.new(|_| LabelTooltip(title.clone())).into()),
+            )
+            .when_some(search_preview, |pane, matched| {
+                pane.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_size(secondary_size)
+                        .child(matched.location.clone())
+                        .child(
+                            div()
+                                .text_color(color(Role::Muted))
+                                .child(matched.snippet.clone()),
+                        ),
+                )
+            });
         let smooth = self.settings.0.0.borrow().appearance.smooth_wheel;
         let view = cx.entity_id();
         if details {
@@ -2426,8 +2505,20 @@ impl Render for Explorer {
             "検索中…".into()
         } else if let Some(error) = &tab.search_error {
             format!("正規表現が無効 · {error}")
-        } else if let Some(warning) = &tab.warning {
+        } else if tab.search_skipped > 0 {
+            let partial = format!(
+                "{} 件 · 未検索 {} 件",
+                tab.results.len(),
+                tab.search_skipped
+            );
+            tab.search_warning.as_ref().map_or_else(
+                || partial.clone(),
+                |warning| format!("{partial} · {warning}"),
+            )
+        } else if let Some(warning) = tab.search_warning.as_ref().or(tab.warning.as_ref()) {
             warning.clone()
+        } else if tab.is_searching() && tab.results.len() == 100 {
+            format!("上位100件 · {} 件選択", tab.selected.len())
         } else {
             format!(
                 "{} 件 · {} 件選択",
@@ -2451,7 +2542,8 @@ impl Render for Explorer {
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
-                    && (this.finish_column_resize(true, window, cx)
+                    && (this.dismiss_search_options(window, cx)
+                        || this.finish_column_resize(true, window, cx)
                         || this.cancel_marquee(window, cx))
                 {
                     window.prevent_default();
@@ -2863,18 +2955,18 @@ fn button(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ButtonState {
+pub(super) enum ButtonState {
     Disabled,
     Off,
     On,
 }
 
 impl ButtonState {
-    fn from_enabled(enabled: bool) -> Self {
+    pub(super) fn from_enabled(enabled: bool) -> Self {
         if enabled { Self::Off } else { Self::Disabled }
     }
 
-    fn toggle(on: bool) -> Self {
+    pub(super) fn toggle(on: bool) -> Self {
         if on { Self::On } else { Self::Off }
     }
 
@@ -2912,7 +3004,11 @@ fn search_option_button(
         }))
 }
 
-fn button_frame(id: impl Into<gpui::ElementId>, state: ButtonState, red: bool) -> Stateful<Div> {
+pub(super) fn button_frame(
+    id: impl Into<gpui::ElementId>,
+    state: ButtonState,
+    red: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .px_2()
