@@ -1337,6 +1337,7 @@ fn restored_dirty(
     let identities = base.file_identities.as_ref()?;
     let mut dirty = Dirty::default();
     let mut changed_ids = HashMap::<u64, IdentityChange>::new();
+    let mut live_names = Vec::new();
     let mut verified_ancestors = HashMap::new();
     for change in paths {
         let path = change.path;
@@ -1357,6 +1358,7 @@ fn restored_dirty(
                 // entry before reusing possible hard-link aliases elsewhere.
                 let id = super::local_directory::file_id(&path)?;
                 changed_ids.entry(id).or_default().relist_parent = true;
+                live_names.push((id, path.clone()));
             }
         }
         if let Some(frontier) = path
@@ -1382,6 +1384,9 @@ fn restored_dirty(
             if let Ok(metadata) = fs::symlink_metadata(&path) {
                 let id = super::local_directory::file_id(&path)?;
                 changed_ids.entry(id).or_default().relist_parent = true;
+                if !metadata.is_dir() {
+                    live_names.push((id, path.clone()));
+                }
                 if change.subtree && metadata.is_dir() {
                     // Resolve aliases using the old directory IDs. A genuinely
                     // new path is discovered by re-opening its parent and has
@@ -1412,6 +1417,10 @@ fn restored_dirty(
                     .find(|(entry, old_id)| **old_id == id && can_descend(entry));
                 if let Some((entry, _)) = matching {
                     dirty.subtrees.insert(entry.path.clone());
+                }
+                if let Some(id) = super::local_directory::file_id(&path) {
+                    changed_ids.entry(id).or_default().relist_parent = true;
+                    live_names.push((id, path.clone()));
                 }
                 dirty.dirs.insert(known.to_owned());
                 continue;
@@ -1455,14 +1464,43 @@ fn restored_dirty(
         && progress.check_memory(parallel_memory).is_ok())
     .then(directory_pool)
     .flatten();
-    dirty.merge(replay_identity_changes(
+    let replay = replay_identity_changes(
         &base.directories,
         &identities.files,
         &changed_ids,
         progress,
         pool,
-    )?);
-    (!dirty.all).then_some(dirty)
+    )?;
+    dirty.merge(replay.dirty);
+    if dirty.all {
+        return None;
+    }
+    let mut link_names: HashMap<u64, Vec<&Path>> = changed_ids
+        .iter()
+        .filter(|(_, change)| change.hard_link_change)
+        .map(|(&id, _)| (id, Vec::new()))
+        .collect();
+    if link_names.is_empty() {
+        return Some(dirty);
+    }
+    for (id, name) in live_names
+        .iter()
+        .map(|(id, name)| (*id, name.as_path()))
+        .chain(replay.saved_links)
+    {
+        if let Some(representatives) = link_names.get_mut(&id) {
+            representatives.push(name);
+        }
+    }
+    resolve_changed_links(
+        key,
+        base,
+        link_names,
+        &mut verified_ancestors,
+        progress,
+        &mut dirty,
+    )?;
+    Some(dirty)
 }
 
 #[derive(Default)]
@@ -1473,15 +1511,21 @@ struct IdentityChange {
     hard_link_change: bool,
 }
 
-fn replay_identity_changes(
-    directories: &Directories,
+#[derive(Default)]
+struct IdentityReplay<'a> {
+    dirty: Dirty,
+    saved_links: Vec<(u64, &'a Path)>,
+}
+
+fn replay_identity_changes<'a>(
+    directories: &'a Directories,
     files: &checkpoint::Identities,
     changes: &HashMap<u64, IdentityChange>,
     progress: &ScanProgress<'_>,
     pool: Option<&rayon::ThreadPool>,
-) -> Option<Dirty> {
+) -> Option<IdentityReplay<'a>> {
     let started = catalogue_timing();
-    let collect = |mut dirty: Dirty, (parent, ids): (&PathBuf, &Arc<[u64]>)| {
+    let collect = |mut replay: IdentityReplay<'a>, (parent, ids): (&PathBuf, &Arc<[u64]>)| {
         progress.check().ok()?;
         let listing = LazyCell::new(|| directories.get(parent).map(Arc::as_ref));
         let mut relist_parent = false;
@@ -1492,49 +1536,45 @@ fn replay_identity_changes(
             let Some(change) = changes.get(id) else {
                 continue;
             };
-            // A hard-link topology change can introduce paths absent from the checkpoint.
             if change.hard_link_change {
-                #[cfg(feature = "search-perf")]
-                if super::search_performance_trace() {
-                    let kind = (*listing)
-                        .and_then(|entries| entries.get(index))
-                        .map(|entry| entry.kind);
-                    eprintln!("altove_perf search_checkpoint_identity_rejected hard-link {kind:?}");
+                let entry = (*listing)?.get(index)?;
+                if entry.kind == EntryKind::File {
+                    replay.saved_links.push((*id, &entry.path));
                 }
-                return None;
             }
             relist_parent |= change.relist_parent;
             if change.relist_directory || change.relist_subtree {
                 let entry = (*listing)?.get(index)?;
                 if can_descend(entry) {
                     if change.relist_subtree {
-                        dirty.subtrees.insert(entry.path.clone());
+                        replay.dirty.subtrees.insert(entry.path.clone());
                     } else {
-                        dirty.dirs.insert(entry.path.clone());
+                        replay.dirty.dirs.insert(entry.path.clone());
                     }
-                    if dirty.dirs.len() + dirty.subtrees.len() > MAX_DIRTY_PATHS {
+                    if replay.dirty.dirs.len() + replay.dirty.subtrees.len() > MAX_DIRTY_PATHS {
                         return None;
                     }
                 }
             }
         }
         if relist_parent {
-            dirty.dirs.insert(parent.clone());
+            replay.dirty.dirs.insert(parent.clone());
         }
-        (dirty.dirs.len() + dirty.subtrees.len() <= MAX_DIRTY_PATHS).then_some(dirty)
+        (replay.dirty.dirs.len() + replay.dirty.subtrees.len() <= MAX_DIRTY_PATHS).then_some(replay)
     };
-    let dirty = if let Some(pool) = pool {
+    let replay = if let Some(pool) = pool {
         pool.install(|| {
             files
                 .par_iter()
-                .try_fold(Dirty::default, collect)
-                .try_reduce(Dirty::default, |mut left, right| {
-                    left.merge(right);
-                    (!left.all).then_some(left)
+                .try_fold(IdentityReplay::default, collect)
+                .try_reduce(IdentityReplay::default, |mut left, right| {
+                    left.dirty.merge(right.dirty);
+                    left.saved_links.extend(right.saved_links);
+                    (!left.dirty.all).then_some(left)
                 })
         })
     } else {
-        files.iter().try_fold(Dirty::default(), collect)
+        files.iter().try_fold(IdentityReplay::default(), collect)
     };
     if let Some(started) = started {
         eprintln!(
@@ -1544,7 +1584,70 @@ fn replay_identity_changes(
             u8::from(pool.is_some()),
         );
     }
-    dirty
+    replay
+}
+
+fn resolve_changed_links<'a>(
+    key: &Key,
+    base: &'a Snapshot,
+    names: HashMap<u64, Vec<&Path>>,
+    verified_ancestors: &mut HashMap<&'a Path, bool>,
+    progress: &ScanProgress<'_>,
+    dirty: &mut Dirty,
+) -> Option<()> {
+    let identities = base.file_identities.as_ref()?;
+    let started = catalogue_timing();
+    let count = names.len();
+    for (id, mut representatives) in names {
+        representatives.sort_unstable();
+        representatives.dedup();
+        let mut parents = None;
+        for representative in representatives {
+            progress.check().ok()?;
+            if let Some(listing) =
+                super::local_directory::link_parents(&key.root, representative, id)
+            {
+                parents = Some(listing);
+                break;
+            }
+        }
+        let Some(parents) = parents else {
+            if started.is_some() {
+                eprintln!("altove_perf search_checkpoint_identity_rejected hard-link");
+            }
+            return None;
+        };
+        for parent in parents {
+            progress.check().ok()?;
+            if is_cache_path(&parent) {
+                continue;
+            }
+            if let Some(owner) = base.branch_owner(&parent) {
+                dirty.dirs.insert(owner.to_owned());
+            } else if base.directories.contains_key(&parent) {
+                dirty.dirs.insert(parent);
+            } else if let Some(frontier) = parent
+                .ancestors()
+                .find(|path| identities.denied.contains_key(*path))
+            {
+                dirty.subtrees.insert(frontier.to_owned());
+            } else if let Some(ancestor) =
+                revalidate_exclusion(key, base, &parent, progress, verified_ancestors).ok()?
+            {
+                dirty.subtrees.insert(ancestor);
+            }
+            if dirty.dirs.len() + dirty.subtrees.len() > MAX_DIRTY_PATHS {
+                return None;
+            }
+        }
+    }
+    if let Some(started) = started {
+        eprintln!(
+            "altove_perf search_checkpoint_hard_links_resolved {:.3} {count}",
+            elapsed_ms(started),
+        );
+    }
+    Some(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3124,7 +3227,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restored_identity_fanout_matches_serial_and_rejects_link_topology_changes() {
+    fn restored_identity_fanout_matches_serial_for_hard_link_changes() {
         let root = PathBuf::from("scope");
         let left = root.join("left");
         let right = root.join("right");
@@ -3143,12 +3246,16 @@ mod tests {
             ),
             (
                 left.clone(),
-                Arc::from([Entry::new(left_link, "first.txt".into(), EntryKind::File)]),
+                Arc::from([Entry::new(
+                    left_link.clone(),
+                    "first.txt".into(),
+                    EntryKind::File,
+                )]),
             ),
             (
                 right.clone(),
                 Arc::from([
-                    Entry::new(right_link, "second.txt".into(), EntryKind::File),
+                    Entry::new(right_link.clone(), "second.txt".into(), EntryKind::File),
                     Entry::new(nested.clone(), "nested".into(), EntryKind::Directory),
                 ]),
             ),
@@ -3192,18 +3299,28 @@ mod tests {
             .build()
             .unwrap();
         for pool in [None, Some(&pool)] {
-            let dirty =
+            let replay =
                 replay_identity_changes(&dirs, &identities, &changes, &progress, pool).unwrap();
             assert_eq!(
-                dirty.dirs,
+                replay.dirty.dirs,
                 HashSet::from([left.clone(), right.clone(), directory.clone()])
             );
-            assert_eq!(dirty.subtrees, HashSet::from([nested.clone()]));
+            assert_eq!(replay.dirty.subtrees, HashSet::from([nested.clone()]));
+            assert!(replay.saved_links.is_empty());
         }
         changes.get_mut(&42).unwrap().hard_link_change = true;
-        assert!(
-            replay_identity_changes(&dirs, &identities, &changes, &progress, Some(&pool)).is_none()
-        );
+        for pool in [None, Some(&pool)] {
+            let replay =
+                replay_identity_changes(&dirs, &identities, &changes, &progress, pool).unwrap();
+            assert_eq!(
+                replay.dirty.dirs,
+                HashSet::from([left.clone(), right.clone(), directory.clone()])
+            );
+            assert_eq!(
+                replay.saved_links.into_iter().collect::<HashSet<_>>(),
+                HashSet::from([(42, left_link.as_path()), (42, right_link.as_path())])
+            );
+        }
     }
 
     #[test]

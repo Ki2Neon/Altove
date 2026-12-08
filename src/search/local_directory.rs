@@ -23,10 +23,15 @@ pub(super) fn read_identified(path: &Path) -> io::Result<LocalDirectory> {
 }
 
 #[cfg(windows)]
-pub(super) use windows_directory::file_id;
+pub(super) use windows_directory::{file_id, link_parents};
 
 #[cfg(not(windows))]
 pub(super) fn file_id(_: &Path) -> Option<u64> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(super) fn link_parents(_: &Path, _: &Path, _: u64) -> Option<Vec<PathBuf>> {
     None
 }
 
@@ -128,31 +133,37 @@ impl ChildPaths {
 mod windows_directory {
     use std::{
         cell::RefCell,
+        collections::HashSet,
         ffi::OsString,
         fs::{File, OpenOptions},
         io,
         mem::{align_of, offset_of, size_of, size_of_val},
-        os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
-        path::Path,
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::OpenOptionsExt,
+            io::AsRawHandle,
+        },
+        path::{Component, Path, PathBuf, Prefix},
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     use windows::{
         Win32::{
             Foundation::{
-                ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
-                ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-                ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, HANDLE,
+                ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF,
+                ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
+                ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, HANDLE,
             },
             Storage::FileSystem::{
-                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
-                FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileAttributeTagInfo,
-                FileFullDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo,
-                GetFileInformationByHandleEx,
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TAG_INFO,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+                FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+                FileAttributeTagInfo, FileFullDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo,
+                FindClose, FindFirstFileNameW, FindNextFileNameW, GetFileInformationByHandle,
+                GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
             },
         },
-        core::HRESULT,
+        core::{HRESULT, PCWSTR, PWSTR},
     };
 
     use super::{ChildPaths, invalid_directory};
@@ -161,14 +172,24 @@ mod windows_directory {
     const HEADER_SIZE: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
     const BUFFER_SIZE: usize = 64 * 1024;
     const NAME_SURROGATE: u32 = 0x2000_0000;
+    const MAX_LINKS: usize = 1_024;
+    const PATH_BUFFER_UNITS: usize = 32_768;
+    const BACKSLASH: u16 = b'\\' as u16;
 
     pub(in crate::search) fn file_id(path: &Path) -> Option<u64> {
+        file_identity(&open_without_follow(path)?).map(|(_, id)| id)
+    }
+
+    fn open_without_follow(path: &Path) -> Option<File> {
         let (_, flags) = enumeration_options();
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES.0)
             .custom_flags(flags)
             .open(path)
-            .ok()?;
+            .ok()
+    }
+
+    fn file_identity(file: &File) -> Option<(u64, u64)> {
         let mut info = FILE_ID_INFO::default();
         // The no-follow handle identifies the same leaf named by the event.
         unsafe {
@@ -180,13 +201,206 @@ mod windows_directory {
             )
         }
         .ok()?;
-        ntfs_id(&info.FileId.Identifier)
+        Some((info.VolumeSerialNumber, ntfs_id(&info.FileId.Identifier)?))
     }
 
     fn ntfs_id(identifier: &[u8]) -> Option<u64> {
         let (low, high) = identifier.split_first_chunk::<8>()?;
         let id = u64::from_le_bytes(*low);
         (id != 0 && high == [0; 8]).then_some(id)
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct LinkInfo {
+        volume: u64,
+        id: u64,
+        count: usize,
+    }
+
+    fn link_info(file: &File) -> Option<LinkInfo> {
+        let (volume, id) = file_identity(file)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The Rust file owns this live no-follow handle throughout the call.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+        let count = info.nNumberOfLinks as usize;
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | REPARSE_POINT) == 0
+            && (1..=MAX_LINKS).contains(&count))
+        .then_some(LinkInfo { volume, id, count })
+    }
+
+    struct LinkSearch(HANDLE);
+
+    impl Drop for LinkSearch {
+        fn drop(&mut self) {
+            // Only a successful FindFirstFileNameW creates this search handle.
+            let _ = unsafe { FindClose(self.0) };
+        }
+    }
+
+    pub(in crate::search) fn link_parents(
+        scope: &Path,
+        known_path: &Path,
+        expected_id: u64,
+    ) -> Option<Vec<PathBuf>> {
+        let drive = absolute_disk(scope)?;
+        if absolute_disk(known_path)? != drive || !known_path.parent()?.starts_with(scope) {
+            return None;
+        }
+        let root = PathBuf::from(OsString::from_wide(&[
+            u16::from(drive),
+            b':' as u16,
+            BACKSLASH,
+        ]));
+        let representative = open_without_follow(known_path)?;
+        let expected = link_info(&representative)?;
+        if expected.id != expected_id {
+            return None;
+        }
+        let mut buffer = vec![0; PATH_BUFFER_UNITS];
+        let volume_root = open_without_follow(&root)?;
+        if file_identity(&volume_root)?.0 != expected.volume
+            || !matches_volume_path(&volume_root, &root, &root, &mut buffer)
+            || !matches_volume_path(&representative, &root, known_path, &mut buffer)
+        {
+            return None;
+        }
+        if scope != root.as_path() {
+            let scoped = open_without_follow(scope)?;
+            if file_identity(&scoped)?.0 != expected.volume
+                || !matches_volume_path(&scoped, &root, scope, &mut buffer)
+            {
+                return None;
+            }
+        }
+
+        let mut name = vec![BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+        name.extend(
+            known_path
+                .as_os_str()
+                .encode_wide()
+                .map(|unit| if unit == b'/' as u16 { BACKSLASH } else { unit }),
+        );
+        if name.contains(&0) || name.len() >= PATH_BUFFER_UNITS {
+            return None;
+        }
+        name.push(0);
+        let mut length = buffer.len() as u32;
+        buffer[0] = 0;
+        // Both UTF-16 buffers remain live, and length is the writable buffer capacity.
+        let search = LinkSearch(
+            unsafe {
+                FindFirstFileNameW(
+                    PCWSTR(name.as_ptr()),
+                    0,
+                    &mut length,
+                    PWSTR(buffer.as_mut_ptr()),
+                )
+            }
+            .ok()?,
+        );
+        let mut seen = HashSet::with_capacity(expected.count);
+        let mut parents = HashSet::new();
+        loop {
+            if length as usize > buffer.len() {
+                return None;
+            }
+            let end = buffer.iter().position(|&unit| unit == 0)?;
+            let path = volume_member(&root, &buffer[..end])?;
+            let parent = path.parent()?;
+            if seen.len() == expected.count || !seen.insert(path.clone()) {
+                return None;
+            }
+            if parent.starts_with(scope) {
+                if path.as_path() != known_path {
+                    let file = open_without_follow(&path)?;
+                    if link_info(&file)? != expected
+                        || !matches_volume_path(&file, &root, &path, &mut buffer)
+                    {
+                        return None;
+                    }
+                }
+                parents.insert(parent.to_owned());
+            } else if possibly_within_scope(parent, scope) {
+                return None;
+            }
+            length = buffer.len() as u32;
+            buffer[0] = 0;
+            // The search owns a live handle, and the UTF-16 buffer is writable.
+            match unsafe { FindNextFileNameW(search.0, &mut length, PWSTR(buffer.as_mut_ptr())) } {
+                Ok(()) => {}
+                Err(error) if error.code() == HRESULT::from_win32(ERROR_HANDLE_EOF.0) => break,
+                Err(_) => return None,
+            }
+        }
+        let reopened = open_without_follow(known_path)?;
+        if seen.len() != expected.count
+            || !seen.contains(known_path)
+            || link_info(&representative)? != expected
+            || link_info(&reopened)? != expected
+            || !matches_volume_path(&reopened, &root, known_path, &mut buffer)
+        {
+            return None;
+        }
+        let mut parents: Vec<_> = parents.into_iter().collect();
+        parents.sort_unstable();
+        Some(parents)
+    }
+
+    fn absolute_disk(path: &Path) -> Option<u8> {
+        let mut components = path.components();
+        let Component::Prefix(prefix) = components.next()? else {
+            return None;
+        };
+        let Prefix::Disk(drive) = prefix.kind() else {
+            return None;
+        };
+        (components.next() == Some(Component::RootDir)
+            && components.all(|part| matches!(part, Component::Normal(_))))
+        .then_some(drive)
+    }
+
+    fn matches_volume_path(file: &File, root: &Path, path: &Path, buffer: &mut [u16]) -> bool {
+        // VOLUME_NAME_NONE provides the actual volume-relative name, independent of its mount.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), buffer, VOLUME_NAME_NONE)
+        } as usize;
+        length != 0
+            && length < buffer.len()
+            && volume_member(root, &buffer[..length]).as_deref() == Some(path)
+    }
+
+    fn volume_member(root: &Path, name: &[u16]) -> Option<PathBuf> {
+        let relative = name.strip_prefix(&[BACKSLASH])?;
+        if relative.is_empty() {
+            return Some(root.to_owned());
+        }
+        let valid = relative.split(|&unit| unit == BACKSLASH).all(|part| {
+            !part.is_empty()
+                && part != [b'.' as u16]
+                && part != [b'.' as u16, b'.' as u16]
+                && !part
+                    .iter()
+                    .any(|&unit| unit == 0 || unit == b':' as u16 || unit == b'/' as u16)
+        });
+        valid.then(|| root.join(OsString::from_wide(relative)))
+    }
+
+    fn possibly_within_scope(path: &Path, scope: &Path) -> bool {
+        let mut path = path.components();
+        scope.components().all(|part| {
+            let Some(candidate) = path.next() else {
+                return false;
+            };
+            if candidate == part {
+                return true;
+            }
+            let (Component::Normal(candidate), Component::Normal(part)) = (candidate, part) else {
+                return false;
+            };
+            let candidate = candidate.as_encoded_bytes();
+            let part = part.as_encoded_bytes();
+            !candidate.is_ascii() || !part.is_ascii() || candidate.eq_ignore_ascii_case(part)
+        })
     }
 
     thread_local! {
@@ -629,6 +843,31 @@ mod windows_directory {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
+        }
+
+        #[test]
+        fn hard_link_parents_require_current_file_identity_and_scope() {
+            let fixture = Fixture::new();
+            let left = fixture.0.join("left");
+            let right = fixture.0.join("right");
+            fs::create_dir(&left).unwrap();
+            fs::create_dir(&right).unwrap();
+            let representative = left.join("source.txt");
+            fs::write(&representative, b"linked").unwrap();
+            fs::hard_link(&representative, right.join("alias.txt")).unwrap();
+            let expected = file_id(&representative).unwrap();
+            assert_eq!(
+                link_parents(&fixture.0, &representative, expected),
+                Some(vec![left.clone(), right])
+            );
+            assert_eq!(
+                link_parents(&left, &representative, expected),
+                Some(vec![left.clone()])
+            );
+
+            fs::rename(&representative, left.join("old.txt")).unwrap();
+            fs::write(&representative, b"replacement").unwrap();
+            assert!(link_parents(&fixture.0, &representative, expected).is_none());
         }
 
         #[test]
