@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     io,
+    ops::Range,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -12,11 +13,17 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{Directories, Entry, EntryKind, EntryMetadata, ScanProgress, Snapshot, entry_memory};
+use super::{
+    Directories, Entry, EntryKind, EntryMetadata, ScanProgress, Snapshot, can_descend, entry_memory,
+};
 use crate::search::{disk_index, journal, local_directory::ChildPaths, resident_watch};
 
+mod layout;
+use layout::{LayoutBuilder, RecordOrder, Run};
+
 const LEGACY_VERSION: u8 = 2;
-const VERSION: u8 = 3;
+const COMPACT_VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const PAGE_ROWS: usize = 256;
 const BUNDLE_BYTES: usize = 1024 * 1024;
 const WIDE_STRING: u32 = 1 << 31;
@@ -54,7 +61,7 @@ impl Stamp {
 
     pub(super) fn parse(raw: &[u8], limit: usize) -> Option<Self> {
         let stamp: Self = serde_json::from_slice(raw).ok()?;
-        (matches!(stamp.version, LEGACY_VERSION | VERSION)
+        (matches!(stamp.version, LEGACY_VERSION | COMPACT_VERSION | VERSION)
             && stamp.memory <= limit
             && stamp.directories > 0)
             .then_some(stamp)
@@ -72,8 +79,9 @@ pub(super) fn pages<'a>(
     root: &'a Path,
     dirs: &'a Directories,
     ids: &'a FileIdentities,
+    ranges: &'a HashMap<PathBuf, Range<usize>>,
 ) -> impl Iterator<Item = Vec<u8>> + 'a {
-    let mut records = records(root, dirs, ids).peekable();
+    let mut records = records(root, dirs, ids, ranges).peekable();
     std::iter::from_fn(move || {
         records.peek()?;
         let mut bytes = Vec::with_capacity(BUNDLE_BYTES);
@@ -93,9 +101,12 @@ fn records<'a>(
     root: &'a Path,
     dirs: &'a Directories,
     ids: &'a FileIdentities,
+    ranges: &'a HashMap<PathBuf, Range<usize>>,
 ) -> impl Iterator<Item = Vec<u8>> + 'a {
     let entries = dirs.iter().flat_map(move |(path, rows)| {
         let file_ids = &ids.files[path];
+        let range = &ranges[path];
+        let mut position = range.start;
         let path = path.strip_prefix(root).expect("checkpoint path in scope");
         let blocks = rows.len().div_ceil(PAGE_ROWS).max(1);
         (0..blocks).map(move |block| {
@@ -125,11 +136,19 @@ fn records<'a>(
                 output[flags_offset] = flags;
                 string(&mut output, &row.name);
             }
+            if start == 0 {
+                write_range(&mut output, range);
+            }
+            write_runs(&mut output, &rows[start..end], &mut position, ranges);
+            if end == rows.len() {
+                debug_assert_eq!(position, range.end);
+            }
             output
         })
     });
     entries.chain(ids.denied.iter().map(move |(path, code)| {
         let mut output = Vec::new();
+        let range = &ranges[path];
         let path = path
             .strip_prefix(root)
             .expect("checkpoint frontier in scope");
@@ -137,8 +156,51 @@ fn records<'a>(
         output.extend_from_slice(&code.to_le_bytes());
         output.extend_from_slice(&0_u32.to_le_bytes());
         output.extend_from_slice(&0_u16.to_le_bytes());
+        write_range(&mut output, range);
+        output.extend_from_slice(&0_u16.to_le_bytes());
         output
     }))
+}
+
+fn write_range(output: &mut Vec<u8>, range: &Range<usize>) {
+    output.extend_from_slice(&(range.start as u32).to_le_bytes());
+    output.extend_from_slice(&(range.end as u32).to_le_bytes());
+}
+
+fn write_runs(
+    output: &mut Vec<u8>,
+    rows: &[Entry],
+    position: &mut usize,
+    ranges: &HashMap<PathBuf, Range<usize>>,
+) {
+    let run_count_offset = output.len();
+    output.extend_from_slice(&0_u16.to_le_bytes());
+    let mut run_count = 0_u16;
+    let mut first = *position;
+    let mut len = 0_u16;
+    for row in rows {
+        len += 1;
+        *position += 1;
+        if can_descend(row) {
+            let children = &ranges[&row.path];
+            debug_assert_eq!(children.start, *position);
+            if children.end != *position {
+                output.extend_from_slice(&(first as u32).to_le_bytes());
+                output.extend_from_slice(&len.to_le_bytes());
+                run_count += 1;
+                *position = children.end;
+                first = *position;
+                len = 0;
+            }
+        }
+    }
+    if len != 0 {
+        output.extend_from_slice(&(first as u32).to_le_bytes());
+        output.extend_from_slice(&len.to_le_bytes());
+        run_count += 1;
+    }
+    output[run_count_offset..run_count_offset + size_of::<u16>()]
+        .copy_from_slice(&run_count.to_le_bytes());
 }
 
 fn string(output: &mut Vec<u8>, value: &std::ffi::OsStr) {
@@ -281,11 +343,13 @@ struct Page {
     rows: Vec<Entry>,
     ids: Vec<u64>,
     denied: Option<i32>,
+    order: Option<RecordOrder>,
 }
 
-fn parse_page<const COMPACT: bool>(
+fn parse_page<const COMPACT: bool, const LAYOUT: bool>(
     root: &Path,
     bytes: &[u8],
+    total_rows: usize,
     progress: &ScanProgress<'_>,
 ) -> Option<Page> {
     let mut reader = Reader(bytes);
@@ -376,6 +440,11 @@ fn parse_page<const COMPACT: bool>(
         rows.push(entry);
         ids.push(id);
     }
+    let order = if LAYOUT {
+        Some(parse_order(&mut reader, start, count, total_rows)?)
+    } else {
+        None
+    };
     if !reader.0.is_empty() {
         return None;
     }
@@ -389,12 +458,63 @@ fn parse_page<const COMPACT: bool>(
         rows,
         ids,
         denied: (code != 0).then_some(code),
+        order,
     })
 }
 
-fn parse_bundle<const COMPACT: bool>(
+fn parse_order(
+    reader: &mut Reader<'_>,
+    start: usize,
+    count: usize,
+    total_rows: usize,
+) -> Option<RecordOrder> {
+    let range = if start == 0 {
+        let first = u32::from_le_bytes(reader.take()?) as usize;
+        let end = u32::from_le_bytes(reader.take()?) as usize;
+        if first > end || end > total_rows {
+            return None;
+        }
+        Some(first..end)
+    } else {
+        if !start.is_multiple_of(PAGE_ROWS) || count == 0 {
+            return None;
+        }
+        None
+    };
+    let run_count = usize::from(u16::from_le_bytes(reader.take()?));
+    if run_count > count {
+        return None;
+    }
+    let mut runs = Vec::with_capacity(run_count);
+    let mut previous_end = None;
+    let mut row_count = 0;
+    for _ in 0..run_count {
+        let first = u32::from_le_bytes(reader.take()?);
+        let len = u16::from_le_bytes(reader.take()?);
+        let end = first.checked_add(u32::from(len))?;
+        if len == 0
+            || end as usize > total_rows
+            || previous_end.is_some_and(|previous| previous >= first)
+            || range
+                .as_ref()
+                .is_some_and(|range| (first as usize) < range.start || end as usize > range.end)
+        {
+            return None;
+        }
+        row_count += usize::from(len);
+        if row_count > count {
+            return None;
+        }
+        previous_end = Some(end);
+        runs.push(Run { first, len });
+    }
+    (row_count == count).then_some(RecordOrder { range, runs })
+}
+
+fn parse_bundle<const COMPACT: bool, const LAYOUT: bool>(
     root: &Path,
     bytes: &[u8],
+    total_rows: usize,
     progress: &ScanProgress<'_>,
 ) -> Option<Vec<Page>> {
     let mut reader = Reader(bytes);
@@ -403,7 +523,9 @@ fn parse_bundle<const COMPACT: bool>(
         let size = u32::from_le_bytes(reader.take()?) as usize;
         let (record, remaining) = reader.0.split_at_checked(size)?;
         reader.0 = remaining;
-        pages.push(parse_page::<COMPACT>(root, record, progress)?);
+        pages.push(parse_page::<COMPACT, LAYOUT>(
+            root, record, total_rows, progress,
+        )?);
     }
     (!pages.is_empty()).then_some(pages)
 }
@@ -423,10 +545,20 @@ pub(super) fn restore(
         limit,
     };
     let pool = super::directory_pool();
-    let pages = if stamp.version == VERSION {
-        pages.decode(|bytes| parse_bundle::<true>(root, bytes, &progress), pool)?
-    } else {
-        pages.decode(|bytes| parse_bundle::<false>(root, bytes, &progress), pool)?
+    let pages = match stamp.version {
+        VERSION => pages.decode(
+            |bytes| parse_bundle::<true, true>(root, bytes, stamp.rows, &progress),
+            pool,
+        )?,
+        COMPACT_VERSION => pages.decode(
+            |bytes| parse_bundle::<true, false>(root, bytes, stamp.rows, &progress),
+            pool,
+        )?,
+        LEGACY_VERSION => pages.decode(
+            |bytes| parse_bundle::<false, false>(root, bytes, stamp.rows, &progress),
+            pool,
+        )?,
+        _ => return Ok(None),
     };
     Ok(pages.and_then(|pages| assemble(root, stamp, pages, progress)))
 }
@@ -437,11 +569,19 @@ fn assemble(
     pages: Vec<Vec<Page>>,
     progress: ScanProgress<'_>,
 ) -> Option<Snapshot> {
+    if progress.processed.load(Ordering::Relaxed) != stamp.rows {
+        return None;
+    }
     let count = pages.iter().map(Vec::len).sum();
     let capacity = stamp.directories.min(count);
     let mut directories = HashMap::with_capacity(capacity);
     let mut files = HashMap::with_capacity(capacity);
     let mut denied = HashMap::new();
+    let mut layout = if stamp.version == VERSION {
+        Some(LayoutBuilder::new(stamp.rows, capacity)?)
+    } else {
+        None
+    };
     let mut pages = pages.into_iter().flatten().peekable();
     while let Some(Page {
         path,
@@ -449,6 +589,7 @@ fn assemble(
         mut rows,
         mut ids,
         denied: error,
+        mut order,
     }) = pages.next()
     {
         progress.check().ok()?;
@@ -456,6 +597,9 @@ fn assemble(
             return None;
         }
         if let Some(error) = error {
+            if let Some(layout) = &mut layout {
+                layout.add_denied(&path, order?)?;
+            }
             denied.insert(path, error);
             continue;
         }
@@ -468,32 +612,65 @@ fn assemble(
             {
                 return None;
             }
+            match (&mut order, page.order) {
+                (Some(order), Some(RecordOrder { range: None, runs })) => {
+                    append_runs(&mut order.runs, runs)?;
+                }
+                (None, None) => {}
+                _ => return None,
+            }
             rows.extend(page.rows);
             ids.extend(page.ids);
         }
+        let rows: Arc<[Entry]> = rows.into();
+        if let Some(layout) = &mut layout {
+            layout.add_directory(&path, &rows, order?)?;
+        }
         files.insert(path.clone(), ids.into());
-        directories.insert(path, rows.into());
+        directories.insert(path, rows);
     }
-    if directories.len() != stamp.directories
-        || !directories.contains_key(root)
-        || progress.processed.load(Ordering::Relaxed) != stamp.rows
-    {
+    if directories.len() != stamp.directories || !directories.contains_key(root) {
         return None;
     }
+    let (ranges, rows, coverage) = if let Some(layout) = layout {
+        let layout = layout.finish(root, denied.len())?;
+        (layout.ranges, layout.rows, layout.coverage)
+    } else {
+        (Arc::default(), Arc::default(), Default::default())
+    };
     Some(Snapshot {
         directories: Arc::new(directories),
-        ranges: Arc::default(),
-        rows: Arc::default(),
+        ranges,
+        rows,
         metadata: Arc::default(),
         metadata_memory: 0,
         folder_deltas: Arc::default(),
         delta: Arc::default(),
         delta_memory: 0,
-        coverage: Default::default(),
+        coverage,
         memory: progress.memory.into_inner(),
         file_identities: Some(Arc::new(FileIdentities { files, denied })),
         restored: true,
     })
+}
+
+fn append_runs(base: &mut Vec<Run>, next: Vec<Run>) -> Option<()> {
+    for run in next {
+        if let Some(last) = base.last_mut() {
+            let end = last.first.checked_add(u32::from(last.len))?;
+            if end > run.first {
+                return None;
+            }
+            if end == run.first
+                && let Some(len) = last.len.checked_add(run.len)
+            {
+                last.len = len;
+                continue;
+            }
+        }
+        base.push(run);
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -523,7 +700,10 @@ mod tests {
             files: HashMap::from([(root.to_owned(), Arc::from([42, 42]))]),
             denied: HashMap::new(),
         };
-        let bytes = records(root, &listing, &file_identities).next().unwrap();
+        let ranges = HashMap::from([(root.to_owned(), 0..2)]);
+        let bytes = records(root, &listing, &file_identities, &ranges)
+            .next()
+            .unwrap();
         let processed = AtomicUsize::new(0);
         let progress = ScanProgress {
             memory: AtomicUsize::new(0),
@@ -531,13 +711,27 @@ mod tests {
             should_stop: &|| false,
             limit: &|| usize::MAX,
         };
-        let restored = parse_page::<true>(root, &bytes, &progress).unwrap();
+        let restored = parse_page::<true, true>(root, &bytes, 2, &progress).unwrap();
         assert_eq!(restored.rows, rows.as_ref());
         assert_eq!(restored.ids, [42, 42]);
-        assert!(parse_page::<true>(root, &bytes[..bytes.len() - 1], &progress).is_none());
+        let order = restored.order.unwrap();
+        assert_eq!(order.range, Some(0..2));
+        assert_eq!(order.runs.len(), 1);
+        assert_eq!((order.runs[0].first, order.runs[0].len), (0, 2));
+        assert!(parse_page::<true, true>(root, &bytes[..bytes.len() - 1], 2, &progress).is_none());
+        assert!(parse_page::<true, true>(root, &bytes, 1, &progress).is_none());
+
+        // The v3 record is exactly the compact row payload without its DFS suffix.
+        let layout_bytes =
+            2 * size_of::<u32>() + size_of::<u16>() + size_of::<u32>() + size_of::<u16>();
+        let v3 = &bytes[..bytes.len() - layout_bytes];
+        let legacy = parse_page::<true, false>(root, v3, 2, &progress).unwrap();
+        assert_eq!(legacy.rows, rows.as_ref());
+        assert_eq!(legacy.ids, [42, 42]);
+        assert!(legacy.order.is_none());
         let mut unexpected = bytes;
         unexpected.push(0);
-        assert!(parse_page::<true>(root, &unexpected, &progress).is_none());
+        assert!(parse_page::<true, true>(root, &unexpected, 2, &progress).is_none());
     }
 
     #[test]
@@ -562,7 +756,7 @@ mod tests {
             should_stop: &|| false,
             limit: &|| usize::MAX,
         };
-        let restored = parse_page::<false>(root, &bytes, &progress).unwrap();
+        let restored = parse_page::<false, false>(root, &bytes, 1, &progress).unwrap();
         assert_eq!(restored.ids, [42]);
         assert_eq!(restored.rows[0].path, root.join(name));
         assert_eq!(restored.rows[0].metadata.size, Some(123));
@@ -632,6 +826,7 @@ mod tests {
             files: HashMap::from([(root.to_owned(), ids.clone())]),
             denied: HashMap::new(),
         };
+        let ranges = HashMap::from([(root.to_owned(), 0..total)]);
         let stamp = Stamp {
             watch: serde_json::from_value(serde_json::json!({"watch": vec![0; 16], "sequence": 0}))
                 .unwrap(),
@@ -649,24 +844,84 @@ mod tests {
             limit: &|| usize::MAX,
         };
         let decoding = progress();
-        let pages = records(root, &directories, &file_identities)
-            .map(|record| vec![parse_page::<true>(root, &record, &decoding).unwrap()])
+        let pages = records(root, &directories, &file_identities, &ranges)
+            .map(|record| vec![parse_page::<true, true>(root, &record, total, &decoding).unwrap()])
             .collect();
         let restored = assemble(root, &stamp, pages, decoding).unwrap();
         assert!(!restored.can_save_listings());
         assert_eq!(restored.directories[root], listing);
-        let layout = super::super::directory_layout(
-            root,
-            &restored.directories,
-            &HashMap::new(),
-            &progress(),
-        )
-        .unwrap();
-        assert!(layout.rows.iter().eq(listing.iter()));
+        assert_eq!(*restored.ranges, ranges);
+        assert!(restored.rows.iter().eq(listing.iter()));
         assert!(std::ptr::eq(
-            &layout.rows[PAGE_ROWS],
+            &restored.rows[PAGE_ROWS],
             &restored.directories[root][PAGE_ROWS]
         ));
         assert_eq!(restored.file_identities.unwrap().files[root], ids);
+    }
+
+    #[test]
+    fn checkpoint_runs_skip_nested_rows_and_keep_denied_range_empty() {
+        let root = Path::new("root");
+        let child = root.join("child");
+        let denied = root.join("denied");
+        let directories = HashMap::from([
+            (
+                root.to_owned(),
+                Arc::<[Entry]>::from([
+                    Entry::new(child.clone(), "child".into(), EntryKind::Directory),
+                    Entry::new(denied.clone(), "denied".into(), EntryKind::Directory),
+                    Entry::new(root.join("last"), "last".into(), EntryKind::File),
+                ]),
+            ),
+            (
+                child.clone(),
+                Arc::from([Entry::new(
+                    child.join("nested"),
+                    "nested".into(),
+                    EntryKind::File,
+                )]),
+            ),
+        ]);
+        #[cfg(windows)]
+        let denied_code = 5;
+        #[cfg(not(windows))]
+        let denied_code = 13;
+        let file_identities = FileIdentities {
+            files: HashMap::from([
+                (root.to_owned(), Arc::<[u64]>::from([1, 2, 3])),
+                (child.clone(), Arc::from([4])),
+            ]),
+            denied: HashMap::from([(denied.clone(), denied_code)]),
+        };
+        let ranges = HashMap::from([(root.to_owned(), 0..4), (child, 1..2), (denied, 3..3)]);
+        let stamp = Stamp {
+            watch: serde_json::from_value(serde_json::json!({"watch": vec![0; 16], "sequence": 0}))
+                .unwrap(),
+            journal: None,
+            version: VERSION,
+            directories: 2,
+            rows: 4,
+            memory: usize::MAX,
+        };
+        let processed = AtomicUsize::new(0);
+        let progress = ScanProgress {
+            memory: AtomicUsize::new(0),
+            processed: &processed,
+            should_stop: &|| false,
+            limit: &|| usize::MAX,
+        };
+        let pages = records(root, &directories, &file_identities, &ranges)
+            .map(|record| vec![parse_page::<true, true>(root, &record, 4, &progress).unwrap()])
+            .collect();
+        let restored = assemble(root, &stamp, pages, progress).unwrap();
+        assert_eq!(*restored.ranges, ranges);
+        assert_eq!(restored.coverage.denied, 1);
+        assert!(
+            restored
+                .rows
+                .iter()
+                .map(|row| row.name.to_str().unwrap())
+                .eq(["child", "nested", "denied", "last"])
+        );
     }
 }

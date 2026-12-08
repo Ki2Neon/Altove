@@ -18,6 +18,7 @@ grep-regex = "=0.1.13"
 grep-searcher = "=0.1.16"
 image = { version = "0.25.10", default-features = false }
 md-icons = { version = "=0.4.0", default-features = false }
+memchr = "=2.8.4"
 notify = "9.0.0"
 nucleo-matcher = "0.3.1"
 pdf-extract = "=0.12.1"

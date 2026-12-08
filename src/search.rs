@@ -1889,12 +1889,53 @@ enum MatchMode<'a> {
         terms: &'a [String],
         match_case: bool,
         target: Target,
+        ascii_term: Option<AsciiTerm<'a>>,
         folded_name: String,
     },
     Spans {
         pattern: &'a Regex,
         whole_word: bool,
     },
+}
+
+enum AsciiTerm<'a> {
+    Exact(memchr::memmem::Finder<'a>),
+    IgnoreCase(&'a [u8]),
+}
+
+impl<'a> AsciiTerm<'a> {
+    fn new(term: &'a str, match_case: bool) -> Option<Self> {
+        if term.len() < 8 || !term.is_ascii() {
+            return None;
+        }
+        Some(if match_case {
+            Self::Exact(memchr::memmem::Finder::new(term))
+        } else {
+            Self::IgnoreCase(term.as_bytes())
+        })
+    }
+
+    fn may_match(&self, name: &str) -> bool {
+        let bytes = name.as_bytes();
+        match self {
+            Self::Exact(finder) => finder.find(bytes).is_some(),
+            Self::IgnoreCase(term) => {
+                let initial = term[0];
+                let found = bytes.len().checked_sub(term.len()).is_some_and(|last| {
+                    memchr::memchr2_iter(
+                        initial.to_ascii_lowercase(),
+                        initial.to_ascii_uppercase(),
+                        &bytes[..=last],
+                    )
+                    .any(|start| {
+                        bytes[start + 1..start + term.len()].eq_ignore_ascii_case(&term[1..])
+                    })
+                });
+                // Unicode lowercasing can introduce ASCII, such as K becoming k.
+                found || !name.is_ascii()
+            }
+        }
+    }
 }
 
 enum MatchPlan {
@@ -1965,6 +2006,9 @@ impl MatchPlan {
                 terms,
                 match_case: *match_case,
                 target: *target,
+                ascii_term: terms
+                    .first()
+                    .and_then(|term| AsciiTerm::new(term, *match_case)),
                 folded_name: String::new(),
             },
             Self::Spans {
@@ -2015,8 +2059,17 @@ impl MatchMode<'_> {
                 terms,
                 match_case,
                 target,
+                ascii_term,
                 folded_name,
-            } => (query, terms, match_case, target, folded_name),
+            } => {
+                if ascii_term
+                    .as_ref()
+                    .is_some_and(|term| !term.may_match(name))
+                {
+                    return None;
+                }
+                (query, terms, match_case, target, folded_name)
+            }
         };
         let comparable = if *match_case
             || name
@@ -2280,6 +2333,102 @@ mod tests {
         assert!(plan.matcher().score("報告.txt").is_some());
         let plan = MatchPlan::new("報告.txt", Options::default(), Target::Name).unwrap();
         assert_eq!(plan.matcher().score("報告.txt"), Some((3, 0)));
+    }
+
+    #[test]
+    fn ascii_prefilter_preserves_term_matching_and_unicode_folding() {
+        let exact = Some((3, 0));
+        let term = Some((2, 0));
+        let cases = [
+            (
+                "kernelrust",
+                "KERNELRUST",
+                Target::Name,
+                true,
+                [exact, None],
+            ),
+            (
+                "kernelrust",
+                "prefix kernelrust.txt",
+                Target::Name,
+                true,
+                [term, term],
+            ),
+            (
+                "kernelrust",
+                "prefix.kernelrust",
+                Target::Name,
+                true,
+                [term, term],
+            ),
+            (
+                "kernelrust",
+                "prefix.kernelrust",
+                Target::Name,
+                false,
+                [None, None],
+            ),
+            (
+                "kernelrust",
+                "prefixkernelrust.txt",
+                Target::Name,
+                true,
+                [None, None],
+            ),
+            (
+                "kernelrust",
+                "KernelRust",
+                Target::Name,
+                true,
+                [exact, None],
+            ),
+            ("kernelrust", "КernelRust", Target::Name, true, [None, None]),
+            (
+                "kernelrust",
+                "root/KernelRust.txt",
+                Target::Path,
+                true,
+                [term, None],
+            ),
+            (
+                "kernelrust q3",
+                "q3\u{3000}kernelrust.txt",
+                Target::Name,
+                true,
+                [term, term],
+            ),
+            (
+                "kernelrust q3",
+                "kernelrust.txt",
+                Target::Name,
+                true,
+                [None, None],
+            ),
+            ("12345678", "1234567", Target::Name, true, [None, None]),
+        ];
+        for (query, name, target, is_file, expected) in cases {
+            for (match_case, expected) in [false, true].into_iter().zip(expected) {
+                let options = Options {
+                    match_case,
+                    ..Options::default()
+                };
+                let plan = MatchPlan::new(query, options, target).unwrap();
+                let mut reference = plan.matcher();
+                let MatchMode::Terms { ascii_term, .. } = &mut reference else {
+                    unreachable!();
+                };
+                assert!(ascii_term.take().is_some());
+                let result = plan.matcher().score_inner(name, is_file);
+                assert_eq!(
+                    result,
+                    reference.score_inner(name, is_file),
+                    "{query}, {name}"
+                );
+                assert_eq!(result, expected, "{query}, {name}, match_case={match_case}");
+            }
+        }
+        assert!(AsciiTerm::new("1234567", false).is_none());
+        assert!(AsciiTerm::new("12345678", false).is_some());
     }
 
     #[test]

@@ -93,6 +93,7 @@ impl Key {
 }
 
 type Directories = HashMap<PathBuf, Arc<[Entry]>>;
+type DirectoryRanges = HashMap<PathBuf, Range<usize>>;
 
 #[derive(Default)]
 struct Dirty {
@@ -177,7 +178,7 @@ impl Dirty {
 #[derive(Clone)]
 struct Snapshot {
     directories: Arc<Directories>,
-    ranges: Arc<HashMap<PathBuf, Range<usize>>>,
+    ranges: Arc<DirectoryRanges>,
     rows: Arc<OrderedRows>,
     metadata: Arc<MetadataOverrides>,
     metadata_memory: usize,
@@ -271,12 +272,18 @@ enum BuildJob {
     Flush(flume::Sender<()>, Instant),
 }
 
+struct PersistCheckpoint {
+    stamp: checkpoint::Stamp,
+    identities: Arc<checkpoint::FileIdentities>,
+    ranges: Arc<DirectoryRanges>,
+}
+
 enum Persist {
     Snapshot {
         key: Key,
         directories: Arc<Directories>,
         partial: bool,
-        checkpoint: Option<(checkpoint::Stamp, Arc<checkpoint::FileIdentities>)>,
+        checkpoint: Option<PersistCheckpoint>,
         revision: u64,
         _pending: PendingSave,
     },
@@ -803,14 +810,20 @@ fn persist(write: Persist) -> Result<(), String> {
                 for entries in directories.values() {
                     build.push(entries)?;
                 }
-                if let Some((stamp, ids)) = checkpoint {
+                if let Some(checkpoint) = checkpoint {
                     let Some(mut build) = build.ensure_preview(partial)? else {
                         return Ok(());
                     };
-                    let header = serde_json::to_vec(&stamp).map_err(|error| error.to_string())?;
+                    let header =
+                        serde_json::to_vec(&checkpoint.stamp).map_err(|error| error.to_string())?;
                     let saved = build.save_catalogue(
                         &header,
-                        checkpoint::pages(&key.root, &directories, &ids),
+                        checkpoint::pages(
+                            &key.root,
+                            &directories,
+                            &checkpoint.identities,
+                            &checkpoint.ranges,
+                        ),
                     )?;
                     build.finish(partial)?;
                     if saved && std::env::var_os("ALTOVE_PERF").is_some() {
@@ -1053,10 +1066,12 @@ fn rebuild_scope(
             directories: snapshot.directories.clone(),
             partial: snapshot.coverage.is_partial(),
             checkpoint: resident.and_then(|(watch, journal)| {
-                Some((
-                    checkpoint::Stamp::new(snapshot, watch, journal),
-                    snapshot.file_identities.clone()?,
-                ))
+                u32::try_from(snapshot.rows.len()).ok()?;
+                Some(PersistCheckpoint {
+                    stamp: checkpoint::Stamp::new(snapshot, watch, journal),
+                    identities: snapshot.file_identities.clone()?,
+                    ranges: snapshot.ranges.clone(),
+                })
             }),
             revision: disk_revision,
             _pending: PendingSave::new(),
@@ -1109,6 +1124,13 @@ fn restore_catalogue(
             started.elapsed().as_secs_f64() * 1_000.0,
             snapshot.directories.len()
         );
+        if !snapshot.ranges.is_empty() {
+            eprintln!(
+                "altove_perf search_checkpoint_order_ready {} {}",
+                snapshot.ranges.len(),
+                snapshot.rows.len()
+            );
+        }
     }
     let mut journal = stamp.journal;
     for attempt in 0..2 {
@@ -1128,17 +1150,14 @@ fn restore_catalogue(
         if attempt == 0 {
             // A formerly denied folder can become listable without a visible
             // child notification. Always attempt these frontier opens again.
-            for path in snapshot.file_identities.as_ref()?.denied.keys() {
-                coverage.relisted.fetch_add(1, Ordering::Relaxed);
-                let (rows, error) = read_dir(path, scope.key.options(), &probe).ok()?;
-                if !rows.is_empty()
-                    || error.is_none_or(|error| error.kind() != io::ErrorKind::PermissionDenied)
-                {
-                    dirty.subtrees.insert(path.clone());
-                } else {
-                    dirty.subtrees.remove(path);
-                }
-            }
+            probe_denied_frontiers(
+                &snapshot.file_identities.as_ref()?.denied,
+                scope.key.options(),
+                &probe,
+                &coverage.relisted,
+                &mut dirty,
+            )
+            .ok()?;
             if dirty.dirs.len() + dirty.subtrees.len() > MAX_DIRTY_PATHS {
                 return None;
             }
@@ -1184,21 +1203,23 @@ fn restore_catalogue(
         }
         let mut updated = None;
         if attempt == 0 && dirty.subtrees.is_empty() {
-            let inaccessible = snapshot
-                .file_identities
-                .as_ref()?
-                .denied
-                .iter()
-                .map(|(path, &error)| (path.clone(), io::Error::from_raw_os_error(error)))
-                .collect();
-            let layout =
-                directory_layout(root, &snapshot.directories, &inaccessible, &probe).ok()?;
-            if layout.rows.len() != stamp.rows {
+            if snapshot.ranges.is_empty() {
+                let inaccessible = snapshot
+                    .file_identities
+                    .as_ref()?
+                    .denied
+                    .iter()
+                    .map(|(path, &error)| (path.clone(), io::Error::from_raw_os_error(error)))
+                    .collect();
+                let layout =
+                    directory_layout(root, &snapshot.directories, &inaccessible, &probe).ok()?;
+                snapshot.ranges = layout.ranges;
+                snapshot.rows = layout.rows;
+                snapshot.coverage = layout.coverage;
+            }
+            if snapshot.rows.len() != stamp.rows {
                 return None;
             }
-            snapshot.ranges = layout.ranges;
-            snapshot.rows = layout.rows;
-            snapshot.coverage = layout.coverage;
             coverage
                 .relisted
                 .fetch_add(dirty.dirs.len(), Ordering::Relaxed);
@@ -1239,6 +1260,61 @@ fn restore_catalogue(
         paths = remaining;
     }
     None
+}
+
+fn probe_denied_frontiers(
+    denied: &HashMap<PathBuf, i32>,
+    options: ListingOptions,
+    progress: &ScanProgress<'_>,
+    relisted: &AtomicUsize,
+    dirty: &mut Dirty,
+) -> Result<(), ScanAbort> {
+    if denied.is_empty() {
+        return Ok(());
+    }
+    let started = catalogue_timing();
+    let needs_relist = |path: &Path| {
+        progress.check()?;
+        relisted.fetch_add(1, Ordering::Relaxed);
+        let (rows, error) = read_dir(path, options, progress)?;
+        Ok(!rows.is_empty()
+            || error.is_none_or(|error| error.kind() != io::ErrorKind::PermissionDenied))
+    };
+    let mut apply = |path: &PathBuf, changed| {
+        if changed {
+            dirty.subtrees.insert(path.clone());
+        } else {
+            dirty.subtrees.remove(path);
+        }
+    };
+    let pool = (denied.len() >= MIN_PARALLEL_DIRTY_LISTINGS)
+        .then(directory_pool)
+        .flatten();
+    if let Some(pool) = pool {
+        // A denied frontier has no indexed descendants, so no probe depends on another.
+        let probes = pool.install(|| {
+            denied
+                .par_iter()
+                .map(|(path, _)| needs_relist(path).map(|changed| (path, changed)))
+                .collect::<Result<Vec<_>, ScanAbort>>()
+        })?;
+        for (path, changed) in probes {
+            apply(path, changed);
+        }
+    } else {
+        for path in denied.keys() {
+            apply(path, needs_relist(path)?);
+        }
+    }
+    if let Some(started) = started {
+        eprintln!(
+            "altove_perf search_checkpoint_denied_frontiers {:.3} {} {}",
+            elapsed_ms(started),
+            denied.len(),
+            u8::from(pool.is_some()),
+        );
+    }
+    Ok(())
 }
 
 fn restored_dirty(
@@ -2390,7 +2466,7 @@ fn scan_with_coverage(
 }
 
 struct DirectoryLayout {
-    ranges: Arc<HashMap<PathBuf, Range<usize>>>,
+    ranges: Arc<DirectoryRanges>,
     rows: Arc<OrderedRows>,
     coverage: Coverage,
 }

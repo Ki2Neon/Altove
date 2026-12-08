@@ -86,6 +86,7 @@ dependencies = [
  "grep-searcher",
  "image",
  "md-icons",
+ "memchr",
  "notify",
  "nucleo-matcher",
  "pdf-extract",
