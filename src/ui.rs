@@ -99,7 +99,7 @@ pub fn start(target: Target, home: PathBuf, app: &mut App) -> gpui::Result<()> {
     bind_shortcuts(&prefs.keyboard_shortcuts, app);
     intercept_shortcuts(app);
     let settings = Settings(Rc::new((RefCell::new(prefs), store)));
-    open_startup_window(target, home, settings, app)
+    open_startup_window(target, home, settings, None, app)
 }
 
 pub fn receive_startups(app: &mut App, requests: flume::Receiver<crate::startup::Request>) {
@@ -120,8 +120,10 @@ pub fn receive_startups(app: &mut App, requests: flume::Receiver<crate::startup:
             if completed.is_disconnected() {
                 continue;
             }
-            let result =
-                app.update(|app| open_startup_window(target, home.clone(), settings.clone(), app));
+            let result = app.update(|app| {
+                let placement = startup_window_placement(app);
+                open_startup_window(target, home.clone(), settings.clone(), placement, app)
+            });
             let _ = completed.try_send(matches!(&result, Ok(Ok(()))));
             match result {
                 Ok(Ok(())) => {}
@@ -133,10 +135,31 @@ pub fn receive_startups(app: &mut App, requests: flume::Receiver<crate::startup:
     .detach();
 }
 
+fn startup_window_placement(app: &mut App) -> Option<RECT> {
+    let source = app
+        .active_window()
+        .and_then(|window| window.downcast::<Explorer>())
+        .or_else(|| {
+            app.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<Explorer>())
+                .filter_map(|window| Some((window.read(app).ok()?.ordinal, window)))
+                .max_by_key(|(ordinal, _)| *ordinal)
+                .map(|(_, window)| window)
+        })?;
+    source
+        .update(app, |_, window, _| {
+            window_chrome::new_window_bounds(window, None)
+        })
+        .ok()
+        .flatten()
+}
+
 fn open_startup_window(
     target: Target,
     home: PathBuf,
     settings: Settings,
+    placement: Option<RECT>,
     app: &mut App,
 ) -> gpui::Result<()> {
     let (initial, reveal) = match target {
@@ -164,7 +187,7 @@ fn open_startup_window(
             });
         (location, fallback_to_home)
     };
-    let handle = open_window(location, home, settings, None, None, app)?;
+    let handle = open_window(location, home, settings, None, placement, app)?;
     if fallback_to_home || reveal.is_some() {
         handle.update(app, |this, _, _| {
             this.fallback_to_home = fallback_to_home;

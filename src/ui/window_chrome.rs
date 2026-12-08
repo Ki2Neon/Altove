@@ -919,18 +919,29 @@ fn place_window(
 ) -> RECT {
     let width = scaled(1160, target_dpi).min((work.right - work.left).max(1));
     let height = scaled(740, target_dpi).min((work.bottom - work.top).max(1));
-    let (x, y) = if dropped {
+    let max_left = (work.right - width).max(work.left);
+    let max_top = (work.bottom - height).max(work.top);
+    let (left, top) = if dropped {
         // The pointer stays in the new caption until a work-area edge requires clamping.
         (
-            anchor.x - scaled(24, offset_dpi),
-            anchor.y - scaled(18, offset_dpi),
+            (anchor.x - scaled(24, offset_dpi)).clamp(work.left, max_left),
+            (anchor.y - scaled(18, offset_dpi)).clamp(work.top, max_top),
         )
     } else {
         let offset = scaled(32, offset_dpi);
-        (anchor.x + offset, anchor.y + offset)
+        let offset_axis = |position: i32, min, max| {
+            let position = position.clamp(min, max);
+            if position == max {
+                (position - offset).max(min)
+            } else {
+                (position + offset).min(max)
+            }
+        };
+        (
+            offset_axis(anchor.x, work.left, max_left),
+            offset_axis(anchor.y, work.top, max_top),
+        )
     };
-    let left = x.clamp(work.left, (work.right - width).max(work.left));
-    let top = y.clamp(work.top, (work.bottom - height).max(work.top));
     RECT {
         left,
         top,
@@ -1023,5 +1034,26 @@ mod tests {
             (next.right - next.left, next.bottom - next.top),
             (1160, 740)
         );
+    }
+
+    #[test]
+    fn new_window_offsets_inward_at_the_display_edge() {
+        let work = RECT {
+            left: -2560,
+            top: 40,
+            right: 0,
+            bottom: 1400,
+        };
+        let source = POINT { x: -1740, y: 290 };
+        let next = place_window(work, source, 144, 144, false);
+        assert_eq!((next.left, next.top), (source.x - 48, source.y - 48));
+
+        let no_room = RECT {
+            left: -900,
+            top: 40,
+            right: 0,
+            bottom: 600,
+        };
+        assert_eq!(place_window(no_room, source, 96, 96, false), no_room);
     }
 }

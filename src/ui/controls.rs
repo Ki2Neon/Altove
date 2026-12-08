@@ -35,7 +35,7 @@ use super::{
     icons::{Icon, action_icon, icon},
     layout::{LabelTooltip, font_family},
     model::{Item, ItemId, Location},
-    owner_hwnd,
+    owner_hwnd, window_chrome,
 };
 
 #[path = "appearance.rs"]
@@ -2227,6 +2227,7 @@ impl Explorer {
                         Target::Select(path),
                         self.home.clone(),
                         self.settings.clone(),
+                        window_chrome::new_window_bounds(window, None),
                         cx,
                     ) {
                         self.status = Some(format!("フォルダーを表示できません · {error}"));

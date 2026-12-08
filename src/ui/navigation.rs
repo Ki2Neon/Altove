@@ -523,11 +523,12 @@ impl Explorer {
 
     pub(super) fn sidebar(&mut self, cx: &Context<Self>, _: &mut Window) -> impl IntoElement {
         let fit = self.layout.sidebar;
-        let (items, smooth) = {
+        let (items, smooth, explorer_navigation) = {
             let prefs = self.settings.0.0.borrow();
             (
                 prefs.quick_access().entries.clone(),
                 prefs.appearance.smooth_wheel,
+                prefs.explorer_navigation,
             )
         };
         self.navigation.wheel.set_smooth(smooth);
@@ -551,14 +552,13 @@ impl Explorer {
             .flex_col()
             .gap(px(2.))
             .text_size(px(fit.size));
-        let explorer_navigation = self.settings.0.0.borrow().explorer_navigation;
         let destinations = fixed_destinations();
-        let top = if explorer_navigation {
-            &destinations[..1]
+        let (top, places) = destinations.split_at(if explorer_navigation {
+            1
         } else {
-            &destinations[..]
-        };
-        panel = self.sidebar_destinations(panel, top, cx);
+            destinations.len()
+        });
+        panel = self.sidebar_destinations(panel, top, None, cx);
         let edit = nav_action("quick-edit", "クイックアクセスを編集", Icon::Settings)
             .px(fit.space(4., 1.))
             .on_click(cx.listener(|this, _, window, cx| this.open_navigation_settings(window, cx)));
@@ -607,9 +607,7 @@ impl Explorer {
             Role::Hover,
             cx,
         ));
-        if explorer_navigation {
-            panel = self.sidebar_destinations(panel, &destinations[1..2], cx);
-        }
+        panel = self.sidebar_destinations(panel, places, Some("場所"), cx);
         panel = panel.child(section_label("デバイス", fit));
         for device in devices::snapshot().iter() {
             if let Some(location) = Item::Shell(device).location() {
@@ -629,9 +627,6 @@ impl Explorer {
                 ));
             }
         }
-        if explorer_navigation {
-            panel = self.sidebar_destinations(panel, &destinations[2..], cx);
-        }
         div()
             .id("sidebar-region")
             .relative()
@@ -648,20 +643,25 @@ impl Explorer {
         &mut self,
         mut panel: Stateful<Div>,
         destinations: &[(&'static str, &str, Location, Icon)],
+        mut heading: Option<&'static str>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         for (key, label, location, symbol) in destinations.iter().cloned() {
             let mode = self.navigation_mode(key);
-            if mode != DisplayMode::Hidden {
-                panel = panel.child(self.destination_row(
-                    key,
-                    label.into(),
-                    (location, None),
-                    symbol,
-                    mode,
-                    cx,
-                ));
+            if mode == DisplayMode::Hidden {
+                continue;
             }
+            if let Some(heading) = heading.take() {
+                panel = panel.child(section_label(heading, self.layout.sidebar));
+            }
+            panel = panel.child(self.destination_row(
+                key,
+                label.into(),
+                (location, None),
+                symbol,
+                mode,
+                cx,
+            ));
         }
         panel
     }
