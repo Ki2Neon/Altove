@@ -22,7 +22,6 @@ use serde::Serialize;
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
 
 const MAX_SCOPES: usize = 8;
-const MEMORY_LIMIT: usize = 100 * 1024 * 1024;
 const DISK_LIMIT: u64 = 256 * 1024 * 1024;
 const DISK_CACHE: usize = 16 * 1024 * 1024;
 const MAX_DIRTY_PATHS: usize = 128;
@@ -117,8 +116,33 @@ struct Status {
     snapshot: Option<Snapshot>,
     queued: bool,
     running: bool,
-    direct: bool,
+    direct: Option<DirectReason>,
     last_used: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectReason {
+    WatchUnavailable,
+    MemoryLimit(usize),
+}
+
+impl Status {
+    fn reconcile_memory_limit(&mut self, limit: usize) -> Option<Snapshot> {
+        if matches!(self.direct, Some(DirectReason::MemoryLimit(attempted)) if limit > attempted) {
+            self.direct = None;
+            self.dirty = Some(Dirty::all());
+        }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.memory > limit)
+        {
+            self.direct = Some(DirectReason::MemoryLimit(limit));
+            self.dirty = None;
+            return self.snapshot.take();
+        }
+        None
+    }
 }
 
 struct Scope {
@@ -139,7 +163,7 @@ impl Scope {
                 snapshot: None,
                 queued: false,
                 running: false,
-                direct: false,
+                direct: None,
                 last_used: Instant::now(),
             }),
             ready: Condvar::new(),
@@ -237,8 +261,35 @@ pub(super) fn invalidate(path: &Path) {
         .cloned()
         .collect();
     for scope in candidates {
-        scope.state.lock().unwrap().direct = false;
+        scope.state.lock().unwrap().direct = None;
         mark_dirty(&scope, Dirty::all());
+    }
+}
+
+fn memory_limit() -> usize {
+    super::index_memory_limits().catalogue
+}
+
+pub(super) fn memory_limit_changed() {
+    let index = catalogue();
+    let mut evicted = Vec::new();
+    let mut scopes = index.scopes.lock().unwrap();
+    let limit = memory_limit();
+    for scope in scopes.values() {
+        let mut state = scope.state.lock().unwrap();
+        if let Some(snapshot) = state.reconcile_memory_limit(limit) {
+            evicted.push((scope.clone(), snapshot));
+        }
+        if scope.waiters.load(Ordering::Relaxed) > 0 {
+            enqueue(scope, &mut state);
+            scope.ready.notify_all();
+        }
+    }
+    trim(&mut scopes, None, MAX_SCOPES, limit);
+    drop(scopes);
+    for (scope, snapshot) in evicted {
+        close_limited_watcher(&scope);
+        drop(snapshot);
     }
 }
 
@@ -263,7 +314,7 @@ fn scope_for(key: Key) -> Option<Arc<Scope>> {
     }
     let mut scopes = index.scopes.lock().unwrap();
     if !scopes.contains_key(&key) && scopes.len() >= MAX_SCOPES {
-        trim(&mut scopes, None, MAX_SCOPES - 1, MEMORY_LIMIT);
+        trim(&mut scopes, None, MAX_SCOPES - 1, memory_limit());
     }
     Some(
         scopes
@@ -294,7 +345,14 @@ fn read_scope(
     let mut state = scope.state.lock().unwrap();
     state.last_used = Instant::now();
     while !cancelled.load(Ordering::Relaxed) {
-        if state.direct || catalogue().jobs.is_disconnected() {
+        if let Some(evicted) = state.reconcile_memory_limit(memory_limit()) {
+            drop(state);
+            close_limited_watcher(scope);
+            drop(evicted);
+            state = scope.state.lock().unwrap();
+            continue;
+        }
+        if state.direct.is_some() || catalogue().jobs.is_disconnected() {
             return Some(Read::Direct);
         }
         if !state.running && state.dirty.is_none() {
@@ -312,7 +370,7 @@ fn read_scope(
         drop(state);
         progress(scope.processed.load(Ordering::Relaxed));
         state = scope.state.lock().unwrap();
-        if !state.direct && (state.running || state.dirty.is_some()) {
+        if state.direct.is_none() && (state.running || state.dirty.is_some()) {
             state = scope.ready.wait_timeout(state, POLL_INTERVAL).unwrap().0;
         }
     }
@@ -328,7 +386,7 @@ impl Drop for Demand<'_> {
 }
 
 fn enqueue(scope: &Arc<Scope>, state: &mut Status) {
-    if state.dirty.is_some() && !state.running && !state.queued && !state.direct {
+    if state.dirty.is_some() && !state.running && !state.queued && state.direct.is_none() {
         state.queued = catalogue()
             .jobs
             .try_send(BuildJob::Scope(scope.clone()))
@@ -403,6 +461,19 @@ fn watch(scope: &Arc<Scope>) -> notify::Result<RecommendedWatcher> {
     Ok(watcher)
 }
 
+fn close_limited_watcher(scope: &Scope) {
+    let mut watcher = scope.watcher.lock().unwrap();
+    let limited = matches!(
+        scope.state.lock().unwrap().direct,
+        Some(DirectReason::MemoryLimit(_))
+    );
+    if limited {
+        let retired = watcher.take();
+        drop(watcher);
+        drop(retired);
+    }
+}
+
 fn classify_change(root: &Path, event: notify::Result<notify::Event>) -> Option<Dirty> {
     let Ok(event) = event else {
         return Some(Dirty::all());
@@ -448,8 +519,13 @@ fn build_scopes(
                 let Some(scope) = key.and_then(scope_for) else {
                     continue;
                 };
-                let state = scope.state.lock().unwrap();
-                if state.dirty.is_none() || state.direct || state.queued {
+                let mut state = scope.state.lock().unwrap();
+                let evicted = state.reconcile_memory_limit(memory_limit());
+                if state.dirty.is_none() || state.direct.is_some() || state.queued {
+                    drop(state);
+                    if evicted.is_some() {
+                        close_limited_watcher(&scope);
+                    }
                     continue;
                 }
                 drop(state);
@@ -472,7 +548,7 @@ fn build_scopes(
         }
         let preempt =
             || speculative && scope.waiters.load(Ordering::Relaxed) == 0 && !receiver.is_empty();
-        if let Some(directories) = rebuild_scope(&scope, &preempt) {
+        if let Some(directories) = rebuild_scope(&scope, &preempt, &memory_limit) {
             let write = Persist {
                 key: scope.key.clone(),
                 directories,
@@ -484,7 +560,7 @@ fn build_scopes(
             }
         }
         let mut scopes = catalogue().scopes.lock().unwrap();
-        trim(&mut scopes, Some(&scope.key), MAX_SCOPES, MEMORY_LIMIT);
+        trim(&mut scopes, Some(&scope.key), MAX_SCOPES, memory_limit());
     }
 }
 
@@ -534,10 +610,14 @@ fn trim(
 fn rebuild_scope(
     scope: &Arc<Scope>,
     preempt: &(dyn Fn() -> bool + Sync),
+    limit: &(dyn Fn() -> usize + Sync),
 ) -> Option<Arc<Directories>> {
     let (dirty, previous) = {
         let mut state = scope.state.lock().unwrap();
         state.queued = false;
+        if state.direct.is_some() {
+            return None;
+        }
         let dirty = state.dirty.take()?;
         state.running = true;
         (dirty, state.snapshot.take())
@@ -552,30 +632,23 @@ fn rebuild_scope(
     };
     // A restart requires live enumeration even with a disk snapshot. Loading an
     // old manifest before that enumeration adds work without establishing validity.
-    let preempted = AtomicBool::new(false);
-    let should_stop = || {
-        let stop = preempt();
-        if stop {
-            preempted.store(true, Ordering::Relaxed);
-        }
-        stop
-    };
-    let snapshot = watch_ready
-        .then(|| {
-            scan(
-                &scope.key,
-                previous.as_ref(),
-                &dirty,
-                &scope.processed,
-                &should_stop,
-            )
-        })
-        .flatten();
-    let available = snapshot.is_some();
+    let snapshot = watch_ready.then(|| {
+        scan(
+            &scope.key,
+            previous.as_ref(),
+            &dirty,
+            &scope.processed,
+            preempt,
+            limit,
+        )
+    });
     let mut state = scope.state.lock().unwrap();
     state.running = false;
-    if !available && preempted.load(Ordering::Relaxed) {
-        state.snapshot = previous;
+    let current_limit = limit();
+    let retry = matches!(snapshot, Some(Err(ScanAbort::Preempted)))
+        || matches!(snapshot, Some(Err(ScanAbort::MemoryLimit(attempted))) if attempted < current_limit);
+    if retry {
+        state.snapshot = previous.filter(|snapshot| snapshot.memory <= current_limit);
         state.dirty.get_or_insert_with(Dirty::default).merge(dirty);
         if scope.waiters.load(Ordering::Relaxed) > 0 {
             enqueue(scope, &mut state);
@@ -584,16 +657,23 @@ fn rebuild_scope(
         scope.ready.notify_all();
         return None;
     }
-    state.direct = !available;
-    state.snapshot = snapshot;
-    if !available {
-        // An unwatchable or over-budget snapshot is served by the existing streaming walker.
-        state.dirty = None;
-        drop(state);
-        *scope.watcher.lock().unwrap() = None;
-        scope.ready.notify_all();
-        return None;
-    }
+    let outcome = match snapshot {
+        None => Err(DirectReason::WatchUnavailable),
+        Some(Ok(snapshot)) if snapshot.memory <= current_limit => Ok(snapshot),
+        Some(_) => Err(DirectReason::MemoryLimit(current_limit)),
+    };
+    let snapshot = match outcome {
+        Ok(snapshot) => snapshot,
+        Err(reason) => {
+            state.direct = Some(reason);
+            state.dirty = None;
+            drop(state);
+            *scope.watcher.lock().unwrap() = None;
+            scope.ready.notify_all();
+            return None;
+        }
+    };
+    state.snapshot = Some(snapshot);
     let persist = state
         .snapshot
         .as_ref()
@@ -605,18 +685,26 @@ fn rebuild_scope(
     persist
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ScanAbort {
+    Preempted,
+    MemoryLimit(usize),
+}
+
 fn scan(
     key: &Key,
     previous: Option<&Snapshot>,
     dirty: &Dirty,
     processed: &AtomicUsize,
     should_stop: &(dyn Fn() -> bool + Sync),
-) -> Option<Snapshot> {
+    limit: &(dyn Fn() -> usize + Sync),
+) -> Result<Snapshot, ScanAbort> {
     processed.store(0, Ordering::Relaxed);
     let progress = ScanProgress {
         memory: AtomicUsize::new(0),
         processed,
         should_stop,
+        limit,
     };
     let mut opened = Directories::new();
     let mut pending = VecDeque::from([key.root.clone()]);
@@ -624,31 +712,28 @@ fn scan(
     let mut first_error = None;
     let mut incomplete = HashSet::new();
     let open_dir = |path: PathBuf| {
-        if should_stop() {
-            return None;
-        }
+        progress.check()?;
         if let Some(entries) = previous
             .filter(|_| !dirty.contains(&path))
             .and_then(|snapshot| snapshot.directories.get(&path))
         {
             progress.record(entries.iter().map(entry_memory).sum(), entries.len())?;
-            return Some((path, entries.clone(), None));
+            return Ok((path, entries.clone(), None));
         }
         let (entries, error) = read_dir(&path, key.options(), &progress)?;
-        Some((path, entries.into(), error))
+        Ok((path, entries.into(), error))
     };
     const DIRECTORY_WAVE: usize = 64;
     while !pending.is_empty() {
         let wave: Vec<_> = pending.drain(..pending.len().min(DIRECTORY_WAVE)).collect();
-        let folders: Vec<_> = if wave.len() >= 4
+        let folders: Result<Vec<_>, ScanAbort> = if wave.len() >= 4
             && let Some(pool) = directory_pool()
         {
             pool.install(|| wave.into_par_iter().map(open_dir).collect())
         } else {
             wave.into_iter().map(open_dir).collect()
         };
-        for folder in folders {
-            let (path, entries, error) = folder?;
+        for (path, entries, error) in folders? {
             if let Some(error) = error {
                 failures += 1;
                 first_error.get_or_insert(error);
@@ -665,14 +750,14 @@ fn scan(
     }
     // Retain depth-first row order independently of directory I/O completion order.
     let mut ordered = Vec::with_capacity(processed.load(Ordering::Relaxed));
-    let mut stack = vec![opened.get(&key.root)?.iter()];
+    let mut stack = vec![opened[&key.root].iter()];
     while let Some(folder) = stack.last_mut() {
         let Some(entry) = folder.next() else {
             stack.pop();
             continue;
         };
-        if ordered.len().is_multiple_of(1_024) && should_stop() {
-            return None;
+        if ordered.len().is_multiple_of(1_024) {
+            progress.check()?;
         }
         ordered.push(entry);
         if can_descend(entry)
@@ -694,13 +779,11 @@ fn scan(
     } else {
         ordered.into_iter().cloned().collect()
     };
-    if should_stop() {
-        return None;
-    }
+    progress.check()?;
     for path in incomplete {
         opened.remove(&path);
     }
-    Some(Snapshot {
+    Ok(Snapshot {
         directories: Arc::new(opened),
         rows: rows.into(),
         warning: first_error
@@ -741,17 +824,33 @@ struct ScanProgress<'a> {
     memory: AtomicUsize,
     processed: &'a AtomicUsize,
     should_stop: &'a (dyn Fn() -> bool + Sync),
+    limit: &'a (dyn Fn() -> usize + Sync),
 }
 
 impl ScanProgress<'_> {
-    fn record(&self, bytes: usize, count: usize) -> Option<()> {
+    fn check(&self) -> Result<(), ScanAbort> {
         if (self.should_stop)() {
-            return None;
+            return Err(ScanAbort::Preempted);
+        }
+        self.check_memory(self.memory.load(Ordering::Relaxed))
+    }
+
+    fn check_memory(&self, bytes: usize) -> Result<(), ScanAbort> {
+        let limit = (self.limit)();
+        if bytes > limit {
+            return Err(ScanAbort::MemoryLimit(limit));
+        }
+        Ok(())
+    }
+
+    fn record(&self, bytes: usize, count: usize) -> Result<(), ScanAbort> {
+        if (self.should_stop)() {
+            return Err(ScanAbort::Preempted);
         }
         let previous = self.memory.fetch_add(bytes, Ordering::Relaxed);
-        (previous.saturating_add(bytes) <= MEMORY_LIMIT).then(|| {
-            self.processed.fetch_add(count, Ordering::Relaxed);
-        })
+        self.check_memory(previous.saturating_add(bytes))?;
+        self.processed.fetch_add(count, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -759,7 +858,7 @@ fn read_dir(
     path: &Path,
     options: ListingOptions,
     progress: &ScanProgress<'_>,
-) -> Option<(Vec<Entry>, Option<io::Error>)> {
+) -> Result<(Vec<Entry>, Option<io::Error>), ScanAbort> {
     let directory = fs::symlink_metadata(path).and_then(|metadata| {
         if metadata.is_dir() && !is_reparse(&metadata) {
             fs::read_dir(path)
@@ -769,7 +868,7 @@ fn read_dir(
     });
     let directory = match directory {
         Ok(directory) => directory,
-        Err(error) => return Some((Vec::new(), Some(error))),
+        Err(error) => return Ok((Vec::new(), Some(error))),
     };
     let mut entries = Vec::new();
     let mut first_error = None;
@@ -791,7 +890,7 @@ fn read_dir(
         }
     }
     progress.record(memory, entries.len() % 128)?;
-    Some((entries, first_error))
+    Ok((entries, first_error))
 }
 
 fn entry_memory(entry: &Entry) -> usize {
@@ -889,7 +988,7 @@ impl Disk {
             for row in data.rows {
                 if let Some(entry) = row.into_entry(&path) {
                     memory = memory.saturating_add(entry_memory(&entry));
-                    if memory > MEMORY_LIMIT {
+                    if memory > memory_limit() {
                         return Ok(Directories::new());
                     }
                     entries.push(entry);
@@ -1090,6 +1189,10 @@ fn time_nanos(value: SystemTime) -> i128 {
 mod tests {
     use super::*;
 
+    fn unbounded() -> usize {
+        usize::MAX
+    }
+
     struct Fixture(PathBuf);
 
     impl Fixture {
@@ -1122,7 +1225,7 @@ mod tests {
         }
         let key = Key::new(fixture.0.clone(), ListingOptions::default());
         let processed = AtomicUsize::new(1_000);
-        let snapshot = scan(&key, None, &Dirty::all(), &processed, &|| false).unwrap();
+        let snapshot = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
         let mut depth_first = Vec::new();
         let warning = super::super::scan_tree(
             &fixture.0,
@@ -1143,6 +1246,58 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_accepts_exact_limit_and_retries_after_raising_it() {
+        let fixture = Fixture::new();
+        let result = fixture.0.join("result.txt");
+        fs::write(&result, b"fixture").unwrap();
+        let scope = Arc::new(Scope::new(Key::new(
+            fixture.0.clone(),
+            ListingOptions::default(),
+        )));
+        let directory = fs::read_dir(&fixture.0).unwrap().next().unwrap().unwrap();
+        let exact = entry_memory(&Entry::from_dir_entry(&directory).unwrap());
+        assert!(rebuild_scope(&scope, &|| false, &|| exact - 1).is_none());
+        {
+            let mut state = scope.state.lock().unwrap();
+            assert_eq!(state.direct, Some(DirectReason::MemoryLimit(exact - 1)));
+            assert!(state.reconcile_memory_limit(exact - 1).is_none());
+            assert!(state.direct.is_some());
+            assert!(state.reconcile_memory_limit(exact).is_none());
+            assert!(state.direct.is_none());
+        }
+        assert!(rebuild_scope(&scope, &|| false, &|| exact).is_some());
+        let mut state = scope.state.lock().unwrap();
+        assert!(state.reconcile_memory_limit(exact).is_none());
+        let evicted = state.reconcile_memory_limit(exact - 1).unwrap();
+        assert_eq!(evicted.memory, exact);
+        assert_eq!(evicted.rows[0].path, result);
+        assert!(state.snapshot.is_none());
+        assert_eq!(state.direct, Some(DirectReason::MemoryLimit(exact - 1)));
+    }
+
+    #[test]
+    fn catalogue_rechecks_a_lower_limit_at_publication() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("result.txt"), b"fixture").unwrap();
+        let scope = Arc::new(Scope::new(Key::new(
+            fixture.0.clone(),
+            ListingOptions::default(),
+        )));
+        // Lower the limit at publication, after every scan check has passed.
+        let limit = || {
+            if scope.state.try_lock().is_ok() {
+                usize::MAX
+            } else {
+                0
+            }
+        };
+        assert!(rebuild_scope(&scope, &|| false, &limit).is_none());
+        let state = scope.state.lock().unwrap();
+        assert!(state.snapshot.is_none());
+        assert_eq!(state.direct, Some(DirectReason::MemoryLimit(0)));
+    }
+
+    #[test]
     fn interrupted_prewarm_can_be_rebuilt_on_demand() {
         let fixture = Fixture::new();
         let result = fixture.0.join("result.txt");
@@ -1151,16 +1306,16 @@ mod tests {
             fixture.0.clone(),
             ListingOptions::default(),
         )));
-        assert!(rebuild_scope(&scope, &|| true).is_none());
+        assert!(rebuild_scope(&scope, &|| true, &unbounded).is_none());
         mark_dirty(&scope, Dirty::all());
         {
             let state = scope.state.lock().unwrap();
             assert!(state.snapshot.is_none());
             assert!(state.dirty.is_some());
-            assert!(!state.direct);
+            assert!(state.direct.is_none());
             assert!(!state.queued);
         }
-        assert!(rebuild_scope(&scope, &|| false).is_some());
+        assert!(rebuild_scope(&scope, &|| false, &unbounded).is_some());
         let state = scope.state.lock().unwrap();
         assert_eq!(state.snapshot.as_ref().unwrap().rows[0].path, result);
     }
@@ -1212,13 +1367,21 @@ mod tests {
         fs::hard_link(&before, from.join("alias.txt")).unwrap();
         let key = Key::new(root.clone(), ListingOptions::default());
         let processed = AtomicUsize::new(0);
-        let original = scan(&key, None, &Dirty::all(), &processed, &|| false).unwrap();
+        let original = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
         fs::rename(&before, &after).unwrap();
         let event = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
             .add_path(before.clone())
             .add_path(after.clone());
         let changed = classify_change(&root, Ok(event)).unwrap();
-        let updated = scan(&key, Some(&original), &changed, &processed, &|| false).unwrap();
+        let updated = scan(
+            &key,
+            Some(&original),
+            &changed,
+            &processed,
+            &|| false,
+            &unbounded,
+        )
+        .unwrap();
         assert!(Arc::ptr_eq(
             &original.directories[&unchanged],
             &updated.directories[&unchanged]
@@ -1242,7 +1405,7 @@ mod tests {
         fs::write(&missing, b"fixture").unwrap();
         let key = Key::new(root.clone(), ListingOptions::default());
         let processed = AtomicUsize::new(0);
-        let original = scan(&key, None, &Dirty::all(), &processed, &|| false).unwrap();
+        let original = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
         let path = fixture.0.join("test.redb");
         let mut disk = Disk {
             db: Database::create(&path).unwrap(),
@@ -1252,7 +1415,7 @@ mod tests {
         let stored = disk.load(&key).unwrap();
         assert_eq!(stored[&root].as_ref(), original.rows.as_ref());
         fs::remove_file(&missing).unwrap();
-        let current = scan(&key, None, &Dirty::all(), &processed, &|| false).unwrap();
+        let current = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
         assert!(current.rows.is_empty());
         assert!(current.warning.is_none());
         assert_eq!(stored[&root][0].path, missing);

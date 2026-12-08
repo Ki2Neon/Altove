@@ -159,6 +159,9 @@ namespace Altove.UiTests
                 case "SearchTargets":
                     SearchTargets(executable, artifactDirectory);
                     break;
+                case "SearchIndexMemory":
+                    SearchIndexMemory(executable, artifactDirectory);
+                    break;
                 case "DetailsColumns":
                     DetailsColumns(executable, artifactDirectory);
                     break;
@@ -1580,6 +1583,70 @@ namespace Altove.UiTests
                 throw new InvalidOperationException("The duplicate folder was persisted.");
             desktop.Key(owner, Escape);
             RequireCleanExit(desktop);
+        }
+
+        private static void SearchIndexMemory(string executable, string artifacts)
+        {
+            const string folderName = "search-index-memory";
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, folderName)).FullName;
+
+            void CheckMemorySetting(PrivateDesktop desktop, string output, string query, bool change)
+            {
+                IntPtr window = desktop.WaitForWindow(folderName);
+                WaitForWatchedListing(desktop);
+                var client = desktop.Client(window);
+                var scale = new Scale(client.Dpi);
+                int left = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(840)) / 2);
+                int top = scale.Pixels(TabRowHeight) + Math.Max(scale.Pixels(16),
+                    (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
+                var header = new Region(left + scale.Pixels(12), top + scale.Pixels(8),
+                    scale.Pixels(62), scale.Pixels(32));
+                var defaultPreset = new Region(left + scale.Pixels(162), top + scale.Pixels(110),
+                    scale.Pixels(42), scale.Pixels(100));
+                var largerPreset = new Region(left + scale.Pixels(236), top + scale.Pixels(110),
+                    scale.Pixels(36), scale.Pixels(100));
+
+                VisualFrame VerifyPreset(string capture, bool larger)
+                {
+                    Region selected = larger ? largerPreset : defaultPreset;
+                    Region unselected = larger ? defaultPreset : largerPreset;
+                    return WaitForFrame(window, output, capture, frame =>
+                        selected.FindFirstRow(frame, DraculaSelected) >= 0
+                        && unselected.FindFirstRow(frame, DraculaSelected) < 0
+                            ? null : "The expected search-index memory preset was not selected.");
+                }
+
+                desktop.Click(window, client.Width - scale.Pixels(28), scale.Pixels(108));
+                WaitForFrame(window, output, "memory-settings-open", frame =>
+                    header.Count(frame, DraculaInk, 25) > scale.Pixels(10) ? null : "Settings did not open.");
+                desktop.TypeText(window, query);
+                VisualFrame filtered = VerifyPreset("memory-setting-filtered", larger: !change);
+                if (change)
+                {
+                    int row = defaultPreset.FindFirstRow(filtered, DraculaSelected);
+                    desktop.Click(window, left + scale.Pixels(253), row + scale.Pixels(8));
+                    desktop.MovePointer(window, left + scale.Pixels(350), top + scale.Pixels(250));
+                    VerifyPreset("memory-setting-changed", larger: true);
+                }
+                WaitForState(() =>
+                {
+                    using var prefs = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                    return prefs.RootElement.TryGetProperty("search_index_memory_mib", out var memory)
+                        && memory.GetInt32() == 512;
+                }, "The 512 MiB search-index memory limit was not persisted.");
+                RequireCleanExit(desktop);
+            }
+
+            string persisted;
+            using (var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings))
+            {
+                CheckMemorySetting(desktop, artifacts, "メモリ", change: true);
+                persisted = ReadShared(desktop.PreferencesPath);
+            }
+
+            string reopened = Directory.CreateDirectory(Path.Combine(artifacts, "reopened")).FullName;
+            using var restarted = new PrivateDesktop(executable, root, reopened, persisted);
+            CheckMemorySetting(restarted, reopened, "memory budget", change: false);
         }
 
         private static void KeyboardShortcuts(string executable, string artifacts)

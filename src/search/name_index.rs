@@ -17,11 +17,9 @@ use rayon::prelude::*;
 use regex_syntax::hir::{Class, Hir, HirKind};
 use roaring::RoaringBitmap;
 
-use super::{Filter, Target, entry_text};
+use super::{Filter, IndexMemoryLimits, Target, entry_text, index_memory_limits};
 use crate::browser::{Entry, EntryKind};
 
-const CACHE_BYTES: usize = 80 * 1024 * 1024;
-const BUILD_BYTES: usize = 48 * 1024 * 1024;
 const PARALLEL_BUILD_ROWS: usize = 16_384;
 const BUDGET_CHECK_ROWS: usize = 4_096;
 const BUDGET_CHECK_WORK: usize = 512 * 1024;
@@ -67,35 +65,100 @@ impl Cache {
         self.scopes.retain(|scope| scope.source.strong_count() != 0);
     }
 
-    fn reserve(&mut self, extra: usize) {
+    fn reserve(&mut self, extra: usize, limit: usize) {
         self.prune();
-        let mut used: usize = self.scopes.iter().map(|scope| scope.bytes).sum();
-        while used + extra > CACHE_BYTES {
-            let Some(scope) = self.scopes.pop_front() else {
-                break;
-            };
-            used -= scope.bytes;
+        if limit == usize::MAX {
+            return;
         }
+        let mut available = limit.saturating_sub(extra);
+        let keep = self
+            .scopes
+            .iter()
+            .rev()
+            .take_while(|scope| {
+                let Some(remaining) = available.checked_sub(scope.bytes) else {
+                    return false;
+                };
+                available = remaining;
+                true
+            })
+            .count();
+        drop(self.scopes.drain(..self.scopes.len() - keep));
+    }
+
+    fn reconfigure(&mut self, limit: usize) {
+        self.scopes.retain(|scope| scope.index.is_some());
+        self.reserve(0, limit);
+    }
+
+    fn finish(
+        &mut self,
+        scope: Scope,
+        index: Option<Arc<Index>>,
+        budget: &BuildBudget<'_>,
+        limits: IndexMemoryLimits,
+    ) {
+        self.pending = false;
+        if index.is_none()
+            && (budget.interrupted.load(Ordering::Relaxed) || budget.limits != limits)
+        {
+            // A failed build under stale limits must be retried under the
+            // currently selected limit on the next query.
+            return;
+        }
+        let overhead = size_of::<Cached>() + scope.path_root.as_ref().map_or(0, PathBuf::capacity);
+        let Some(available) = limits.candidate_cache.checked_sub(overhead) else {
+            return;
+        };
+        let index = index.filter(|index| index.bytes <= limits.candidate_build.min(available));
+        let bytes = overhead + index.as_ref().map_or(0, |index| index.bytes);
+        self.reserve(bytes, limits.candidate_cache);
+        self.scopes.push_back(Cached {
+            source: Arc::downgrade(&scope.entries),
+            path_root: scope.path_root,
+            index,
+            bytes,
+        });
     }
 }
 
-#[derive(Default)]
 struct BuildBudget<'a> {
+    limits: IndexMemoryLimits,
     used: AtomicUsize,
+    interrupted: AtomicBool,
     cache: Option<&'a Mutex<Cache>>,
 }
 
-impl BuildBudget<'_> {
+impl<'a> BuildBudget<'a> {
+    fn new(limits: IndexMemoryLimits, cache: Option<&'a Mutex<Cache>>) -> Self {
+        Self {
+            limits,
+            used: AtomicUsize::new(0),
+            interrupted: AtomicBool::new(false),
+            cache,
+        }
+    }
+
     fn account(&self, previous: usize, current: usize) -> Option<()> {
+        if self.interrupted.load(Ordering::Relaxed) {
+            return None;
+        }
         let used = self
             .used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                let total = used - previous + current;
-                (total <= BUILD_BYTES).then_some(total)
+                let total = used.checked_sub(previous)?.checked_add(current)?;
+                (total <= self.limits.candidate_build).then_some(total)
             })
             .ok()?;
         if let Some(cache) = self.cache {
-            cache.lock().unwrap().reserve(used - previous + current);
+            let mut cache = cache.lock().unwrap();
+            let limits = index_memory_limits();
+            let total = used - previous + current;
+            if total > limits.candidate_build.min(limits.candidate_cache) {
+                self.interrupted.store(true, Ordering::Relaxed);
+                return None;
+            }
+            cache.reserve(total, limits.candidate_cache);
         }
         Some(())
     }
@@ -119,23 +182,10 @@ static CACHE: LazyLock<Option<Mutex<Cache>>> = LazyLock::new(|| {
                     }
                     Err(flume::RecvTimeoutError::Disconnected) => return,
                 };
-                let budget = BuildBudget {
-                    cache: Some(cache),
-                    ..BuildBudget::default()
-                };
+                let budget = BuildBudget::new(index_memory_limits(), Some(cache));
                 let index = Index::build(&scope, &budget).map(Arc::new);
                 let mut cache = cache.lock().unwrap();
-                cache.pending = false;
-                let bytes = size_of::<Cached>()
-                    + scope.path_root.as_ref().map_or(0, PathBuf::capacity)
-                    + index.as_ref().map_or(0, |index| index.bytes);
-                cache.reserve(bytes);
-                cache.scopes.push_back(Cached {
-                    source: Arc::downgrade(&scope.entries),
-                    path_root: scope.path_root,
-                    index,
-                    bytes,
-                });
+                cache.finish(scope, index, &budget, index_memory_limits());
             }
         })
         .ok()?;
@@ -145,6 +195,13 @@ static CACHE: LazyLock<Option<Mutex<Cache>>> = LazyLock::new(|| {
         pending: false,
     }))
 });
+
+pub(super) fn memory_limit_changed() {
+    if let Some(Some(cache)) = LazyLock::get(&CACHE) {
+        let mut cache = cache.lock().unwrap();
+        cache.reconfigure(index_memory_limits().candidate_cache);
+    }
+}
 
 pub(super) fn lookup(entries: &Arc<[Entry]>, path_root: Option<&Path>) -> Option<Arc<Index>> {
     if u32::try_from(entries.len()).is_err() {
@@ -303,14 +360,20 @@ impl Index {
                 entries,
                 path_root: path_root.map(Path::to_path_buf),
             },
-            &BuildBudget::default(),
+            &BuildBudget::new(index_memory_limits(), None),
         )
         .unwrap()
     }
 
     #[cfg(test)]
     pub(super) fn serial_for_test(entries: &[Entry], path_root: Option<&Path>) -> Self {
-        Self::build_chunk(entries, 0, path_root, &BuildBudget::default()).unwrap()
+        Self::build_chunk(
+            entries,
+            0,
+            path_root,
+            &BuildBudget::new(index_memory_limits(), None),
+        )
+        .unwrap()
     }
 
     fn build(scope: &Scope, budget: &BuildBudget<'_>) -> Option<Self> {
@@ -697,14 +760,91 @@ fn set_bits(mut mask: u32) -> impl Iterator<Item = u32> {
 mod tests {
     use super::*;
 
+    fn limits(build: usize, cache: usize) -> IndexMemoryLimits {
+        IndexMemoryLimits {
+            catalogue: usize::MAX,
+            candidate_cache: cache,
+            candidate_build: build,
+        }
+    }
+
+    fn cache() -> Cache {
+        Cache {
+            scopes: VecDeque::new(),
+            updates: flume::bounded(1).0,
+            pending: true,
+        }
+    }
+
     #[test]
     fn build_budget_admits_exact_limit_and_reclaims_shard_memory() {
-        let budget = BuildBudget::default();
-        assert_eq!(budget.account(0, BUILD_BYTES - 1), Some(()));
+        let budget = BuildBudget::new(limits(20, 30), None);
+        assert_eq!(budget.account(0, 19), Some(()));
         assert_eq!(budget.account(0, 1), Some(()));
         assert_eq!(budget.account(0, 1), None);
-        assert_eq!(budget.account(BUILD_BYTES - 1, BUILD_BYTES - 2), Some(()));
+        assert_eq!(budget.account(19, 18), Some(()));
         assert_eq!(budget.account(0, 1), Some(()));
         assert_eq!(budget.account(0, 1), None);
+    }
+
+    #[test]
+    fn unlimited_budget_accepts_large_totals_without_arithmetic_overflow() {
+        let budget = BuildBudget::new(limits(usize::MAX, usize::MAX), None);
+        assert_eq!(budget.account(0, usize::MAX - 1), Some(()));
+        assert_eq!(budget.account(0, 1), Some(()));
+        assert_eq!(budget.account(0, 1), None);
+    }
+
+    #[test]
+    fn reconfigure_removes_rejections_and_keeps_recent_index_at_limit() {
+        let mut cache = cache();
+        let source: Arc<[Entry]> = Arc::from([]);
+        let mut insert = |bytes, ready: bool| {
+            cache.scopes.push_back(Cached {
+                source: Arc::downgrade(&source),
+                path_root: None,
+                index: ready.then(|| Arc::new(Index::default())),
+                bytes,
+            });
+        };
+        insert(4, false);
+        insert(7, true);
+        insert(11, true);
+        cache.reserve(usize::MAX, usize::MAX);
+        assert_eq!(cache.scopes.len(), 3);
+        cache.reconfigure(11);
+        assert_eq!(cache.scopes.len(), 1);
+        assert_eq!(cache.scopes[0].bytes, 11);
+    }
+
+    #[test]
+    fn finish_rechecks_limits_and_discards_stale_rejection() {
+        let mut cache = cache();
+        let entries: Arc<[Entry]> = Arc::from([]);
+        let scope = || Scope {
+            entries: entries.clone(),
+            path_root: None,
+        };
+        let initial = limits(100, 200);
+        let budget = BuildBudget::new(initial, None);
+
+        cache.finish(scope(), None, &budget, limits(200, 500));
+        assert!(!cache.pending);
+        assert!(cache.scopes.is_empty());
+
+        let oversized = Arc::new(Index {
+            bytes: 90,
+            ..Index::default()
+        });
+        let lowered = limits(80, 180);
+        cache.finish(scope(), Some(oversized), &budget, lowered);
+        assert_eq!(cache.scopes.len(), 1);
+        assert!(cache.scopes[0].index.is_none());
+
+        cache.reconfigure(initial.candidate_cache);
+        assert!(cache.scopes.is_empty());
+        budget.interrupted.store(true, Ordering::Relaxed);
+        cache.finish(scope(), None, &budget, initial);
+        assert!(cache.scopes.is_empty());
     }
 }

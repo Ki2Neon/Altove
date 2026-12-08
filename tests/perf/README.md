@@ -17,10 +17,11 @@ pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -Rows 100000 -Repetition
 - `altove_cold_effective_cores` は初回の Altove プロセス CPU 時間を実時間で割った値。検索・索引ワーカー全体を含み、短い試行では Windows の CPU 時間の計測粒度の影響を受ける。
 - 同一ビルドを再利用する場合は `-AltoveTestExe` に Release のテスト実行ファイルを渡す。各試行は実行ファイルを複製してから起動する。
 - `ALTOVE_TEST_CATALOGUE_THREADS` に `1` などを設定すると、テスト実行ファイルのディレクトリ索引ワーカー数を指定できる。同じ実行ファイルとデータで、各ワーカー数の計測順を入れ替えて比較する。
+- 比較スクリプトはテストプロセス内の索引メモリ上限を解除する。通常起動の既定値で比較する場合は `-UseDefaultIndexMemoryLimit` を指定する。
 
 ## Windows での測定例
 
-Ryzen 7 7800X3D（8 コア・16 論理プロセッサ）、NTFS、Altove Release と Everything 1.4.1.1028 の分離フォルダー索引。1 条件につき 60 回測定し、全試行で結果パスの集合が一致した。表の各範囲は 10 条件それぞれの p95 の最小値と最大値。
+Ryzen 7 7800X3D（8 コア・16 論理プロセッサ）、NTFS、既定のメモリ上限を使った Altove Release と Everything 1.4.1.1028 の分離フォルダー索引。1 条件につき 60 回測定し、全試行で結果パスの集合が一致した。表の各範囲は 10 条件それぞれの p95 の最小値と最大値。
 
 | ファイル数 | Altove p95 (ms) | Everything p95 (ms) |
 |---:|---:|---:|

@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -35,6 +35,76 @@ mod name_index;
 
 pub use content::Preview;
 pub(crate) use content::run_extract_worker;
+
+pub(crate) const DEFAULT_INDEX_MEMORY_MIB: u32 = 180;
+pub(crate) const INDEX_MEMORY_PRESETS_MIB: &[u32] =
+    &[180, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768];
+
+const MIB: usize = 1_024 * 1_024;
+static INDEX_MEMORY_MIB: AtomicU32 = AtomicU32::new(DEFAULT_INDEX_MEMORY_MIB);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndexMemoryLimits {
+    catalogue: usize,
+    candidate_cache: usize,
+    candidate_build: usize,
+}
+
+pub(crate) fn normalize_index_memory_mib(mib: u32) -> u32 {
+    mib.clamp(
+        DEFAULT_INDEX_MEMORY_MIB,
+        INDEX_MEMORY_PRESETS_MIB[INDEX_MEMORY_PRESETS_MIB.len() - 1],
+    )
+}
+
+fn split_index_memory(mib: u32) -> IndexMemoryLimits {
+    let total = (mib as usize).saturating_mul(MIB);
+    let catalogue = (total / 9) * 5;
+    let candidate_cache = total - catalogue;
+    IndexMemoryLimits {
+        catalogue,
+        candidate_cache,
+        candidate_build: candidate_cache / 5 * 3,
+    }
+}
+
+fn index_memory_limits() -> IndexMemoryLimits {
+    #[cfg(test)]
+    {
+        static UNLIMITED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY").is_some());
+        if *UNLIMITED {
+            return IndexMemoryLimits {
+                catalogue: usize::MAX,
+                candidate_cache: usize::MAX,
+                candidate_build: usize::MAX,
+            };
+        }
+    }
+    split_index_memory(INDEX_MEMORY_MIB.load(Ordering::Relaxed))
+}
+
+pub(crate) fn set_index_memory_mib(mib: u32) {
+    static CHANGES: LazyLock<Option<flume::Sender<()>>> = LazyLock::new(|| {
+        let (sender, receiver) = flume::bounded(1);
+        thread::Builder::new()
+            .name("altove-index-memory".into())
+            .spawn(move || {
+                while receiver.recv().is_ok() {
+                    catalogue::memory_limit_changed();
+                    name_index::memory_limit_changed();
+                }
+            })
+            .ok()?;
+        Some(sender)
+    });
+    let mib = normalize_index_memory_mib(mib);
+    if INDEX_MEMORY_MIB.swap(mib, Ordering::Relaxed) != mib
+        && let Some(sender) = CHANGES.as_ref()
+    {
+        let _ = sender.try_send(());
+    }
+}
 
 const RESULT_LIMIT: usize = 100;
 const QUEUE_CAPACITY: usize = 16;

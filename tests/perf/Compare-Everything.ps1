@@ -12,6 +12,7 @@ param(
     [string] $ArtifactDirectory,
     [string] $EverythingExe,
     [switch] $InstalledIndex,
+    [switch] $UseDefaultIndexMemoryLimit,
     [string] $AltoveTestExe
 )
 
@@ -66,6 +67,11 @@ function Invoke-AltoveBenchmark([string] $Executable, [string] $InputPath, [stri
     $process.Environment['ALTOVE_SEARCH_BENCH_INPUT'] = $InputPath
     $process.Environment['ALTOVE_SEARCH_BENCH_OUTPUT'] = $OutputPath
     $process.Environment['LOCALAPPDATA'] = $profileDirectory
+    if ($UseDefaultIndexMemoryLimit) {
+        $null = $process.Environment.Remove('ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY')
+    } else {
+        $process.Environment['ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY'] = '1'
+    }
     $child = [Diagnostics.Process]::Start($process)
     try {
         $child.WaitForExit()
@@ -237,6 +243,7 @@ try {
         corpus_created = $corpusCreated
         altove_cold_request_ms = $altove.cold
         altove_cold_process_cpu_ms = $altove.cold_cpu_ms
+        altove_unlimited_index_memory = $altove.unlimited_index_memory
         altove_cold_effective_cores = $altove.cold_cpu_ms / $altove.cold.finished_ms
         altove_catalogue_threads_override = $env:ALTOVE_TEST_CATALOGUE_THREADS
         altove_test_sha256 = (Get-FileHash -LiteralPath $testSnapshot).Hash

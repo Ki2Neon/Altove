@@ -9,7 +9,7 @@ param(
         'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
         'BlankClick', 'SettingsFolderPicker', 'KeyboardShortcuts', 'ActionHighlight', 'NestedSearch',
         'SearchHistory', 'SearchOptions', 'DetailsColumns', 'DetailsGrid', 'ExplorerMigration', 'ToolbarDropdown',
-        'AddressClickMode', 'LoadingProgress', 'AppIcon', 'SearchTargets', IgnoreCase = $false)]
+        'AddressClickMode', 'LoadingProgress', 'AppIcon', 'SearchTargets', 'SearchIndexMemory', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -73,6 +73,7 @@ if ($List) {
     'LoadingProgress    フォルダー、検索、画像の進捗バーと完了後の消去を検証'
     'AppIcon            Altove 本体の二色アイコン、設定の反映と保存を検証'
     'SearchTargets      名前・パス・本文切替、文書と孫階層の自動更新を検証'
+    'SearchIndexMemory  検索索引のメモリ上限を設定検索から変更し、再起動後の保持を検証'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }

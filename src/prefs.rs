@@ -482,6 +482,8 @@ pub struct Preferences {
     pub show_hidden: bool,
     pub show_system: bool,
     pub cache_search_content: bool,
+    #[serde(deserialize_with = "read_search_index_memory_mib")]
+    pub search_index_memory_mib: u32,
     pub sidebar: bool,
     pub details: bool,
     pub preview: bool,
@@ -543,6 +545,7 @@ impl Default for Preferences {
             show_hidden: false,
             show_system: false,
             cache_search_content: false,
+            search_index_memory_mib: crate::search::DEFAULT_INDEX_MEMORY_MIB,
             sidebar: true,
             details: false,
             preview: false,
@@ -752,6 +755,18 @@ impl Drop for Writer {
     }
 }
 
+fn read_search_index_memory_mib<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .map(|mib| u32::try_from(mib).unwrap_or(u32::MAX))
+        .map_or(crate::search::DEFAULT_INDEX_MEMORY_MIB, |mib| {
+            crate::search::normalize_index_memory_mib(mib)
+        }))
+}
+
 fn read(path: &Path) -> Preferences {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -889,6 +904,25 @@ mod tests {
         let serialized = serde_json::to_vec(&prefs).unwrap();
         let restored: Preferences = serde_json::from_slice(&serialized).unwrap();
         assert!(restored.cache_search_content);
+    }
+
+    #[test]
+    fn search_index_budget_defaults_clamps_and_survives_restart() {
+        for (json, mib) in [
+            ("{}", 180),
+            (r#"{"search_index_memory_mib":0}"#, 180),
+            (r#"{"search_index_memory_mib":-1}"#, 180),
+            (r#"{"search_index_memory_mib":180}"#, 180),
+            (r#"{"search_index_memory_mib":4096}"#, 4096),
+            (r#"{"search_index_memory_mib":32768}"#, 32768),
+            (r#"{"search_index_memory_mib":32769}"#, 32768),
+        ] {
+            let prefs: Preferences = serde_json::from_str(json).unwrap();
+            assert_eq!(prefs.search_index_memory_mib, mib);
+            let restored: Preferences =
+                serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+            assert_eq!(restored.search_index_memory_mib, mib);
+        }
     }
 
     #[test]

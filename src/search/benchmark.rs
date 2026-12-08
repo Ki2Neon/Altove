@@ -1,4 +1,4 @@
-use super::{Event, Filter, Options, Search, Spec, Target, start};
+use super::{Event, Filter, Options, Search, Spec, Target, index_memory_limits, start};
 use crate::browser::{EntryKind, ListingOptions, RequestKey};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,8 @@ struct Run {
     root: PathBuf,
     repetitions: usize,
     warmups: usize,
+    #[serde(default)]
+    live: bool,
     cases: Vec<Case>,
 }
 
@@ -22,19 +24,25 @@ struct Case {
     path: bool,
     #[serde(default)]
     directory: bool,
-    expected: Vec<PathBuf>,
+    #[serde(default)]
+    regex: bool,
+    expected: Option<Vec<PathBuf>>,
 }
 
 #[derive(Serialize)]
 struct Timing {
     first_ms: f64,
     finished_ms: f64,
+    count: usize,
+    warning: Option<String>,
+    cpu_ms: f64,
 }
 
 #[derive(Serialize)]
 struct Results<'a> {
     cold: Timing,
     cold_cpu_ms: f64,
+    unlimited_index_memory: bool,
     warm: Vec<CaseResults<'a>>,
 }
 
@@ -92,12 +100,16 @@ fn search_case(
         },
         ..Spec::default()
     };
+    let cpu_started = process_cpu_ms();
     let started = Instant::now();
     search.request_with_spec(
         key,
         generation,
         case.query.clone(),
-        Options::default(),
+        Options {
+            regex: case.regex,
+            ..Options::default()
+        },
         spec,
         root.to_path_buf(),
         true,
@@ -121,30 +133,44 @@ fn search_case(
             {
                 let finished = started.elapsed();
                 assert!(result.invalid_pattern.is_none(), "invalid benchmark query");
-                assert!(
-                    result.warning.is_none(),
-                    "{}: {:?}",
-                    case.id,
-                    result.warning
-                );
-                let mut actual: Vec<_> = result
-                    .entries
-                    .iter()
-                    .map(|entry| {
-                        entry
-                            .path
-                            .strip_prefix(root)
-                            .expect("result escaped benchmark scope")
-                    })
-                    .collect();
-                actual.sort_unstable();
-                let mut expected: Vec<_> = case.expected.iter().map(PathBuf::as_path).collect();
-                expected.sort_unstable();
-                assert_eq!(actual, expected, "Altove result paths for {}", case.id);
-                return Timing {
+                let cpu_ms = process_cpu_ms() - cpu_started;
+                if let Some(expected) = &case.expected {
+                    assert!(
+                        result.warning.is_none(),
+                        "{}: {:?}",
+                        case.id,
+                        result.warning
+                    );
+                    let mut actual: Vec<_> = result
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            entry
+                                .path
+                                .strip_prefix(root)
+                                .expect("result escaped benchmark scope")
+                        })
+                        .collect();
+                    actual.sort_unstable();
+                    let mut expected: Vec<_> = expected.iter().map(PathBuf::as_path).collect();
+                    expected.sort_unstable();
+                    assert_eq!(actual, expected, "Altove result paths for {}", case.id);
+                }
+                let timing = Timing {
                     first_ms: first.unwrap_or(finished).as_secs_f64() * 1_000.0,
                     finished_ms: finished.as_secs_f64() * 1_000.0,
+                    count: result.entries.len(),
+                    warning: result.warning,
+                    cpu_ms,
                 };
+                if case.expected.is_none() {
+                    eprintln!(
+                        "live search {} {}",
+                        case.id,
+                        serde_json::to_string(&timing).unwrap()
+                    );
+                }
+                return timing;
             }
             _ => {}
         }
@@ -157,6 +183,7 @@ fn everything_comparison() {
     let input = std::env::var_os("ALTOVE_SEARCH_BENCH_INPUT").expect("benchmark input path");
     let output = std::env::var_os("ALTOVE_SEARCH_BENCH_OUTPUT").expect("benchmark output path");
     let run: Run = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    assert!(run.live || run.cases.iter().all(|case| case.expected.is_some()));
     // Production warms the catalogue and prepared search data through ordinary requests.
     let (search, events) = start();
     let mut generation = 0;
@@ -189,6 +216,7 @@ fn everything_comparison() {
     let bytes = serde_json::to_vec(&Results {
         cold,
         cold_cpu_ms,
+        unlimited_index_memory: index_memory_limits().catalogue == usize::MAX,
         warm,
     })
     .unwrap();

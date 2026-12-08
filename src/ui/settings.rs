@@ -14,6 +14,7 @@ use crate::{
         Preferences, Startup, ViewPrefs,
         context_layouts::{MenuKey, MenuProfile, MenuSurface},
     },
+    search::INDEX_MEMORY_PRESETS_MIB,
     shortcuts::{Command, KeyboardShortcuts, SHORTCUTS, Scope, display_key, shortcut},
     theme::{self, ColorTheme, Role, Theme, ThemeChoice, ThemeKind, color, scrim},
     ui::{
@@ -337,6 +338,15 @@ fn choices(elements: impl IntoIterator<Item = AnyElement>) -> gpui::Div {
 
 fn toggle_value(on: bool) -> &'static str {
     if on { "オン" } else { "オフ" }
+}
+
+fn index_memory_label(mib: u32) -> String {
+    const MIB_PER_GIB: u32 = 1024;
+    if mib >= MIB_PER_GIB && mib.is_multiple_of(MIB_PER_GIB) {
+        format!("{} GiB", mib / MIB_PER_GIB)
+    } else {
+        format!("{mib} MiB")
+    }
 }
 
 const EXPLORER_INTEGRATION_TITLE: &str = "エクスプローラーの代わりに Altove で開く";
@@ -817,6 +827,49 @@ impl Explorer {
             Category::Search => {
                 use crate::ui::views::{ButtonState, button_frame};
 
+                let memory_title = "検索索引のメモリ上限";
+                if includes(&[
+                    memory_title,
+                    "メモリー 容量 memory budget limit ram mib gib",
+                ]) {
+                    let current = prefs.search_index_memory_mib;
+                    rows.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(setting_row(
+                                memory_title,
+                                div()
+                                    .text_color(color(Role::Muted))
+                                    .child(format!("現在 {}", index_memory_label(current))),
+                            ))
+                            .child(choices(INDEX_MEMORY_PRESETS_MIB.iter().copied().enumerate().map(
+                                |(index, mib)| {
+                                    button_frame(
+                                        ("search-index-memory", index),
+                                        ButtonState::toggle(current == mib),
+                                        false,
+                                    )
+                                    .tab_index(0)
+                                    .child(index_memory_label(mib))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.change_preferences(
+                                            |prefs| prefs.search_index_memory_mib = mib,
+                                            cx,
+                                        );
+                                    }))
+                                    .into_any_element()
+                                },
+                            )))
+                            .child(
+                                div().text_color(color(Role::Muted)).text_xs().child(
+                                    "索引をメモリに保持するための目安です。実際の使用量は検索範囲や構築状況によって変動します。",
+                                ),
+                            )
+                            .into_any_element(),
+                    );
+                }
                 if includes(&["本文索引を保存", "永続化 storage index save"]) {
                     let enabled = !self.search_panel.clearing;
                     rows.push(

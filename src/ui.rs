@@ -97,6 +97,7 @@ impl Settings {
 
 pub fn start(target: Target, home: PathBuf, app: &mut App) -> gpui::Result<()> {
     let (prefs, store) = PrefsStore::open();
+    search::set_index_memory_mib(prefs.search_index_memory_mib);
     bind_shortcuts(&prefs.keyboard_shortcuts, app);
     intercept_shortcuts(app);
     let settings = Settings(Rc::new((RefCell::new(prefs), store)));
@@ -2521,6 +2522,10 @@ impl Explorer {
     fn change_preferences(&mut self, patch: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
         let before = self.settings.0.0.borrow().clone();
         self.settings.change(patch);
+        let memory_mib = self.settings.0.0.borrow().search_index_memory_mib;
+        if before.search_index_memory_mib != memory_mib {
+            search::set_index_memory_mib(memory_mib);
+        }
         self.reload_settings_views(&before, cx);
         let current = cx.entity_id();
         cx.defer(move |app| {
@@ -2541,6 +2546,8 @@ impl Explorer {
         let after = self.settings.0.0.borrow();
         let app_icon = after.appearance.app_icon;
         let search_storage_changed = before.cache_search_content != after.cache_search_content;
+        let search_index_memory_changed =
+            before.search_index_memory_mib != after.search_index_memory_mib;
         let visibility =
             before.show_hidden != after.show_hidden || before.show_system != after.show_system;
         let home = before.quick_access() != after.quick_access()
@@ -2582,9 +2589,10 @@ impl Explorer {
                 self.navigate_to(index, location, Navigation::Refresh, cx);
             }
         }
-        if search_storage_changed
-            && self.current().search_spec.target == search::Target::Content
-            && self.current().is_searching()
+        if self.current().is_searching()
+            && (search_index_memory_changed && self.current().recursive
+                || search_storage_changed
+                    && self.current().search_spec.target == search::Target::Content)
         {
             self.schedule_search(cx);
         }
