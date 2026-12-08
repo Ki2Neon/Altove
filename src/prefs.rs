@@ -202,6 +202,7 @@ pub struct ViewPrefs {
     pub sort: Column,
     pub descending: bool,
     pub group: GroupBy,
+    pub group_descending: bool,
     pub compact: bool,
 }
 
@@ -219,6 +220,7 @@ impl Default for ViewPrefs {
             sort: Column::Name,
             descending: false,
             group: GroupBy::None,
+            group_descending: false,
             compact: false,
         }
     }
@@ -876,6 +878,20 @@ mod tests {
     use super::*;
     use crate::theme::Theme;
     use std::ffi::OsString;
+
+    #[test]
+    fn group_direction_is_independent_of_item_direction_in_saved_views() {
+        let mut view: ViewPrefs =
+            serde_json::from_str(r#"{"group":"size","descending":true}"#).unwrap();
+        assert_eq!(view.group, GroupBy::Size);
+        assert!(view.descending);
+        assert!(!view.group_descending);
+
+        view.descending = false;
+        view.group_descending = true;
+        let saved = serde_json::to_string(&view).unwrap();
+        assert_eq!(serde_json::from_str::<ViewPrefs>(&saved).unwrap(), view);
+    }
 
     #[test]
     fn column_width_mode_migrates_legacy_defaults_and_round_trips_explicit_state() {

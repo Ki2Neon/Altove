@@ -40,7 +40,7 @@ use crate::{
     browser::{self, Browser, Entry, ListingOptions, RequestKey},
     input::{Input, InputEvent},
     native_menu::{self, NativeMenu},
-    prefs::{AddressClick, Preferences, PrefsStore, Startup, StoredPath, ViewPrefs},
+    prefs::{AddressClick, Column, Preferences, PrefsStore, Startup, StoredPath, ViewPrefs},
     presentation::{self, KnownFolder, Presentation, ShellRow},
     search::{self, Search},
     shell::{self, Shell},
@@ -280,6 +280,8 @@ struct SearchCheckpoint {
     query: String,
     options: search::Options,
     recursive: bool,
+    order: Option<(Column, bool)>,
+    ranked_results: Arc<[Entry]>,
     results: Arc<[Entry]>,
     selected: HashSet<ItemId>,
     cursor: Option<usize>,
@@ -333,6 +335,8 @@ struct Tab {
     search_viewport: Option<SearchViewport>,
     query_generation: u64,
     search_run: Option<loading::Work>,
+    search_order: Option<(Column, bool)>,
+    ranked_results: Arc<[Entry]>,
     results: Arc<[Entry]>,
     recursive: bool,
     selected: HashSet<ItemId>,
@@ -362,6 +366,8 @@ impl Tab {
             search_viewport: None,
             query_generation: 0,
             search_run: None,
+            search_order: None,
+            ranked_results: Arc::from([]),
             results: Arc::from([]),
             recursive: false,
             selected: HashSet::new(),
@@ -439,6 +445,8 @@ impl Tab {
             query: self.query.clone(),
             options: self.search_options,
             recursive: self.recursive,
+            order: self.search_order,
+            ranked_results: self.ranked_results.clone(),
             results: self.results.clone(),
             selected: self.selected.clone(),
             cursor: self.cursor,
@@ -454,6 +462,8 @@ impl Tab {
         self.query = previous.query;
         self.search_options = previous.options;
         self.recursive = previous.recursive;
+        self.search_order = previous.order;
+        self.ranked_results = previous.ranked_results;
         self.results = previous.results;
         self.selected = previous.selected;
         self.cursor = previous.cursor;
@@ -466,6 +476,27 @@ impl Tab {
         self.horizontal_scroll.set_offset(previous.horizontal);
         self.search_viewport = previous.viewport;
         self.search_error = previous.error;
+    }
+
+    fn clear_search_results(&mut self) {
+        self.ranked_results = Arc::from([]);
+        self.results = self.ranked_results.clone();
+    }
+
+    fn replace_search_results(&mut self, ranked: Arc<[Entry]>) {
+        let mut results = ranked.clone();
+        if let Some((column, descending)) = self.search_order {
+            browser::sort_search_entries(Arc::make_mut(&mut results), column, descending);
+        }
+        let refreshed_row = |row: Option<usize>| {
+            let path = &self.results.get(row?)?.path;
+            results.iter().position(|entry| &entry.path == path)
+        };
+        self.cursor = refreshed_row(self.cursor);
+        self.anchor = refreshed_row(self.anchor).or(self.cursor);
+        self.selected.retain(|id| matches!(id, ItemId::File(path) if results.iter().any(|entry| &entry.path == path)));
+        self.ranked_results = ranked;
+        self.results = results;
     }
 
     fn displayed(&self) -> Items<'_> {
@@ -1202,7 +1233,8 @@ impl Explorer {
             tab.horizontal_scroll = ScrollHandle::default();
             tab.scroll_wheel = scrolling::WheelState::default();
             tab.query.clear();
-            tab.results = Arc::from([]);
+            tab.search_order = None;
+            tab.clear_search_results();
             tab.search_error = None;
             tab.search_viewport = None;
             if matches!(pending.navigation, Navigation::History(_))
@@ -1381,14 +1413,7 @@ impl Explorer {
                 .flatten()
         });
         let tab = &mut self.tabs[index];
-        let refreshed_row = |row: Option<usize>| {
-            let path = &tab.results.get(row?)?.path;
-            event.entries.iter().position(|entry| &entry.path == path)
-        };
-        tab.cursor = refreshed_row(tab.cursor);
-        tab.anchor = refreshed_row(tab.anchor).or(tab.cursor);
-        tab.selected.retain(|id| matches!(id, ItemId::File(path) if event.entries.iter().any(|entry| &entry.path == path)));
-        tab.results = event.entries;
+        tab.replace_search_results(event.entries);
         tab.search_viewport = viewport;
         tab.search_error = event.invalid_pattern;
         if event.warning.is_some() {
@@ -1798,7 +1823,8 @@ impl Explorer {
             InputEvent::Revert => {
                 let tab = self.current_mut();
                 tab.query.clear();
-                tab.results = Arc::from([]);
+                tab.search_order = None;
+                tab.clear_search_results();
                 tab.search_error = None;
                 tab.search_viewport = None;
                 tab.clear_selection();
@@ -1923,7 +1949,10 @@ impl Explorer {
 
     fn restart_search(&mut self, cx: &mut Context<Self>) {
         let tab = self.current_mut();
-        tab.results = Arc::from([]);
+        if !tab.is_searching() {
+            tab.search_order = None;
+        }
+        tab.clear_search_results();
         tab.search_error = None;
         tab.search_viewport = None;
         tab.clear_selection();
@@ -2302,18 +2331,46 @@ impl Explorer {
         );
     }
 
-    fn column_sort(&mut self, column: crate::prefs::Column, cx: &mut Context<Self>) {
-        self.apply_view(
-            |view| {
-                if view.sort == column {
-                    view.descending = !view.descending;
-                } else {
+    fn item_sort(&self) -> Option<(Column, bool)> {
+        let tab = self.current();
+        if tab.is_searching() {
+            tab.search_order
+        } else {
+            let view = self.view(tab);
+            Some((view.sort, view.descending))
+        }
+    }
+
+    fn set_item_sort(&mut self, order: Option<(Column, bool)>, cx: &mut Context<Self>) {
+        if self.current().is_searching() {
+            if self.current().search_order == order || self.current().pending.is_some() {
+                return;
+            }
+            let viewport = (self.current().scroll.0.borrow().base_handle.offset().y < px(0.))
+                .then(|| self.search_viewport())
+                .flatten();
+            let tab = self.current_mut();
+            tab.search_order = order;
+            tab.replace_search_results(tab.ranked_results.clone());
+            tab.search_viewport = viewport;
+            self.reset_selection_panes(cx);
+            cx.notify();
+        } else if let Some((column, descending)) = order {
+            self.apply_view(
+                |view| {
                     view.sort = column;
-                    view.descending = false;
-                }
-            },
-            cx,
-        );
+                    view.descending = descending;
+                },
+                cx,
+            );
+        }
+    }
+
+    fn column_sort(&mut self, column: Column, cx: &mut Context<Self>) {
+        let descending = self
+            .item_sort()
+            .is_some_and(|(current, descending)| current == column && !descending);
+        self.set_item_sort(Some((column, descending)), cx);
     }
 
     fn use_group(&mut self, group: &str, cx: &mut Context<Self>) {
@@ -2760,11 +2817,12 @@ mod tests {
         };
         tab.recursive = true;
         let path = root.join("cat.txt");
-        tab.results = Arc::from([Entry::new(
+        tab.search_order = Some((Column::Size, true));
+        tab.replace_search_results(Arc::from([Entry::new(
             path.clone(),
             "cat.txt".into(),
             browser::EntryKind::File,
-        )]);
+        )]));
         tab.selected.insert(ItemId::File(path));
         tab.cursor = Some(0);
         tab.anchor = Some(0);
@@ -2781,5 +2839,52 @@ mod tests {
         restored.restore_search(checkpoint.clone());
         assert_eq!(restored.search_checkpoint(), Some(checkpoint));
         assert!(Arc::ptr_eq(&restored.results, &tab.results));
+    }
+
+    #[test]
+    fn search_sort_keeps_ranked_results_and_remaps_selection_by_path() {
+        use browser::EntryKind::{Directory, File};
+
+        let mut tab = Tab::new(1);
+        let root = PathBuf::from(r"C:\search-fixture");
+        let entry = |name: &str, kind| Entry::new(root.join(name), name.into(), kind);
+        let ranked: Arc<[Entry]> = Arc::from([
+            entry("report10.txt", File),
+            entry("report20", Directory),
+            entry("report2.txt", File),
+        ]);
+        tab.replace_search_results(ranked.clone());
+        let selected = ItemId::File(root.join("report10.txt"));
+        tab.selected.insert(selected.clone());
+        tab.cursor = Some(0);
+        tab.anchor = Some(0);
+
+        tab.search_order = Some((Column::Name, false));
+        tab.replace_search_results(ranked.clone());
+        let names = |tab: &Tab| {
+            tab.results
+                .iter()
+                .map(|entry| entry.name.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&tab), ["report2.txt", "report10.txt", "report20"]);
+        assert_eq!((tab.cursor, tab.anchor), (Some(1), Some(1)));
+        assert!(tab.selected.contains(&selected));
+
+        tab.search_order = Some((Column::Name, true));
+        tab.replace_search_results(ranked.clone());
+        assert_eq!(names(&tab), ["report20", "report10.txt", "report2.txt"]);
+
+        let refreshed: Arc<[Entry]> =
+            Arc::from([entry("report2.txt", File), entry("report10.txt", File)]);
+        tab.replace_search_results(refreshed.clone());
+        assert_eq!(names(&tab), ["report10.txt", "report2.txt"]);
+        assert_eq!((tab.cursor, tab.anchor), (Some(0), Some(0)));
+
+        tab.search_order = None;
+        tab.replace_search_results(refreshed.clone());
+        assert!(Arc::ptr_eq(&tab.results, &refreshed));
+        assert_eq!((tab.cursor, tab.anchor), (Some(1), Some(1)));
+        assert!(tab.selected.contains(&selected));
     }
 }

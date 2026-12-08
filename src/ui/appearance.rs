@@ -29,6 +29,7 @@ impl Control {
             Self::Layout(Layout::Tiles) => "view-tiles",
             Self::Layout(Layout::Content) => "view-content",
             Self::Sort(column) => return Some(format!("menu:sort-{}", column_key(*column))),
+            Self::SortRelevance => "sort-relevance",
             Self::ColumnVisible(column) => {
                 return Some(format!("menu:column-{}", column_key(*column)));
             }
@@ -40,6 +41,8 @@ impl Control {
             Self::Group(GroupBy::Modified) => "group-modified",
             Self::Group(GroupBy::Created) => "group-created",
             Self::Group(GroupBy::Size) => "group-size",
+            Self::GroupDescending(false) => "group-ascending",
+            Self::GroupDescending(true) => "group-descending",
             Self::Compact => "compact",
             Self::Toggle(Toggle::Sidebar) => "sidebar",
             Self::Toggle(Toggle::Details) => "details-pane",

@@ -817,44 +817,52 @@ fn is_directory(kind: fs::FileType) -> bool {
 }
 
 pub(crate) fn sort_entries(entries: &mut [Entry], options: ListingOptions) {
+    sort_by_column(entries, options.sort, options.descending, true);
+}
+
+pub(crate) fn sort_search_entries(entries: &mut [Entry], column: Column, descending: bool) {
+    sort_by_column(entries, column, descending, false);
+}
+
+fn sort_by_column(entries: &mut [Entry], column: Column, descending: bool, folders_first: bool) {
     let mut compare_names = NameComparison::default();
     entries.sort_unstable_by(|left, right| {
-        entry_kind_order(left)
-            .cmp(&entry_kind_order(right))
-            .then_with(|| {
-                let primary = match options.sort {
-                    Column::Name => {
-                        compare_names.compare(&left.name, &right.name, options.descending)
-                    }
-                    Column::Kind => order_optional(
-                        Path::new(&left.name).extension(),
-                        Path::new(&right.name).extension(),
-                        options.descending,
-                        |left, right| compare_names.compare(left, right, false),
-                    ),
-                    Column::Created => order_optional(
-                        left.metadata.created,
-                        right.metadata.created,
-                        options.descending,
-                        |a, b| a.cmp(&b),
-                    ),
-                    Column::Modified => order_optional(
-                        left.metadata.modified,
-                        right.metadata.modified,
-                        options.descending,
-                        |a, b| a.cmp(&b),
-                    ),
-                    Column::Size => order_optional(
-                        left.metadata.size,
-                        right.metadata.size,
-                        options.descending,
-                        |a, b| a.cmp(&b),
-                    ),
-                };
-                primary
-                    .then_with(|| compare_names.compare(&left.name, &right.name, false))
-                    .then_with(|| left.path.cmp(&right.path))
-            })
+        if folders_first {
+            let kind_order = entry_kind_order(left).cmp(&entry_kind_order(right));
+            if kind_order != Compare::Equal {
+                return kind_order;
+            }
+        }
+        let primary = match column {
+            Column::Name => compare_names.compare(&left.name, &right.name, descending),
+            Column::Kind => order_optional(
+                Path::new(&left.name).extension(),
+                Path::new(&right.name).extension(),
+                descending,
+                |left, right| compare_names.compare(left, right, false),
+            ),
+            Column::Created => order_optional(
+                left.metadata.created,
+                right.metadata.created,
+                descending,
+                |a, b| a.cmp(&b),
+            ),
+            Column::Modified => order_optional(
+                left.metadata.modified,
+                right.metadata.modified,
+                descending,
+                |a, b| a.cmp(&b),
+            ),
+            Column::Size => order_optional(
+                left.metadata.size,
+                right.metadata.size,
+                descending,
+                |a, b| a.cmp(&b),
+            ),
+        };
+        primary
+            .then_with(|| compare_names.compare(&left.name, &right.name, false))
+            .then_with(|| left.path.cmp(&right.path))
     });
 }
 

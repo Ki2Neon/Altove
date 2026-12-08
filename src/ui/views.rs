@@ -287,7 +287,7 @@ struct ColumnDrag {
 
 #[derive(Default)]
 pub(super) struct Projection {
-    key: Option<(usize, usize, GroupBy, usize, u64, u64, u64)>,
+    key: Option<(usize, usize, (GroupBy, bool), usize, u64, u64, u64)>,
     collapsed: std::collections::HashSet<String>,
     columns: usize,
     rows: Vec<DisplayRow>,
@@ -307,6 +307,7 @@ impl Projection {
         &mut self,
         items: Items<'_>,
         group: GroupBy,
+        group_descending: bool,
         columns: usize,
         tab_key: (u64, u64, u64),
         collapsed: &std::collections::HashSet<String>,
@@ -318,7 +319,7 @@ impl Projection {
         let key = (
             ptr,
             items.len(),
-            group,
+            (group, group_descending),
             columns,
             tab_key.0,
             tab_key.1,
@@ -338,16 +339,21 @@ impl Projection {
         if group == GroupBy::None {
             return;
         }
-        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut groups: BTreeMap<(u8, String), Vec<usize>> = BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
             groups
-                .entry(group_label(item, group))
+                .entry(group_key(item, group))
                 .or_default()
                 .push(index);
         }
         self.inverse.resize(items.len(), 0);
         self.positions.resize(items.len(), usize::MAX);
-        for (label, indices) in groups {
+        let mut groups = groups.into_iter();
+        while let Some(((_, label), indices)) = if group_descending {
+            groups.next_back()
+        } else {
+            groups.next()
+        } {
             let header = self.rows.len();
             let expanded = !collapsed.contains(&label);
             self.rows.push(DisplayRow::Group(label, indices.len()));
@@ -1431,6 +1437,7 @@ impl Explorer {
 
     fn column_header(&self, view: &ViewPrefs, cx: &Context<Self>) -> Div {
         let tab = self.current();
+        let order = self.item_sort();
         let view_id = tab.id;
         let generation = tab.generation;
         let explorer = cx.entity_id();
@@ -1515,14 +1522,21 @@ impl Explorer {
                                     .border_r(px(HEADER_BORDER))
                                     .border_color(color(Role::Border))
                                     .child(div().min_w_0().truncate().child(label))
-                                    .when(kind == view.sort, |button| {
-                                        let direction = if view.descending {
-                                            Icon::ArrowDown
-                                        } else {
-                                            Icon::ArrowUp
-                                        };
-                                        button.child(icon(direction, px(14.), color(Role::Muted)))
-                                    })
+                                    .when_some(
+                                        order.filter(|(column, _)| *column == kind),
+                                        |button, (_, descending)| {
+                                            let direction = if descending {
+                                                Icon::ArrowDown
+                                            } else {
+                                                Icon::ArrowUp
+                                            };
+                                            button.child(icon(
+                                                direction,
+                                                px(14.),
+                                                color(Role::Muted),
+                                            ))
+                                        },
+                                    )
                                     .on_click(
                                         cx.listener(move |this, _, _, cx| {
                                             this.column_sort(kind, cx)
@@ -2367,6 +2381,7 @@ impl Render for Explorer {
         self.assets.projection.update(
             tab.displayed(),
             prefs.group,
+            prefs.group_descending,
             metrics.columns,
             (tab.id, tab.generation, tab.query_generation),
             &self.collapsed,
@@ -3172,7 +3187,11 @@ pub(super) fn format_date(time: Option<SystemTime>) -> String {
 }
 
 fn group_label(item: Item<'_>, group: GroupBy) -> String {
-    match group {
+    group_key(item, group).1
+}
+
+fn group_key(item: Item<'_>, group: GroupBy) -> (u8, String) {
+    let label = match group {
         GroupBy::Name => item
             .name()
             .to_string_lossy()
@@ -3190,16 +3209,19 @@ fn group_label(item: Item<'_>, group: GroupBy) -> String {
             date.get(..7)
                 .map_or_else(|| "日時なし".into(), str::to_owned)
         }
-        GroupBy::Size => match item.size() {
-            None => "サイズなし",
-            Some(0) => "0 B",
-            Some(1..=1_048_575) => "1 MB 未満",
-            Some(1_048_576..=1_073_741_823) => "1 MB ～ 1 GB",
-            Some(_) => "1 GB 以上",
+        GroupBy::Size => {
+            let (order, label) = match item.size() {
+                Some(0) => (0, "0 B"),
+                Some(1..=1_048_575) => (1, "1 MB 未満"),
+                Some(1_048_576..=1_073_741_823) => (2, "1 MB ～ 1 GB"),
+                Some(_) => (3, "1 GB 以上"),
+                None => (4, "サイズなし"),
+            };
+            return (order, label.into());
         }
-        .into(),
         GroupBy::None => String::new(),
-    }
+    };
+    (0, label)
 }
 
 #[cfg(test)]
@@ -3212,7 +3234,9 @@ mod tests {
     use crate::presentation::ShellRow;
     use unicode_segmentation::UnicodeSegmentation;
 
-    use super::{FittedText, Items, Metrics, Projection, file_list, fit_caption, wheel_layout};
+    use super::{
+        DisplayRow, FittedText, Items, Metrics, Projection, file_list, fit_caption, wheel_layout,
+    };
 
     #[test]
     fn icon_captions_keep_graphemes_and_fit_the_last_line() {
@@ -3300,6 +3324,7 @@ mod tests {
         rows.update(
             Items::Shell(&items),
             GroupBy::Name,
+            false,
             2,
             (1, 1, 0),
             &HashSet::from(["B".into()]),
@@ -3310,6 +3335,75 @@ mod tests {
         assert_eq!(rows.navigation(Some(2), false), Some(4));
         assert_eq!(rows.navigation(Some(4), false), Some(0));
         assert_eq!(rows.navigation(Some(0), true), Some(4));
+        assert_eq!(rows.position(3), None);
+    }
+
+    #[test]
+    fn group_direction_reorders_headers_without_reordering_their_items() {
+        let items = [
+            Some(1 << 24),
+            Some(0),
+            Some(1 << 31),
+            Some(7),
+            Some(1 << 25),
+            None,
+        ]
+        .map(|size| ShellRow {
+            pidl: Vec::new(),
+            path: None,
+            name: "item".into(),
+            directory: false,
+            size,
+            modified: None,
+            original: None,
+        });
+        let mut rows = Projection::default();
+        let collapsed = HashSet::from(["1 MB 未満".into()]);
+        let headers = |rows: &Projection| {
+            rows.rows
+                .iter()
+                .filter_map(|row| match row {
+                    DisplayRow::Group(label, _) => Some(label.clone()),
+                    DisplayRow::Items(_) => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        rows.update(
+            Items::Shell(&items),
+            GroupBy::Size,
+            false,
+            1,
+            (1, 1, 0),
+            &collapsed,
+        );
+        let ascending = headers(&rows);
+        assert_eq!(
+            ascending,
+            [
+                "0 B",
+                "1 MB 未満",
+                "1 MB ～ 1 GB",
+                "1 GB 以上",
+                "サイズなし"
+            ]
+        );
+        assert_eq!(rows.visible, [1, 0, 4, 2, 5]);
+        let previous = rows.revision();
+
+        rows.update(
+            Items::Shell(&items),
+            GroupBy::Size,
+            true,
+            1,
+            (1, 1, 0),
+            &collapsed,
+        );
+        assert_ne!(rows.revision(), previous);
+        assert_eq!(
+            headers(&rows),
+            ascending.into_iter().rev().collect::<Vec<_>>()
+        );
+        assert_eq!(rows.visible, [5, 2, 0, 4, 1]);
         assert_eq!(rows.position(3), None);
     }
 }

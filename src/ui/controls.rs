@@ -394,8 +394,10 @@ enum Control {
     Toggle(Toggle),
     Layout(Layout),
     Sort(Column),
+    SortRelevance,
     Descending(bool),
     Group(GroupBy),
+    GroupDescending(bool),
     Compact,
     ColumnVisible(Column),
     ColumnWidth(Column, i16),
@@ -457,8 +459,9 @@ impl Control {
             Self::Layout(Layout::Tiles) => Icon::ViewModule,
             Self::Layout(_) => Icon::Grid,
             Self::Sort(column) | Self::ColumnVisible(column) => column_icon(*column),
-            Self::Descending(false) => Icon::ArrowUp,
-            Self::Descending(true) => Icon::ArrowDown,
+            Self::SortRelevance => Icon::Search,
+            Self::Descending(false) | Self::GroupDescending(false) => Icon::ArrowUp,
+            Self::Descending(true) | Self::GroupDescending(true) => Icon::ArrowDown,
             Self::Group(GroupBy::None) => Icon::Block,
             Self::Group(GroupBy::Name) => Icon::SortByName,
             Self::Group(GroupBy::Kind) => Icon::Category,
@@ -1273,19 +1276,37 @@ impl Explorer {
                     .marked(prefs.checkboxes),
                 ])
                 .collect(),
-            Options::Sort => COLUMNS
-                .into_iter()
-                .map(|column| {
-                    Choice::new(column_label(column), Sort(column)).marked(column == view.sort)
-                })
-                .chain([
-                    Choice::new("昇順", Descending(false)).marked(!view.descending),
-                    Choice::new("降順", Descending(true)).marked(view.descending),
-                ])
-                .collect(),
+            Options::Sort => {
+                let order = self.item_sort();
+                let relevance = self
+                    .current()
+                    .is_searching()
+                    .then(|| Choice::new("一致度", Control::SortRelevance).marked(order.is_none()));
+                relevance
+                    .into_iter()
+                    .chain(COLUMNS.into_iter().map(|column| {
+                        Choice::new(column_label(column), Sort(column))
+                            .marked(order.is_some_and(|(active, _)| active == column))
+                    }))
+                    .chain([
+                        Choice::new("昇順", Descending(false))
+                            .marked(order.is_some_and(|(_, descending)| !descending)),
+                        Choice::new("降順", Descending(true))
+                            .marked(order.is_some_and(|(_, descending)| descending)),
+                    ])
+                    .collect()
+            }
             Options::Group => GROUPS
                 .into_iter()
                 .map(|(group, text)| Choice::new(text, Group(group)).marked(group == view.group))
+                .chain([
+                    Choice::new("昇順", Control::GroupDescending(false))
+                        .marked(!view.group_descending)
+                        .if_enabled(view.group != GroupBy::None),
+                    Choice::new("降順", Control::GroupDescending(true))
+                        .marked(view.group_descending)
+                        .if_enabled(view.group != GroupBy::None),
+                ])
                 .collect(),
             Options::Columns => view
                 .columns
@@ -2202,11 +2223,19 @@ impl Explorer {
             Control::ExplorerIntegration(enabled) => self.set_explorer_integration(enabled, cx),
             Control::Toggle(toggle) => self.toggle_preference(toggle, cx),
             Control::Layout(layout) => self.apply_view(|view| view.layout = layout, cx),
-            Control::Sort(sort) => self.apply_view(|view| view.sort = sort, cx),
+            Control::Sort(column) => {
+                let descending = self.item_sort().is_some_and(|(_, descending)| descending);
+                self.set_item_sort(Some((column, descending)), cx);
+            }
+            Control::SortRelevance => self.set_item_sort(None, cx),
             Control::Descending(descending) => {
-                self.apply_view(|view| view.descending = descending, cx)
+                let column = self.item_sort().map_or(Column::Name, |(column, _)| column);
+                self.set_item_sort(Some((column, descending)), cx);
             }
             Control::Group(group) => self.apply_view(|view| view.group = group, cx),
+            Control::GroupDescending(descending) => {
+                self.apply_view(|view| view.group_descending = descending, cx)
+            }
             Control::Compact => self.apply_view(|view| view.compact = !view.compact, cx),
             Control::ColumnVisible(column) if column != Column::Name => self.apply_view(
                 |view| {
