@@ -9,7 +9,8 @@ param(
         'MarqueeSelection', 'OutboundFileDrag', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
         'BlankClick', 'SettingsFolderPicker', 'KeyboardShortcuts', 'ActionHighlight', 'NestedSearch',
         'SearchHistory', 'SearchOptions', 'DetailsColumns', 'DetailsGrid', 'ExplorerMigration', 'ToolbarDropdown',
-        'AddressClickMode', 'LoadingProgress', 'AppIcon', 'SearchTargets', 'SearchIndexMemory', IgnoreCase = $false)]
+        'AddressClickMode', 'LoadingProgress', 'AppIcon', 'SearchTargets', 'SearchIndexMemory',
+        'CDriveSearchRender', IgnoreCase = $false)]
     [string[]]$Scenario,
 
     [Parameter(Mandatory, ParameterSetName = 'List')]
@@ -27,7 +28,14 @@ param(
     [int]$TimeoutSeconds = 45,
 
     [Parameter(ParameterSetName = 'Run')]
-    [string]$OutputRoot
+    [string]$OutputRoot,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$SearchProfile,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateRange(0, 32)]
+    [int]$SearchDiskIndexGiB = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,6 +83,7 @@ if ($List) {
     'AppIcon            Altove 本体の二色アイコン、設定の反映と保存を検証'
     'SearchTargets      名前・パス・本文切替、文書と孫階層の自動更新を検証'
     'SearchIndexMemory  検索索引のメモリ上限を設定検索から変更し、再起動後の保持を検証'
+    'CDriveSearchRender C:\ の検索で文字入力から確定結果の描画までを計測'
     return
 }
 if (!$IsWindows) { throw 'UI テストには Windows が必要' }
@@ -92,6 +101,19 @@ function Stop-Worker($Worker) {
 }
 
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+if ($SearchProfile -or $SearchDiskIndexGiB) {
+    if ($Scenario.Count -ne 1 -or $Scenario[0] -cne 'CDriveSearchRender') {
+        throw 'The search render profile is only available for the focused CDriveSearchRender scenario.'
+    }
+    if ($SearchProfile) {
+        $SearchProfile = (Resolve-Path -LiteralPath $SearchProfile).Path
+        $targetRoot = (Join-Path $repo 'target') + '\'
+        if (-not $SearchProfile.StartsWith($targetRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            -not (Test-Path -LiteralPath (Join-Path $SearchProfile 'Altove/search-cache') -PathType Container)) {
+            throw 'Supply a primed benchmark profile under the project target directory.'
+        }
+    }
+}
 if (!$OutputRoot) { $OutputRoot = Join-Path $repo 'target/ui-test-runs' }
 $outputBase = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
 $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
@@ -151,6 +173,14 @@ try {
                 '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $workerScript,
                 '-Scenario', $name, '-Binary', $exe, '-Directory', $directory
             )) { [void]$start.ArgumentList.Add($argument) }
+            if ($name -ceq 'CDriveSearchRender') {
+                [void]$start.ArgumentList.Add('-SearchDiskIndexGiB')
+                [void]$start.ArgumentList.Add([string]$SearchDiskIndexGiB)
+                if ($SearchProfile) {
+                    [void]$start.ArgumentList.Add('-SearchProfile')
+                    [void]$start.ArgumentList.Add($SearchProfile)
+                }
+            }
 
             $process = [Diagnostics.Process]::Start($start)
             $running.Add([pscustomobject]@{

@@ -822,6 +822,51 @@ fn literal(hir: &Hir) -> Option<String> {
     }
 }
 
+pub(super) fn preview_literal(pattern: &str, case_insensitive: bool) -> String {
+    let Ok(hir) = regex_syntax::ParserBuilder::new()
+        .case_insensitive(case_insensitive)
+        .build()
+        .parse(pattern)
+    else {
+        return String::new();
+    };
+    longest_literal(&hir)
+}
+
+fn longest_literal(hir: &Hir) -> String {
+    if let Some(text) = literal(hir) {
+        return text;
+    }
+    match hir.kind() {
+        HirKind::Concat(children) => {
+            let mut longest = String::new();
+            let mut run = String::new();
+            for child in children {
+                if let Some(text) = literal(child) {
+                    run.push_str(&text);
+                } else {
+                    if run.len() > longest.len() {
+                        longest = std::mem::take(&mut run);
+                    }
+                    run.clear();
+                    let inner = longest_literal(child);
+                    if inner.len() > longest.len() {
+                        longest = inner;
+                    }
+                }
+            }
+            if run.len() > longest.len() {
+                run
+            } else {
+                longest
+            }
+        }
+        HirKind::Capture(capture) => longest_literal(&capture.sub),
+        HirKind::Repetition(repetition) if repetition.min > 0 => longest_literal(&repetition.sub),
+        _ => String::new(),
+    }
+}
+
 fn required_grams(hir: &Hir) -> HashSet<u32> {
     if let Some(value) = literal(hir) {
         return grams(value.as_bytes()).collect();
@@ -931,6 +976,14 @@ fn set_bits(mut mask: u32) -> impl Iterator<Item = u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_preview_uses_required_regex_text() {
+        let literal = preview_literal(r"^(?:TASKMGR\.EXE$)", true);
+        assert!(literal.len() >= 3 && "taskmgr.exe".contains(&literal));
+        assert_eq!(preview_literal(r"(?:alpha)?required", true), "required");
+        assert!(preview_literal("left|right", true).is_empty());
+    }
 
     fn limits(build: usize, cache: usize) -> IndexMemoryLimits {
         IndexMemoryLimits {

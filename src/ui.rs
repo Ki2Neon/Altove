@@ -105,6 +105,7 @@ impl Settings {
 pub fn start(target: Target, home: PathBuf, app: &mut App) -> gpui::Result<()> {
     let (prefs, store) = PrefsStore::open();
     search::set_index_memory_mib(prefs.search_index_memory_mib);
+    search::set_disk_index_gib(prefs.search_index_disk_gib);
     bind_shortcuts(&prefs.keyboard_shortcuts, app);
     intercept_shortcuts(app);
     let settings = Settings(Rc::new((RefCell::new(prefs), store)));
@@ -364,6 +365,7 @@ struct Tab {
     query_generation: u64,
     search_run: Option<loading::Work>,
     search_batch_seen: bool,
+    search_disk_preview: bool,
     search_order: Option<(Column, bool)>,
     ranked_results: Arc<[Entry]>,
     results: Arc<[Entry]>,
@@ -400,6 +402,7 @@ impl Tab {
             query_generation: 0,
             search_run: None,
             search_batch_seen: false,
+            search_disk_preview: false,
             search_order: None,
             ranked_results: Arc::from([]),
             results: Arc::from([]),
@@ -531,6 +534,7 @@ impl Tab {
         self.search_previews = Arc::default();
         self.search_skipped = 0;
         self.search_warning = None;
+        self.search_disk_preview = false;
     }
 
     fn replace_search_results(&mut self, ranked: Arc<[Entry]>) {
@@ -711,6 +715,7 @@ pub struct Explorer {
     caption: String,
     next_request: u64,
     status: Option<String>,
+    closing_after_search_save: bool,
     operation: Option<u64>,
     operation_refreshes_places: bool,
     recent_open: Option<(u64, PathBuf)>,
@@ -783,8 +788,8 @@ impl Explorer {
         );
         let _ = presentation.try_send(presentation::Request::KnownFolders);
         let view = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, app| {
-            view.update(app, |this, cx| this.can_close(cx))
+        window.on_window_should_close(cx, move |window, app| {
+            view.update(app, |this, cx| this.prepare_window_close(window, cx))
                 .unwrap_or(true)
         });
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
@@ -840,6 +845,7 @@ impl Explorer {
             caption: String::new(),
             next_request: 1,
             status: None,
+            closing_after_search_save: false,
             operation: None,
             operation_refreshes_places: false,
             recent_open: None,
@@ -1402,6 +1408,7 @@ impl Explorer {
         tab.query_generation += 1;
         tab.search_run = None;
         tab.search_batch_seen = false;
+        tab.search_disk_preview = false;
         if tab.pending.is_none()
             && tab.is_searching()
             && let Some(path) = tab.path()
@@ -1435,7 +1442,7 @@ impl Explorer {
     }
 
     fn search_event(&mut self, event: search::Event, window: &mut Window, cx: &mut Context<Self>) {
-        let (event, finished) = match event {
+        let (event, finished, disk_preview) = match event {
             search::Event::Progress {
                 key,
                 query_generation,
@@ -1455,8 +1462,9 @@ impl Explorer {
                 self.search_scope_changed(&root, cx);
                 return;
             }
-            search::Event::Batch(event) => (event, false),
-            search::Event::Finished(event) => (event, true),
+            search::Event::Batch(event) => (event, false, false),
+            search::Event::DiskBatch(event) => (event, false, true),
+            search::Event::Finished(event) => (event, true, false),
         };
         let Some(index) = self.find_tab(event.key.view) else {
             return;
@@ -1484,6 +1492,7 @@ impl Explorer {
         tab.search_viewport = viewport;
         tab.search_error = event.invalid_pattern;
         tab.search_warning = event.warning;
+        tab.search_disk_preview = disk_preview;
         let first_visible = (finished || !tab.results.is_empty())
             && !std::mem::replace(&mut tab.search_batch_seen, true);
         let run = if finished {
@@ -2857,7 +2866,7 @@ impl Explorer {
             return;
         }
         if self.tabs.len() == 1 {
-            if self.can_close(cx) {
+            if self.prepare_window_close(window, cx) {
                 self.dismiss_menu();
                 window.remove_window();
             }
@@ -2899,6 +2908,36 @@ impl Explorer {
         }
         self.status = Some("実行中のファイル操作が完了するまで待ってください".into());
         cx.notify();
+        false
+    }
+
+    fn prepare_window_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.closing_after_search_save || !self.can_close(cx) {
+            return false;
+        }
+        if cx.windows().len() != 1 || !search::saving_disk_index() {
+            return true;
+        }
+        self.closing_after_search_save = true;
+        self.dismiss_menu();
+        self.status = Some("検索索引を保存中…".into());
+        cx.notify();
+        // GPUI stops the Windows event loop when the last native window closes.
+        // Keep that window alive until the queued transaction can finish.
+        let saved = cx
+            .background_executor()
+            .spawn(async { search::flush_disk_index(Duration::from_secs(8)) });
+        cx.spawn_in(window, async move |view, cx| {
+            let _ = saved.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.closing_after_search_save = false;
+                if this.can_close(cx) {
+                    this.dismiss_menu();
+                    window.remove_window();
+                }
+            });
+        })
+        .detach();
         false
     }
 }

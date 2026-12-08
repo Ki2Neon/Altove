@@ -1,0 +1,395 @@
+use std::{
+    collections::HashSet,
+    path::{Component, Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, atomic::Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::{
+    Entry, Event, ListingOptions, MATCHER, MatchPlan, Outcome, Request, RowOrder, Source, Target,
+    Top, catalogue, completion, disk_index, entry_text, name_index, open_tree_directory,
+    path_query, tree_folder, visible_tree_entry,
+};
+
+const PREVIEW_TIME: Duration = Duration::from_secs(2);
+const MAX_LIVE_CHECKS: usize = 256;
+
+struct Job {
+    request: Request,
+    output: flume::Sender<Event>,
+    live_pending: Arc<Mutex<bool>>,
+}
+
+type Jobs = (flume::Sender<Job>, flume::Receiver<Job>);
+
+static JOBS: LazyLock<Option<Jobs>> = LazyLock::new(|| {
+    let (sender, receiver) = flume::bounded::<Job>(1);
+    let worker = receiver.clone();
+    thread::Builder::new()
+        .name("altove-search-disk-preview".into())
+        .spawn(move || {
+            while let Ok(job) = worker.recv() {
+                render_candidate_batch(job);
+            }
+        })
+        .ok()?;
+    Some((sender, receiver))
+});
+
+pub(super) struct Pending(Arc<Mutex<bool>>);
+
+impl Pending {
+    pub(super) fn stop(&self) {
+        *self.0.lock().unwrap() = false;
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(super) fn schedule(request: &Request, output: &flume::Sender<Event>) -> Option<Pending> {
+    let Source::Tree { root, options } = &request.source else {
+        return None;
+    };
+    if request.spec.target == Target::Content
+        || !disk_index::enabled()
+        || catalogue::ready_entries(root, *options).is_some()
+    {
+        return None;
+    }
+    let (sender, receiver) = JOBS.as_ref()?;
+    let pending = Arc::new(Mutex::new(true));
+    let job = Job {
+        request: request.clone(),
+        output: output.clone(),
+        live_pending: pending.clone(),
+    };
+    match sender.try_send(job) {
+        Ok(()) => {}
+        Err(flume::TrySendError::Full(job)) => {
+            let _ = receiver.try_recv();
+            sender.try_send(job).ok()?;
+        }
+        Err(flume::TrySendError::Disconnected(_)) => return None,
+    }
+    Some(Pending(pending))
+}
+
+fn render_candidate_batch(job: Job) {
+    let request = &job.request;
+    let Source::Tree { root, options } = &request.source else {
+        return;
+    };
+    let still_pending =
+        || !request.cancelled.load(Ordering::Relaxed) && *job.live_pending.lock().unwrap();
+    if !still_pending() || !catalogue::fixed_drive(root) {
+        return;
+    }
+    let query = request.normalized_query();
+    if (query.is_empty() && request.spec.filter.is_empty())
+        || (request.spec.target == Target::Path
+            && request.options.regex
+            && path_query::AnchoredPath::parse(&query, !request.options.match_case).is_some())
+    {
+        return;
+    }
+    let Ok(plan) = MatchPlan::new(&query, request.options) else {
+        return;
+    };
+    let literal = if request.options.regex {
+        name_index::preview_literal(&query, !request.options.match_case)
+    } else {
+        query.into_owned()
+    };
+    let deadline = Instant::now() + PREVIEW_TIME;
+    let stop = || Instant::now() >= deadline || !still_pending();
+    let entries = MATCHER.with_borrow_mut(|matcher| {
+        let mut mode = plan.matcher(matcher);
+        let mut seen = HashSet::new();
+        let mut top = Top::new();
+        let mut checked = 0;
+        for prefix in [literal.as_str(), ""] {
+            let visit = |relative: PathBuf| {
+                let expected = if request.spec.target == Target::Path {
+                    Some(relative.as_os_str())
+                } else {
+                    relative.file_name()
+                };
+                if let Some(expected) = expected
+                    && mode
+                        .rank_in_order(RowOrder::base(checked), &expected.to_string_lossy(), false)
+                        .is_some()
+                    && seen.insert(relative.clone())
+                {
+                    checked += 1;
+                    if let Some(entry) = verify(root, &relative, *options, &stop)
+                        && request.spec.filter.matches(&entry)
+                        && let Some(rank) = mode.rank_in_order(
+                            RowOrder::base(checked),
+                            &entry_text(&entry, request.spec.target, Some(root)),
+                            false,
+                        )
+                    {
+                        top.insert(rank, entry);
+                    }
+                }
+                !stop() && checked < MAX_LIVE_CHECKS
+            };
+            let found_scope =
+                disk_index::candidates(root, *options, request.spec.target, prefix, stop, visit);
+            if !matches!(found_scope, Ok(true))
+                || !top.is_empty()
+                || stop()
+                || prefix.is_empty()
+                || request.options.regex
+                || request.options.whole_word
+            {
+                break;
+            }
+        }
+        top.finish().collect::<Vec<_>>()
+    });
+    if entries.is_empty() {
+        return;
+    }
+    let live_pending = job.live_pending.lock().unwrap();
+    if *live_pending && !request.cancelled.load(Ordering::Relaxed) {
+        let _ = job.output.try_send(Event::DiskBatch(completion(
+            request,
+            Outcome {
+                entries,
+                ..Outcome::default()
+            },
+        )));
+    }
+}
+
+fn verify(
+    root: &Path,
+    relative: &Path,
+    options: ListingOptions,
+    stop: &impl Fn() -> bool,
+) -> Option<Entry> {
+    let mut parent = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(Component::Normal(name)) = components.next() {
+        if stop() {
+            return None;
+        }
+        let terminal = components.peek().is_none();
+        let entry = open_tree_directory(&parent)
+            .ok()?
+            .take_while(|_| !stop())
+            .filter_map(Result::ok)
+            .find(|item| item.file_name() == name)
+            .and_then(|item| Entry::from_dir_entry(&item).ok())
+            .filter(|entry| visible_tree_entry(entry, options))?;
+        if terminal {
+            return Some(entry);
+        }
+        if !tree_folder(&entry) {
+            return None;
+        }
+        parent = entry.path;
+    }
+    None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::{
+        fs::{self, OpenOptions},
+        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+        sync::atomic::AtomicUsize,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use windows::{
+        Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                SetFileAttributesW,
+            },
+            System::IO::DeviceIoControl,
+        },
+        core::PCWSTR,
+    };
+
+    use super::*;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+            let suffix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let root = temp.join(format!(
+                "altove-preview-{}-{suffix}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Never recurse into a different path if the fixture root changed.
+            if fs::canonicalize(&self.0).is_ok_and(|current| current == self.0) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn hide(path: &Path) {
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // Only the fixture entry is modified and the UTF-16 path is terminated.
+        unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN) }.unwrap();
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
+
+        let target: Vec<_> = target.as_os_str().encode_wide().collect();
+        let print = target.strip_prefix(&[92, 92, 63, 92]).unwrap();
+        let substitute: Vec<_> = [92, 63, 63, 92]
+            .into_iter()
+            .chain(print.iter().copied())
+            .collect();
+        let substitute_len = u16::try_from(substitute.len() * 2).unwrap();
+        let print_len = u16::try_from(print.len() * 2).unwrap();
+        let data_len = 8 + substitute_len + 2 + print_len + 2;
+        let mut data = IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes().to_vec();
+        for value in [
+            data_len,
+            0,
+            0,
+            substitute_len,
+            substitute_len + 2,
+            print_len,
+        ] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in substitute
+            .into_iter()
+            .chain([0])
+            .chain(print.iter().copied())
+            .chain([0])
+        {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+
+        fs::create_dir(link).unwrap();
+        let directory = OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(link)
+            .unwrap();
+        let mut returned = 0;
+        // A directory junction needs write access to this fixture directory.
+        // Unlike a symbolic link it does not require the symlink privilege.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(directory.as_raw_handle()),
+                FSCTL_SET_REPARSE_POINT,
+                Some(data.as_ptr().cast()),
+                u32::try_from(data.len()).unwrap(),
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .unwrap();
+    }
+
+    #[test]
+    fn preview_rejects_renamed_deleted_and_non_relative_candidates() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let parent = root.join("子");
+        fs::create_dir(&parent).unwrap();
+        let file = parent.join("新しい.txt");
+        fs::write(&file, "new result").unwrap();
+        let check = |path: &Path| verify(root, path, ListingOptions::default(), &|| false);
+        assert_eq!(check(Path::new(r"子\新しい.txt")).unwrap().path, file);
+        assert!(check(Path::new(r"子\削除済み.txt")).is_none());
+        assert!(check(Path::new(r"子\..\新しい.txt")).is_none());
+        assert!(check(&file).is_none());
+        let renamed = parent.join("改名.txt");
+        fs::rename(&file, &renamed).unwrap();
+        assert!(check(Path::new(r"子\新しい.txt")).is_none());
+        assert_eq!(check(Path::new(r"子\改名.txt")).unwrap().path, renamed);
+        fs::remove_file(renamed).unwrap();
+        assert!(check(Path::new(r"子\改名.txt")).is_none());
+    }
+
+    #[test]
+    fn preview_rechecks_hidden_ancestors_and_terminal_entries() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let parent = root.join("child");
+        let visible = parent.join("visible.txt");
+        let hidden = root.join("hidden.txt");
+        fs::create_dir(&parent).unwrap();
+        fs::write(&visible, "inside").unwrap();
+        fs::write(&hidden, "outside").unwrap();
+        let ordinary = ListingOptions::default();
+        let show_hidden = ListingOptions {
+            show_hidden: true,
+            ..ordinary
+        };
+        assert!(verify(root, Path::new(r"child\visible.txt"), ordinary, &|| false).is_some());
+        assert!(verify(root, Path::new("hidden.txt"), ordinary, &|| false).is_some());
+
+        hide(&parent);
+        hide(&hidden);
+        for stale in [Path::new(r"child\visible.txt"), Path::new("hidden.txt")] {
+            assert!(verify(root, stale, ordinary, &|| false).is_none());
+            assert!(verify(root, stale, show_hidden, &|| false).is_some());
+        }
+    }
+
+    #[test]
+    fn preview_refuses_to_follow_reparsed_candidate_ancestor() {
+        let fixture = Fixture::new();
+        let scope = fixture.0.join("scope");
+        let outside = fixture.0.join("outside");
+        let branch = scope.join("branch");
+        let cached = branch.join("result.txt");
+        fs::create_dir_all(&branch).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(&cached, "old").unwrap();
+        fs::write(outside.join("result.txt"), "outside").unwrap();
+        let relative = Path::new(r"branch\result.txt");
+        let options = ListingOptions::default();
+        assert_eq!(
+            verify(&scope, relative, options, &|| false).unwrap().path,
+            cached
+        );
+
+        fs::remove_file(&cached).unwrap();
+        fs::remove_dir(&branch).unwrap();
+        junction(&branch, &outside);
+        assert_eq!(fs::read_to_string(&cached).unwrap(), "outside");
+        assert!(verify(&scope, relative, options, &|| false).is_none());
+        assert!(
+            verify(&scope, Path::new("branch"), options, &|| false)
+                .unwrap()
+                .metadata
+                .is_reparse_point()
+        );
+        fs::remove_dir(&branch).unwrap();
+    }
+}

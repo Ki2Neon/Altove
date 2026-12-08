@@ -1,0 +1,467 @@
+use std::{fs, io, path::Path};
+
+use crate::browser::Entry;
+
+pub(super) struct LocalDirectory(Directory);
+
+enum Directory {
+    #[cfg(windows)]
+    Native(windows_directory::NativeDirectory),
+    Standard(Box<fs::ReadDir>),
+}
+
+pub(super) fn read(path: &Path) -> io::Result<LocalDirectory> {
+    #[cfg(windows)]
+    if !windows_directory::standard_only() {
+        match windows_directory::NativeDirectory::open(path) {
+            Ok(directory) => return Ok(LocalDirectory(Directory::Native(directory))),
+            Err(error) if !windows_directory::can_retry_with_std(&error) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+
+        metadata.file_attributes() & crate::browser::REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = metadata.file_type().is_symlink();
+    if !metadata.is_dir() || reparse {
+        return Err(invalid_directory());
+    }
+    fs::read_dir(path).map(|directory| LocalDirectory(Directory::Standard(Box::new(directory))))
+}
+
+impl Iterator for LocalDirectory {
+    type Item = io::Result<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            #[cfg(windows)]
+            Directory::Native(directory) => directory.next(),
+            Directory::Standard(directory) => directory
+                .next()
+                .map(|entry| entry.and_then(|entry| Entry::from_dir_entry(&entry))),
+        }
+    }
+}
+
+fn invalid_directory() -> io::Error {
+    io::Error::other("再解析ポイントは再帰検索の対象外です")
+}
+
+#[cfg(windows)]
+mod windows_directory {
+    use std::{
+        cell::RefCell,
+        ffi::OsString,
+        fs::{File, OpenOptions},
+        io,
+        mem::{align_of, offset_of, size_of, size_of_val},
+        os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
+        path::{Path, PathBuf},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    use windows::{
+        Win32::{
+            Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
+                ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+                ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, HANDLE,
+            },
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY,
+                FILE_READ_ATTRIBUTES, FileAttributeTagInfo, FileFullDirectoryInfo,
+                GetFileInformationByHandleEx,
+            },
+        },
+        core::HRESULT,
+    };
+
+    use super::invalid_directory;
+    use crate::browser::{Entry, EntryKind, EntryMetadata, REPARSE_POINT};
+
+    const HEADER_SIZE: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
+    const BUFFER_SIZE: usize = 64 * 1024;
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+
+    thread_local! {
+        static SPARE_BUFFER: RefCell<Option<Box<[u64]>>> = const { RefCell::new(None) };
+    }
+
+    struct BatchBuffer(Box<[u64]>);
+
+    impl BatchBuffer {
+        fn new() -> Self {
+            let words = SPARE_BUFFER.with(|spare| spare.borrow_mut().take());
+            Self(
+                words.unwrap_or_else(|| vec![0; BUFFER_SIZE / size_of::<u64>()].into_boxed_slice()),
+            )
+        }
+
+        fn bytes(&self) -> &[u8] {
+            // The buffer is initialized and its u64 elements have no padding.
+            unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), size_of_val(&*self.0)) }
+        }
+    }
+
+    impl Drop for BatchBuffer {
+        fn drop(&mut self) {
+            let words = std::mem::take(&mut self.0);
+            let _ = SPARE_BUFFER.try_with(|spare| {
+                spare.borrow_mut().get_or_insert(words);
+            });
+        }
+    }
+
+    pub(super) fn standard_only() -> bool {
+        #[cfg(test)]
+        {
+            static STANDARD: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| std::env::var_os("ALTOVE_TEST_STD_READ_DIR").is_some());
+            *STANDARD
+        }
+        #[cfg(not(test))]
+        false
+    }
+
+    pub(super) fn can_retry_with_std(error: &io::Error) -> bool {
+        error.raw_os_error().is_some_and(|code| {
+            [
+                ERROR_ACCESS_DENIED,
+                ERROR_FILE_NOT_FOUND,
+                ERROR_INVALID_FUNCTION,
+                ERROR_INVALID_LEVEL,
+                ERROR_INVALID_PARAMETER,
+                ERROR_NOT_SUPPORTED,
+                ERROR_SHARING_VIOLATION,
+            ]
+            .into_iter()
+            .any(|expected| code as u32 == expected.0)
+        })
+    }
+
+    pub(super) struct NativeDirectory {
+        root: PathBuf,
+        file: Option<File>,
+        buffer: BatchBuffer,
+        next: Option<usize>,
+    }
+
+    impl NativeDirectory {
+        pub(super) fn open(path: &Path) -> io::Result<Self> {
+            let file = OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(path)?;
+            let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+            // The handle was opened without following the final path component.
+            // Check the same object that will be enumerated.
+            unsafe {
+                GetFileInformationByHandleEx(
+                    HANDLE(file.as_raw_handle()),
+                    FileAttributeTagInfo,
+                    (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                    size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                )
+            }
+            .map_err(io_error)?;
+            if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+                || tag.FileAttributes & REPARSE_POINT != 0
+            {
+                return Err(invalid_directory());
+            }
+
+            let mut directory = Self {
+                root: path.to_path_buf(),
+                file: Some(file),
+                buffer: BatchBuffer::new(),
+                next: None,
+            };
+            // Probe the information class before returning any rows, so a
+            // caller can use the standard reader if the filesystem declines it.
+            directory.fetch()?;
+            Ok(directory)
+        }
+
+        fn fetch(&mut self) -> io::Result<()> {
+            let Some(file) = &self.file else {
+                return Ok(());
+            };
+            let buffer = &mut self.buffer.0;
+            // The initialized buffer is 8-byte aligned and lives through this
+            // synchronous call. Entries are linked by offsets inside it.
+            let result = unsafe {
+                GetFileInformationByHandleEx(
+                    HANDLE(file.as_raw_handle()),
+                    FileFullDirectoryInfo,
+                    buffer.as_mut_ptr().cast(),
+                    BUFFER_SIZE as u32,
+                )
+            };
+            match result {
+                Ok(()) => {
+                    self.next = Some(0);
+                    Ok(())
+                }
+                Err(error) => {
+                    self.file = None;
+                    let error = io_error(error);
+                    if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.0 as i32) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
+    impl Iterator for NativeDirectory {
+        type Item = io::Result<Entry>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            loop {
+                if self.next.is_none()
+                    && let Err(error) = self.fetch()
+                {
+                    return Some(Err(error));
+                }
+                let offset = self.next.take()?;
+                let record = match Record::parse(self.buffer.bytes(), offset) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        self.file = None;
+                        return Some(Err(error));
+                    }
+                };
+                self.next = record.next;
+                if matches!(record.name, [46] | [46, 46]) {
+                    continue;
+                }
+                return Some(record.entry(&self.root));
+            }
+        }
+    }
+
+    fn io_error(error: windows::core::Error) -> io::Error {
+        let code = error.code();
+        let raw = (code.0 & 0xffff) as u32;
+        if code == HRESULT::from_win32(raw) {
+            io::Error::from_raw_os_error(raw as i32)
+        } else {
+            io::Error::other(error)
+        }
+    }
+
+    struct Record<'a> {
+        next: Option<usize>,
+        name: &'a [u16],
+        attributes: u32,
+        tag: u32,
+        size: i64,
+        creation: i64,
+        write: i64,
+    }
+
+    impl<'a> Record<'a> {
+        fn parse(bytes: &'a [u8], offset: usize) -> io::Result<Self> {
+            let invalid = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ディレクトリの項目情報が正しくありません",
+                )
+            };
+            let bytes = bytes.get(offset..).ok_or_else(invalid)?;
+            let header = bytes.get(..HEADER_SIZE).ok_or_else(invalid)?;
+            let u32_at = |at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+            let i64_at = |at| i64::from_le_bytes(header[at..at + 8].try_into().unwrap());
+            let next = u32_at(offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset)) as usize;
+            let name_len = u32_at(offset_of!(FILE_FULL_DIR_INFO, FileNameLength)) as usize;
+            let name_end = HEADER_SIZE.checked_add(name_len).ok_or_else(invalid)?;
+            if name_len == 0
+                || !name_len.is_multiple_of(size_of::<u16>())
+                || (next != 0
+                    && (!next.is_multiple_of(size_of::<u64>())
+                        || next < name_end
+                        || next > bytes.len().saturating_sub(HEADER_SIZE)))
+            {
+                return Err(invalid());
+            }
+            let name = bytes.get(HEADER_SIZE..name_end).ok_or_else(invalid)?;
+            if name.as_ptr().align_offset(align_of::<u16>()) != 0 {
+                return Err(invalid());
+            }
+            // The nonempty slice is aligned and has a whole number of UTF-16
+            // units. All u16 bit patterns are valid, including lone surrogates.
+            let name = unsafe { std::slice::from_raw_parts(name.as_ptr().cast(), name_len / 2) };
+            Ok(Self {
+                next: (next != 0).then_some(offset + next),
+                name,
+                attributes: u32_at(offset_of!(FILE_FULL_DIR_INFO, FileAttributes)),
+                // FileFullDirectoryInformation repurposes EaSize for the
+                // reparse tag when FILE_ATTRIBUTE_REPARSE_POINT is present.
+                tag: u32_at(offset_of!(FILE_FULL_DIR_INFO, EaSize)),
+                size: i64_at(offset_of!(FILE_FULL_DIR_INFO, EndOfFile)),
+                creation: i64_at(offset_of!(FILE_FULL_DIR_INFO, CreationTime)),
+                write: i64_at(offset_of!(FILE_FULL_DIR_INFO, LastWriteTime)),
+            })
+        }
+
+        fn entry(self, root: &Path) -> io::Result<Entry> {
+            if self
+                .name
+                .iter()
+                .any(|&unit| matches!(unit, 0 | 47 | 58 | 92))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ディレクトリの項目名が正しくありません",
+                ));
+            }
+            let name = OsString::from_wide(self.name);
+            let path = root.join(&name);
+            let kind = if self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                EntryKind::Directory
+            } else if self.attributes & REPARSE_POINT != 0 && self.tag & NAME_SURROGATE != 0 {
+                EntryKind::Other
+            } else {
+                EntryKind::File
+            };
+            Ok(Entry {
+                path,
+                name,
+                kind,
+                metadata: EntryMetadata {
+                    attributes: self.attributes,
+                    size: (kind == EntryKind::File).then_some(self.size as u64),
+                    created: file_time(self.creation),
+                    modified: file_time(self.write),
+                },
+            })
+        }
+    }
+
+    fn file_time(ticks: i64) -> Option<SystemTime> {
+        const UNIX_TICKS: i64 = 116_444_736_000_000_000;
+        const TICKS_PER_SECOND: u64 = 10_000_000;
+        let distance = ticks.abs_diff(UNIX_TICKS);
+        let duration = Duration::new(
+            distance / TICKS_PER_SECOND,
+            ((distance % TICKS_PER_SECOND) * 100) as u32,
+        );
+        if ticks >= UNIX_TICKS {
+            UNIX_EPOCH.checked_add(duration)
+        } else {
+            UNIX_EPOCH.checked_sub(duration)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::{
+            fs,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use super::*;
+
+        fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn record_bytes(words: &mut [u64]) -> &mut [u8] {
+            // u64 storage is initialized and has no padding.
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), size_of_val(words)) }
+        }
+
+        #[test]
+        fn bounds_checked_records_reject_truncated_names_and_invalid_next_offsets() {
+            let mut words = [0_u64; 24];
+            let bytes = record_bytes(&mut words);
+            write_u32(bytes, offset_of!(FILE_FULL_DIR_INFO, FileNameLength), 2);
+            bytes[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(&65_u16.to_le_bytes());
+            assert!(Record::parse(&bytes[..HEADER_SIZE - 1], 0).is_err());
+            assert!(Record::parse(&bytes[..HEADER_SIZE + 1], 0).is_err());
+            assert_eq!(
+                Record::parse(&bytes[..HEADER_SIZE + 2], 0).unwrap().name,
+                [65]
+            );
+            let next_field = offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset);
+            for invalid in [1, 64, 73, 136, 192] {
+                write_u32(bytes, next_field, invalid);
+                assert!(Record::parse(bytes, 0).is_err(), "{invalid}");
+            }
+            write_u32(bytes, next_field, 72);
+            assert_eq!(Record::parse(bytes, 0).unwrap().next, Some(72));
+        }
+
+        #[test]
+        fn record_preserves_utf16_and_distinguishes_symlink_files_from_folders() {
+            let mut words = [0_u64; 16];
+            let bytes = record_bytes(&mut words);
+            write_u32(bytes, offset_of!(FILE_FULL_DIR_INFO, FileNameLength), 2);
+            bytes[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(&0xd800_u16.to_le_bytes());
+            let attrs = offset_of!(FILE_FULL_DIR_INFO, FileAttributes);
+            let tag = offset_of!(FILE_FULL_DIR_INFO, EaSize);
+            write_u32(bytes, attrs, REPARSE_POINT);
+            write_u32(bytes, tag, 0xa000_000c);
+            let root = Path::new(r"C:\");
+            let entry = || Record::parse(bytes, 0).unwrap().entry(root).unwrap();
+            assert_eq!(entry().name, OsString::from_wide(&[0xd800]));
+            assert_eq!(entry().kind, EntryKind::Other);
+            write_u32(bytes, attrs, REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY.0);
+            let folder = Record::parse(bytes, 0).unwrap().entry(root).unwrap();
+            assert_eq!(folder.kind, EntryKind::Directory);
+            assert!(folder.metadata.is_reparse_point());
+            write_u32(bytes, attrs, REPARSE_POINT);
+            write_u32(bytes, tag, 0x8000_0013);
+            let file = Record::parse(bytes, 0).unwrap().entry(root).unwrap();
+            assert_eq!(file.kind, EntryKind::File);
+        }
+
+        struct Fixture(PathBuf);
+
+        impl Fixture {
+            fn new() -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let root = std::env::temp_dir().join(format!(
+                    "altove-native-dir-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::create_dir(&root).unwrap();
+                Self(root)
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn native_entries_match_std_order_metadata_and_empty_directory() {
+            let fixture = Fixture::new();
+            let root = &fixture.0;
+            assert_eq!(NativeDirectory::open(root).unwrap().count(), 0);
+            fs::create_dir(root.join("folder")).unwrap();
+            fs::write(root.join("z-文書.txt"), b"xyz").unwrap();
+            fs::write(root.join("a.txt"), b"a").unwrap();
+            let expected: Vec<_> = fs::read_dir(root)
+                .unwrap()
+                .map(|entry| Entry::from_dir_entry(&entry.unwrap()).unwrap())
+                .collect();
+            let actual = NativeDirectory::open(root)
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}

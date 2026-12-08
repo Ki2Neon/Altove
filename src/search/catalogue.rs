@@ -10,24 +10,18 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rayon::prelude::*;
-#[cfg(test)]
-use redb::ReadableDatabase;
-use redb::{CompactionMode, Database, ReadableTable, TableDefinition};
 use roaring::RoaringBitmap;
-use serde::Serialize;
 
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
 
 mod delta;
 
 const MAX_SCOPES: usize = 8;
-const DISK_LIMIT: u64 = 256 * 1024 * 1024;
-const DISK_CACHE: usize = 16 * 1024 * 1024;
 const MAX_DIRTY_PATHS: usize = 4_096;
 const MAX_METADATA_OVERRIDES: usize = 65_536;
 const MAX_DIRECTORY_EVENT_ROWS: usize = 2_048;
@@ -35,8 +29,6 @@ const MAX_DIRECTORY_EVENT_FOLDERS: usize = 64;
 const MAX_DIRECTORY_EVENT_MEMORY: usize = 4 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEBOUNCE: Duration = Duration::from_millis(75);
-const DIRECTORIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("directories_v1");
-const SCOPES: TableDefinition<&[u8], (u64, u64)> = TableDefinition::new("scopes_v1");
 
 pub(super) enum Read {
     Ready(
@@ -86,17 +78,6 @@ impl Key {
             show_system: self.system,
             ..ListingOptions::default()
         }
-    }
-
-    fn disk_key(&self) -> Vec<u8> {
-        let mut key = vec![u8::from(self.hidden), u8::from(self.system)];
-        key.extend(
-            path_units(&self.root)
-                .into_iter()
-                .flat_map(u16::to_le_bytes),
-        );
-        key.extend([0, 0]);
-        key
     }
 }
 
@@ -219,6 +200,7 @@ impl Scope {
 struct Catalogue {
     scopes: Mutex<HashMap<Key, Arc<Scope>>>,
     jobs: flume::Sender<BuildJob>,
+    writes: flume::Sender<Persist>,
     pending_prewarm: Mutex<Option<Key>>,
     listeners: Mutex<Vec<Listener>>,
     wake_listeners: flume::Sender<()>,
@@ -227,11 +209,108 @@ struct Catalogue {
 enum BuildJob {
     Scope(Arc<Scope>),
     Prewarm,
+    Flush(flume::Sender<()>, Instant),
 }
 
-struct Persist {
-    key: Key,
-    directories: Arc<Directories>,
+enum Persist {
+    Snapshot {
+        key: Key,
+        directories: Arc<Directories>,
+        partial: bool,
+        revision: u64,
+        _pending: PendingSave,
+    },
+    Stream {
+        key: Key,
+        pages: flume::Receiver<DiskPage>,
+        revision: u64,
+        _pending: PendingSave,
+    },
+    Flush(flume::Sender<()>),
+}
+
+static PENDING_SAVES: AtomicUsize = AtomicUsize::new(0);
+
+struct PendingSave;
+
+impl PendingSave {
+    fn new() -> Self {
+        PENDING_SAVES.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for PendingSave {
+    fn drop(&mut self) {
+        PENDING_SAVES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn saving() -> bool {
+    PENDING_SAVES.load(Ordering::Relaxed) != 0
+}
+
+enum DiskPage {
+    Rows(Vec<Entry>),
+    Complete { partial: bool },
+}
+
+const DISK_BATCH_ROWS: usize = 1_024;
+const DISK_QUEUE_WAIT: Duration = Duration::from_millis(100);
+
+pub(super) struct DiskStream {
+    send: flume::Sender<DiskPage>,
+    batch: Vec<Entry>,
+}
+
+impl DiskStream {
+    pub(super) fn start(root: &Path, options: ListingOptions) -> Option<Self> {
+        if !super::disk_index::enabled() || super::disk_index::has_scope(root, options) {
+            return None;
+        }
+        let (send, pages) = flume::bounded(8);
+        let revision = super::disk_index::revision();
+        catalogue()
+            .writes
+            .try_send(Persist::Stream {
+                key: Key::new(root.to_path_buf(), options),
+                pages,
+                revision,
+                _pending: PendingSave::new(),
+            })
+            .ok()?;
+        Some(Self {
+            send,
+            batch: Vec::with_capacity(DISK_BATCH_ROWS),
+        })
+    }
+
+    pub(super) fn record(&mut self, entry: &Entry) -> bool {
+        self.batch.push(entry.clone());
+        self.batch.len() < DISK_BATCH_ROWS || self.send_page()
+    }
+
+    fn send_page(&mut self) -> bool {
+        self.batch.is_empty()
+            || self
+                .send
+                .send_timeout(
+                    DiskPage::Rows(std::mem::replace(
+                        &mut self.batch,
+                        Vec::with_capacity(DISK_BATCH_ROWS),
+                    )),
+                    DISK_QUEUE_WAIT,
+                )
+                .is_ok()
+    }
+
+    pub(super) fn finish(mut self, partial: bool) {
+        if self.send_page() {
+            let _ = self
+                .send
+                .send_timeout(DiskPage::Complete { partial }, DISK_QUEUE_WAIT);
+        }
+    }
 }
 
 struct Listener {
@@ -257,7 +336,7 @@ fn catalogue() -> &'static Catalogue {
     CATALOGUE.get_or_init(|| {
         let (jobs, receiver) = flume::bounded(MAX_SCOPES);
         let (writes, pending_writes) = flume::bounded(1);
-        let superseded = pending_writes.clone();
+        let writes_from_scan = writes.clone();
         let _ = thread::Builder::new()
             .name("altove-name-index-disk".into())
             .spawn(move || {
@@ -268,7 +347,7 @@ fn catalogue() -> &'static Catalogue {
             .name("altove-name-index".into())
             .spawn(move || {
                 super::lower_index_priority();
-                build_scopes(receiver, writes, superseded);
+                build_scopes(receiver, writes_from_scan);
             });
         let (wake_listeners, updates) = flume::bounded(1);
         let _ = thread::Builder::new()
@@ -277,11 +356,21 @@ fn catalogue() -> &'static Catalogue {
         Catalogue {
             scopes: Mutex::new(HashMap::new()),
             jobs,
+            writes,
             pending_prewarm: Mutex::new(None),
             listeners: Mutex::new(Vec::new()),
             wake_listeners,
         }
     })
+}
+
+pub(super) fn flush_disk(deadline: Instant) -> bool {
+    let (send, receive) = flume::bounded(1);
+    catalogue()
+        .jobs
+        .send_deadline(BuildJob::Flush(send, deadline), deadline)
+        .is_ok()
+        && receive.recv_deadline(deadline).is_ok()
 }
 
 pub(super) fn subscribe(sender: flume::Sender<super::Event>) {
@@ -378,7 +467,6 @@ pub(super) fn read(
     read_scope(&scope, cancelled, progress)
 }
 
-#[cfg(test)]
 pub(super) fn ready_entries(root: &Path, options: ListingOptions) -> Option<Arc<[Entry]>> {
     let key = Key::new(root.to_owned(), options);
     let scope = catalogue().scopes.lock().unwrap().get(&key).cloned()?;
@@ -565,14 +653,14 @@ fn classify_change(root: &Path, event: notify::Result<notify::Event>) -> Option<
     (!dirty.dirs.is_empty()).then_some(dirty)
 }
 
-fn build_scopes(
-    receiver: flume::Receiver<BuildJob>,
-    writes: flume::Sender<Persist>,
-    superseded: flume::Receiver<Persist>,
-) {
+fn build_scopes(receiver: flume::Receiver<BuildJob>, writes: flume::Sender<Persist>) {
     while let Ok(job) = receiver.recv() {
         let (scope, speculative) = match job {
             BuildJob::Scope(scope) => (scope, false),
+            BuildJob::Flush(done, deadline) => {
+                let _ = writes.send_deadline(Persist::Flush(done), deadline);
+                continue;
+            }
             BuildJob::Prewarm => {
                 let key = catalogue().pending_prewarm.lock().unwrap().take();
                 if !receiver.is_empty() {
@@ -610,16 +698,9 @@ fn build_scopes(
         }
         let preempt =
             || speculative && scope.waiters.load(Ordering::Relaxed) == 0 && !receiver.is_empty();
-        if let Some(directories) = rebuild_scope(&scope, &preempt, &memory_limit) {
-            let write = Persist {
-                key: scope.key.clone(),
-                directories,
-            };
-            // Keep persistence bounded and give the newest validated state the pending slot.
-            if let Err(flume::TrySendError::Full(write)) = writes.try_send(write) {
-                let _ = superseded.try_recv();
-                let _ = writes.try_send(write);
-            }
+        if let Some(write) = rebuild_scope(&scope, &preempt, &memory_limit) {
+            // A pending pair of C: snapshots can retain gigabytes of rows.
+            let _ = writes.try_send(write);
         }
         let mut scopes = catalogue().scopes.lock().unwrap();
         trim(&mut scopes, Some(&scope.key), MAX_SCOPES, memory_limit());
@@ -627,17 +708,56 @@ fn build_scopes(
 }
 
 fn persist_scopes(receiver: flume::Receiver<Persist>) {
-    let mut disk = None;
     while let Ok(write) = receiver.recv() {
-        if disk.is_none() {
-            disk = Disk::open();
-        }
-        if let Some(disk) = disk.as_mut()
-            && let Err(error) = disk.save(&write.key, &write.directories)
-        {
+        if let Err(error) = persist(write) {
             eprintln!("Altove name index: {error}");
         }
     }
+}
+
+fn persist(write: Persist) -> Result<(), String> {
+    match write {
+        Persist::Flush(done) => {
+            let _ = done.try_send(());
+        }
+        Persist::Snapshot {
+            key,
+            directories,
+            partial,
+            revision,
+            _pending,
+        } => {
+            if super::disk_index::has_scope(&key.root, key.options()) {
+                return Ok(());
+            }
+            if let Some(mut build) =
+                super::disk_index::Build::begin_at(&key.root, key.options(), revision)?
+            {
+                for entries in directories.values() {
+                    build.push(entries)?;
+                }
+                build.finish(partial)?;
+            }
+        }
+        Persist::Stream {
+            key,
+            pages,
+            revision,
+            _pending,
+        } => {
+            if let Some(mut build) =
+                super::disk_index::Build::begin_at(&key.root, key.options(), revision)?
+            {
+                while let Ok(page) = pages.recv() {
+                    match page {
+                        DiskPage::Rows(rows) => build.push(&rows)?,
+                        DiskPage::Complete { partial } => return build.finish(partial),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn trim(
@@ -673,7 +793,8 @@ fn rebuild_scope(
     scope: &Arc<Scope>,
     preempt: &(dyn Fn() -> bool + Sync),
     limit: &(dyn Fn() -> usize + Sync),
-) -> Option<Arc<Directories>> {
+) -> Option<Persist> {
+    let disk_revision = super::disk_index::revision();
     let (mut dirty, previous) = {
         let mut state = scope.state.lock().unwrap();
         state.queued = false;
@@ -692,8 +813,8 @@ fn rebuild_scope(
         }
         watcher.is_some()
     };
-    // A restart requires live enumeration even with a disk snapshot. Loading an
-    // old manifest before that enumeration adds work without establishing validity.
+    // The disk index supplies hints to the separate preview worker. Only live rows
+    // and the current watch determine the catalogue snapshot.
     let snapshot = watch_ready.then(|| {
         if let Some(previous) = previous.as_ref()
             && !dirty.all
@@ -768,8 +889,18 @@ fn rebuild_scope(
                 .as_ref()
                 .is_none_or(|previous| !Arc::ptr_eq(&snapshot.rows, &previous.rows))
         })
-        .filter(|snapshot| snapshot.warning.is_none() && state.dirty.is_none())
-        .map(|snapshot| snapshot.directories.clone());
+        .filter(|snapshot| {
+            super::disk_index::enabled()
+                && snapshot.directories.contains_key(&scope.key.root)
+                && (previous.is_none() || dirty.all)
+        })
+        .map(|snapshot| Persist::Snapshot {
+            key: scope.key.clone(),
+            directories: snapshot.directories.clone(),
+            partial: snapshot.warning.is_some(),
+            revision: disk_revision,
+            _pending: PendingSave::new(),
+        });
     enqueue(scope, &mut state);
     drop(state);
     scope.ready.notify_all();
@@ -1568,14 +1699,7 @@ fn read_dir(
     options: ListingOptions,
     progress: &ScanProgress<'_>,
 ) -> Result<(Vec<Entry>, Option<io::Error>), ScanAbort> {
-    let directory = fs::symlink_metadata(path).and_then(|metadata| {
-        if metadata.is_dir() && !is_reparse(&metadata) {
-            fs::read_dir(path)
-        } else {
-            Err(io::Error::other("再解析ポイントは再帰検索の対象外です"))
-        }
-    });
-    let directory = match directory {
+    let directory = match super::local_directory::read(path) {
         Ok(directory) => directory,
         Err(error) => return Ok((Vec::new(), Some(error))),
     };
@@ -1586,7 +1710,7 @@ fn read_dir(
         if index.is_multiple_of(256) {
             progress.check()?;
         }
-        match item.and_then(|item| Entry::from_dir_entry(&item)) {
+        match item {
             Ok(entry) if options.is_visible(&entry) && !is_cache_path(&entry.path) => {
                 memory += entry_memory(&entry);
                 entries.push(entry);
@@ -1609,7 +1733,7 @@ fn entry_memory(entry: &Entry) -> usize {
     2 * (size_of::<Entry>() + entry.path.as_os_str().len() + entry.name.len()) + 32
 }
 
-fn cache_dir() -> Option<&'static Path> {
+pub(super) fn cache_dir() -> Option<&'static Path> {
     static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     CACHE_DIR
         .get_or_init(|| {
@@ -1649,254 +1773,6 @@ pub(super) fn fixed_drive(_: &Path) -> bool {
     false
 }
 
-#[cfg(windows)]
-fn path_units(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().collect()
-}
-
-#[cfg(not(windows))]
-fn path_units(path: &Path) -> Vec<u16> {
-    path.to_string_lossy().encode_utf16().collect()
-}
-
-struct Disk {
-    db: Database,
-    path: PathBuf,
-}
-
-impl Disk {
-    fn open() -> Option<Self> {
-        let base = cache_dir()?;
-        fs::create_dir_all(base).ok()?;
-        let path = base.join("names-v1.redb");
-        let db = Database::builder()
-            .set_cache_size(DISK_CACHE)
-            .create(&path)
-            .ok()?;
-        Some(Self { db, path })
-    }
-
-    #[cfg(test)]
-    fn load(&self, key: &Key) -> Result<Directories, Box<dyn std::error::Error>> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(DIRECTORIES)?;
-        let prefix = key.disk_key();
-        let end = prefix_end(&prefix);
-        let mut directories = Directories::new();
-        let mut memory = 0usize;
-        for row in table.range(prefix.as_slice()..end.as_slice())? {
-            let (_, data) = row?;
-            let data: StoredDirectory = serde_json::from_slice(data.value())?;
-            let relative = path_from_units(&data.parent);
-            if relative
-                .components()
-                .any(|p| !matches!(p, std::path::Component::Normal(_)))
-            {
-                continue;
-            }
-            let path = key.root.join(relative);
-            let mut entries = Vec::with_capacity(data.rows.len());
-            for row in data.rows {
-                if let Some(entry) = row.into_entry(&path) {
-                    memory = memory.saturating_add(entry_memory(&entry));
-                    if memory > memory_limit() {
-                        return Ok(Directories::new());
-                    }
-                    entries.push(entry);
-                }
-            }
-            directories.insert(path, entries.into());
-        }
-        Ok(directories)
-    }
-
-    fn save(
-        &mut self,
-        key: &Key,
-        directories: &Directories,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let prefix = key.disk_key();
-        let end = prefix_end(&prefix);
-        let transaction = self.db.begin_write()?;
-        {
-            let mut table = transaction.open_table(DIRECTORIES)?;
-            let mut scope_table = transaction.open_table(SCOPES)?;
-            let mut old_keys: HashSet<Vec<u8>> = table
-                .range(prefix.as_slice()..end.as_slice())?
-                .map(|entry| entry.map(|(key, _)| key.value().to_vec()))
-                .collect::<Result<_, _>>()?;
-            let mut bytes = 0u64;
-            for (dir, rows) in directories {
-                let parent = path_units(dir.strip_prefix(&key.root).unwrap_or(dir));
-                let mut dir_key = prefix.clone();
-                dir_key.extend(parent.iter().copied().flat_map(u16::to_le_bytes));
-                old_keys.remove(&dir_key);
-                let data = serde_json::to_vec(&StoredDirectory {
-                    parent,
-                    rows: rows.iter().map(StoredEntry::from).collect(),
-                })?;
-                bytes = bytes.saturating_add((dir_key.len() + data.len()) as u64);
-                if bytes > DISK_LIMIT / 2 {
-                    return Ok(());
-                }
-                if table
-                    .get(dir_key.as_slice())?
-                    .is_none_or(|old| old.value() != data)
-                {
-                    table.insert(dir_key.as_slice(), data.as_slice())?;
-                }
-            }
-            for key in old_keys {
-                table.remove(key.as_slice())?;
-            }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            scope_table.insert(prefix.as_slice(), (now, bytes))?;
-            let mut scopes: Vec<_> = scope_table
-                .iter()?
-                .map(|row| row.map(|(key, value)| (key.value().to_vec(), value.value())))
-                .collect::<Result<_, _>>()?;
-            scopes.sort_unstable_by_key(|(_, (age, _))| *age);
-            let (mut total, mut count) = (
-                scopes
-                    .iter()
-                    .fold(0u64, |sum, (_, (_, bytes))| sum.saturating_add(*bytes)),
-                scopes.len(),
-            );
-            for (old, (_, bytes)) in scopes {
-                if total <= DISK_LIMIT / 2 && count <= MAX_SCOPES {
-                    break;
-                }
-                if old == prefix {
-                    continue;
-                }
-                let end = prefix_end(&old);
-                table.retain_in(old.as_slice()..end.as_slice(), |_, _| false)?;
-                scope_table.remove(old.as_slice())?;
-                total = total.saturating_sub(bytes);
-                count -= 1;
-            }
-        }
-        transaction.commit()?;
-        if fs::metadata(&self.path).is_ok_and(|file| file.len() > DISK_LIMIT) {
-            self.db.compact(CompactionMode::Balanced)?;
-        }
-        Ok(())
-    }
-}
-
-fn prefix_end(prefix: &[u8]) -> Vec<u8> {
-    let mut end = prefix.to_vec();
-    *end.last_mut().expect("scope keys include a separator") = 1;
-    end
-}
-
-#[cfg(all(test, windows))]
-fn path_from_units(units: &[u16]) -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    PathBuf::from(std::ffi::OsString::from_wide(units))
-}
-
-#[cfg(all(test, not(windows)))]
-fn path_from_units(units: &[u16]) -> PathBuf {
-    PathBuf::from(String::from_utf16_lossy(units))
-}
-
-#[derive(Serialize)]
-#[cfg_attr(test, derive(serde::Deserialize))]
-struct StoredDirectory {
-    parent: Vec<u16>,
-    rows: Vec<StoredEntry>,
-}
-
-#[derive(Serialize)]
-#[cfg_attr(test, derive(serde::Deserialize))]
-struct StoredEntry {
-    name: Vec<u16>,
-    kind: u8,
-    attributes: u32,
-    size: Option<u64>,
-    created: Option<i128>,
-    modified: Option<i128>,
-}
-
-#[cfg(test)]
-impl StoredEntry {
-    fn into_entry(self, parent: &Path) -> Option<Entry> {
-        let name = path_from_units(&self.name);
-        let mut components = name.components();
-        let std::path::Component::Normal(name) = components.next()? else {
-            return None;
-        };
-        if components.next().is_some() {
-            return None;
-        }
-        Some(Entry {
-            path: parent.join(name),
-            name: name.to_owned(),
-            kind: match self.kind {
-                0 => EntryKind::File,
-                1 => EntryKind::Directory,
-                2 => EntryKind::Other,
-                _ => return None,
-            },
-            metadata: EntryMetadata {
-                size: self.size,
-                modified: self.modified.and_then(from_nanos),
-                created: self.created.and_then(from_nanos),
-                attributes: self.attributes,
-            },
-        })
-    }
-}
-
-#[cfg(test)]
-fn from_nanos(value: i128) -> Option<SystemTime> {
-    let nanos = value.unsigned_abs();
-    let duration = Duration::new(
-        (nanos / 1_000_000_000).try_into().ok()?,
-        (nanos % 1_000_000_000) as u32,
-    );
-    if value < 0 {
-        UNIX_EPOCH.checked_sub(duration)
-    } else {
-        UNIX_EPOCH.checked_add(duration)
-    }
-}
-
-impl From<&Entry> for StoredEntry {
-    fn from(entry: &Entry) -> Self {
-        let EntryMetadata {
-            created,
-            modified,
-            size,
-            attributes,
-        } = entry.metadata;
-        Self {
-            name: path_units(Path::new(&entry.name)),
-            kind: match entry.kind {
-                EntryKind::File => 0,
-                EntryKind::Directory => 1,
-                EntryKind::Other => 2,
-            },
-            attributes,
-            size,
-            created: created.map(time_nanos),
-            modified: modified.map(time_nanos),
-        }
-    }
-}
-
-fn time_nanos(value: SystemTime) -> i128 {
-    match value.duration_since(UNIX_EPOCH) {
-        Ok(time) => time.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1910,7 +1786,10 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let suffix = time_nanos(SystemTime::now());
+            let suffix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
             let root = std::env::temp_dir().join(format!(
                 "altove-catalogue-{}-{suffix}-{number}",
@@ -2665,33 +2544,6 @@ mod tests {
                 .any(|row| row.path == from.join("alias.txt"))
         );
         assert!(!updated.rows.iter().any(|row| row.path == before));
-    }
-
-    #[test]
-    fn catalogue_cold_snapshot_uses_a_live_listing_with_a_stale_disk_manifest() {
-        let fixture = Fixture::new();
-        let root = fixture.0.join("root");
-        let missing = root.join("removed.txt");
-        fs::create_dir(&root).unwrap();
-        fs::write(&missing, b"fixture").unwrap();
-        let key = Key::new(root.clone(), ListingOptions::default());
-        let processed = AtomicUsize::new(0);
-        let original = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
-        let path = fixture.0.join("test.redb");
-        let mut disk = Disk {
-            db: Database::create(&path).unwrap(),
-            path,
-        };
-        disk.save(&key, &original.directories).unwrap();
-        let stored = disk.load(&key).unwrap();
-        assert_eq!(stored[&root].as_ref(), original.rows.as_ref());
-        fs::remove_file(&missing).unwrap();
-        let current = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
-        assert!(current.rows.is_empty());
-        assert!(current.warning.is_none());
-        assert_eq!(stored[&root][0].path, missing);
-        disk.save(&key, &current.directories).unwrap();
-        assert!(disk.load(&key).unwrap()[&root].is_empty());
     }
 
     #[test]

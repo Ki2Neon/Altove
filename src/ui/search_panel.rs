@@ -21,10 +21,31 @@ use super::{
 
 pub(super) struct SearchPanel {
     pub(super) open: bool,
-    pub(super) clearing: bool,
-    pub(super) cache_message: Option<String>,
+    pub(super) disk_index: CacheClear,
+    pub(super) content_index: CacheClear,
     extension: Entity<Input>,
     invalid_extension: bool,
+}
+
+#[derive(Default)]
+pub(super) struct CacheClear {
+    pub(super) running: bool,
+    pub(super) message: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StoredSearchIndex {
+    NameAndPath,
+    Contents,
+}
+
+impl StoredSearchIndex {
+    fn clear_status(self, panel: &mut SearchPanel) -> &mut CacheClear {
+        match self {
+            Self::NameAndPath => &mut panel.disk_index,
+            Self::Contents => &mut panel.content_index,
+        }
+    }
 }
 
 impl SearchPanel {
@@ -41,8 +62,8 @@ impl SearchPanel {
         .detach();
         Self {
             open: false,
-            clearing: false,
-            cache_message: None,
+            disk_index: CacheClear::default(),
+            content_index: CacheClear::default(),
             extension,
             invalid_extension: false,
         }
@@ -369,22 +390,40 @@ impl Explorer {
         true
     }
 
-    pub(super) fn clear_content_index(&mut self, cx: &mut Context<Self>) {
-        if self.search_panel.clearing {
+    pub(super) fn set_search_index_disk_gib(&mut self, gib: u32, cx: &mut Context<Self>) {
+        let gib = gib.min(search::MAX_DISK_INDEX_GIB);
+        if self.settings.0.0.borrow().search_index_disk_gib == gib {
             return;
         }
-        self.search_panel.clearing = true;
-        self.search_panel.cache_message = None;
-        let clear = cx
-            .background_executor()
-            .spawn(async { search::clear_content_cache() });
+        self.change_preferences(|prefs| prefs.search_index_disk_gib = gib, cx);
+        search::set_disk_index_gib(gib);
+    }
+
+    pub(super) fn clear_stored_search_index(
+        &mut self,
+        index: StoredSearchIndex,
+        cx: &mut Context<Self>,
+    ) {
+        let status = index.clear_status(&mut self.search_panel);
+        if status.running {
+            return;
+        }
+        status.running = true;
+        status.message = None;
+        let clear = cx.background_executor().spawn(async move {
+            match index {
+                StoredSearchIndex::NameAndPath => ("名前・パス索引", search::clear_disk_index()),
+                StoredSearchIndex::Contents => ("本文索引", search::clear_content_cache()),
+            }
+        });
         cx.spawn(async move |view, cx| {
-            let result = clear.await;
+            let (label, result) = clear.await;
             let _ = view.update(cx, |this, cx| {
-                this.search_panel.clearing = false;
-                this.search_panel.cache_message = Some(match result {
-                    Ok(()) => "本文索引を消去しました".into(),
-                    Err(error) => format!("本文索引を消去できません · {error}"),
+                let status = index.clear_status(&mut this.search_panel);
+                status.running = false;
+                status.message = Some(match result {
+                    Ok(()) => format!("{label}を消去しました"),
+                    Err(error) => format!("{label}を消去できません · {error}"),
                 });
                 cx.notify();
             });

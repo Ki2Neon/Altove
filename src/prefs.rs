@@ -484,6 +484,8 @@ pub struct Preferences {
     pub cache_search_content: bool,
     #[serde(deserialize_with = "read_search_index_memory_mib")]
     pub search_index_memory_mib: u32,
+    #[serde(deserialize_with = "read_search_index_disk_gib")]
+    pub search_index_disk_gib: u32,
     pub sidebar: bool,
     pub details: bool,
     pub preview: bool,
@@ -546,6 +548,7 @@ impl Default for Preferences {
             show_system: false,
             cache_search_content: false,
             search_index_memory_mib: crate::search::DEFAULT_INDEX_MEMORY_MIB,
+            search_index_disk_gib: crate::search::DEFAULT_DISK_INDEX_GIB,
             sidebar: true,
             details: false,
             preview: false,
@@ -767,6 +770,17 @@ fn read_search_index_memory_mib<'de, D: serde::Deserializer<'de>>(
         }))
 }
 
+fn read_search_index_disk_gib<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .map_or(crate::search::DEFAULT_DISK_INDEX_GIB, |gib| {
+            gib.min(u64::from(crate::search::MAX_DISK_INDEX_GIB)) as u32
+        }))
+}
+
 fn read(path: &Path) -> Preferences {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -922,6 +936,27 @@ mod tests {
             let restored: Preferences =
                 serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
             assert_eq!(restored.search_index_memory_mib, mib);
+        }
+    }
+
+    #[test]
+    fn search_index_disk_budget_defaults_clamps_and_preserves_disabled_state() {
+        for (json, gib) in [
+            ("{}", 4),
+            (r#"{"search_index_disk_gib":0}"#, 0),
+            (r#"{"search_index_disk_gib":-1}"#, 4),
+            (r#"{"search_index_disk_gib":"invalid"}"#, 4),
+            (r#"{"search_index_disk_gib":1}"#, 1),
+            (r#"{"search_index_disk_gib":31}"#, 31),
+            (r#"{"search_index_disk_gib":32}"#, 32),
+            (r#"{"search_index_disk_gib":33}"#, 32),
+            (r#"{"search_index_disk_gib":18446744073709551615}"#, 32),
+        ] {
+            let prefs: Preferences = serde_json::from_str(json).unwrap();
+            assert_eq!(prefs.search_index_disk_gib, gib);
+            let restored: Preferences =
+                serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+            assert_eq!(restored.search_index_disk_gib, gib);
         }
     }
 

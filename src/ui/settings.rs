@@ -14,15 +14,16 @@ use crate::{
         Preferences, Startup, ViewPrefs,
         context_layouts::{MenuKey, MenuProfile, MenuSurface},
     },
-    search::INDEX_MEMORY_PRESETS_MIB,
+    search::{DEFAULT_DISK_INDEX_GIB, INDEX_MEMORY_PRESETS_MIB, MAX_DISK_INDEX_GIB},
     shortcuts::{Command, KeyboardShortcuts, SHORTCUTS, Scope, display_key, shortcut},
     theme::{self, ColorTheme, Role, Theme, ThemeChoice, ThemeKind, color, scrim},
     ui::{
         action_style, bind_shortcuts,
         icons::{Icon, action_icon, icon},
-        layout::{TOOLBAR_COMMANDS, TOOLBAR_EXTRA, installed_font_families},
+        layout::{LabelTooltip, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, installed_font_families},
         marquee::blank_click,
         scrolling::{WheelState, scrollbars_with_wheel},
+        search_panel::{CacheClear, StoredSearchIndex},
     },
 };
 
@@ -347,6 +348,135 @@ fn index_memory_label(mib: u32) -> String {
     } else {
         format!("{mib} MiB")
     }
+}
+
+const DISK_INDEX_TITLE: &str = "名前・パス索引の保存上限";
+const DISK_INDEX_PRESETS_GIB: [u32; 7] =
+    [0, 1, 2, DEFAULT_DISK_INDEX_GIB, 8, 16, MAX_DISK_INDEX_GIB];
+
+fn disk_index_label(gib: u32) -> String {
+    if gib == 0 {
+        "保存しない".into()
+    } else {
+        format!("{gib} GiB")
+    }
+}
+
+fn disk_index_step(
+    id: &'static str,
+    symbol: &'static str,
+    label: &'static str,
+    value: Option<u32>,
+    cx: &Context<Explorer>,
+) -> Stateful<Div> {
+    use crate::ui::views::{ButtonState, button_frame};
+
+    button_frame(id, ButtonState::from_enabled(value.is_some()), false)
+        .child(symbol)
+        .when_some(value, |button, gib| {
+            button
+                .tab_index(0)
+                .tooltip(move |_, app| app.new(|_| LabelTooltip(label.into())).into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_search_index_disk_gib(gib, cx);
+                }))
+        })
+}
+
+fn disk_index_budget(current: u32, cx: &Context<Explorer>) -> AnyElement {
+    use crate::ui::views::{ButtonState, button_frame};
+
+    let adjust = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(disk_index_step(
+            "search-index-disk-decrease",
+            "−",
+            "保存上限を 1 GiB 減らす",
+            current.checked_sub(1),
+            cx,
+        ))
+        .child(
+            div()
+                .px_1()
+                .text_color(color(Role::Muted))
+                .child(format!("{current} GiB")),
+        )
+        .child(disk_index_step(
+            "search-index-disk-increase",
+            "＋",
+            "保存上限を 1 GiB 増やす",
+            current
+                .checked_add(1)
+                .filter(|&gib| gib <= MAX_DISK_INDEX_GIB),
+            cx,
+        ));
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(setting_row(DISK_INDEX_TITLE, adjust))
+        .child(choices(DISK_INDEX_PRESETS_GIB.into_iter().enumerate().map(
+            |(index, gib)| {
+                button_frame(
+                    ("search-index-disk", index),
+                    ButtonState::toggle(current == gib),
+                    false,
+                )
+                .tab_index(0)
+                .child(disk_index_label(gib))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_search_index_disk_gib(gib, cx);
+                }))
+                .into_any_element()
+            },
+        )))
+        .child(
+            div()
+                .text_color(color(Role::Muted))
+                .text_xs()
+                .child(if current == 0 {
+                    "保存を停止します。保存済みの索引は「消去」で削除できます。"
+                } else {
+                    "再起動後、照合できたフォルダーの名前・パス索引を再利用します。"
+                }),
+        )
+        .into_any_element()
+}
+
+fn clear_index_setting(
+    title: &'static str,
+    id: &'static str,
+    index: StoredSearchIndex,
+    status: &CacheClear,
+    cx: &Context<Explorer>,
+) -> AnyElement {
+    use crate::ui::views::{ButtonState, button_frame};
+
+    let clearing = status.running;
+    div()
+        .child(setting_row(
+            title,
+            button_frame(id, ButtonState::from_enabled(!clearing), true)
+                .child(if clearing { "消去中…" } else { "消去" })
+                .when(!clearing, |button| {
+                    button
+                        .tab_index(0)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.clear_stored_search_index(index, cx);
+                        }))
+                }),
+        ))
+        .when_some(status.message.clone(), |block, message| {
+            block.child(
+                div()
+                    .text_color(color(Role::Muted))
+                    .text_xs()
+                    .child(message),
+            )
+        })
+        .into_any_element()
 }
 
 const EXPLORER_INTEGRATION_TITLE: &str = "エクスプローラーの代わりに Altove で開く";
@@ -870,8 +1000,23 @@ impl Explorer {
                             .into_any_element(),
                     );
                 }
+                if includes(&[
+                    DISK_INDEX_TITLE,
+                    "検索キャッシュ ディスク 容量 永続化 filename path disk storage cache gib",
+                ]) {
+                    rows.push(disk_index_budget(prefs.search_index_disk_gib, cx));
+                }
+                if includes(&["名前・パス索引を消去", "disk clear delete cache"]) {
+                    rows.push(clear_index_setting(
+                        "保存した名前・パス索引",
+                        "clear-disk-index",
+                        StoredSearchIndex::NameAndPath,
+                        &self.search_panel.disk_index,
+                        cx,
+                    ));
+                }
                 if includes(&["本文索引を保存", "永続化 storage index save"]) {
-                    let enabled = !self.search_panel.clearing;
+                    let enabled = !self.search_panel.content_index.running;
                     rows.push(
                         setting_row(
                             "本文索引を保存",
@@ -893,7 +1038,10 @@ impl Explorer {
                                         cx,
                                     );
                                     if !enabled {
-                                        this.clear_content_index(cx);
+                                        this.clear_stored_search_index(
+                                            StoredSearchIndex::Contents,
+                                            cx,
+                                        );
                                     }
                                 }))
                             }),
@@ -909,33 +1057,13 @@ impl Explorer {
                     );
                 }
                 if includes(&["本文索引を消去", "clear delete cache"]) {
-                    let clearing = self.search_panel.clearing;
-                    rows.push(
-                        setting_row(
-                            "本文索引",
-                            button_frame(
-                                "clear-content-index",
-                                ButtonState::from_enabled(!clearing),
-                                true,
-                            )
-                            .child(if clearing { "消去中…" } else { "消去" })
-                            .when(!clearing, |button| {
-                                button.tab_index(0).on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_content_index(cx);
-                                }))
-                            }),
-                        )
-                        .into_any_element(),
-                    );
-                    if let Some(message) = &self.search_panel.cache_message {
-                        rows.push(
-                            div()
-                                .text_color(color(Role::Muted))
-                                .text_xs()
-                                .child(message.clone())
-                                .into_any_element(),
-                        );
-                    }
+                    rows.push(clear_index_setting(
+                        "本文索引",
+                        "clear-content-index",
+                        StoredSearchIndex::Contents,
+                        &self.search_panel.content_index,
+                        cx,
+                    ));
                 }
             }
             Category::Theme => {

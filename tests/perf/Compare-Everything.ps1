@@ -17,6 +17,14 @@ param(
     [switch] $LiveCDrive,
     [switch] $MetadataUpdates,
     [switch] $MembershipUpdates,
+    [switch] $RestartCache,
+    [switch] $PrimeRestartCache,
+    [ValidateRange(1, 20)]
+    [int] $RestartPairs = 5,
+    [ValidateRange(1, 32)]
+    [int] $RestartCacheGiB = 4,
+    [ValidateSet('name-exact', 'path-suffix', IgnoreCase = $false)]
+    [string] $RestartFirstCase = 'name-exact',
     [switch] $EverythingOnly,
     [switch] $UseDefaultIndexMemoryLimit,
     [string] $AltoveTestExe
@@ -29,6 +37,11 @@ if (-not $IsWindows -or -not [Environment]::Is64BitProcess) {
 $withUpdates = $MetadataUpdates -or $MembershipUpdates
 if ($withUpdates -and (-not $LiveCDrive -or ($MetadataUpdates -and $MembershipUpdates))) {
     throw 'Choose one controlled update mode with -LiveCDrive.'
+}
+$restartMode = $RestartCache -or $PrimeRestartCache
+if ($restartMode -and (-not $LiveCDrive -or $withUpdates -or $EverythingOnly -or $UseDefaultIndexMemoryLimit -or
+    ($RestartCache -and $PrimeRestartCache))) {
+    throw 'Choose one restart cache mode with -LiveCDrive, both engines, unlimited test memory, and no controlled updates.'
 }
 if ($LiveCDrive) { $InstalledIndex = $true }
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -67,7 +80,8 @@ function Get-AltoveTestExecutable {
     }
 }
 
-function Invoke-AltoveBenchmark([string] $Executable, [string] $InputPath, [string] $OutputPath) {
+function Invoke-AltoveBenchmark([string] $Executable, [string] $InputPath, [string] $OutputPath,
+    [string] $Profile = $profileDirectory, [string] $LogPrefix = (Join-Path $runDirectory 'altove')) {
     $process = [Diagnostics.ProcessStartInfo]::new([IO.Path]::GetFullPath($Executable))
     $process.CreateNoWindow = $true
     $process.UseShellExecute = $false
@@ -81,7 +95,7 @@ function Invoke-AltoveBenchmark([string] $Executable, [string] $InputPath, [stri
     }
     $process.Environment['ALTOVE_SEARCH_BENCH_INPUT'] = $InputPath
     $process.Environment['ALTOVE_SEARCH_BENCH_OUTPUT'] = $OutputPath
-    $process.Environment['LOCALAPPDATA'] = $profileDirectory
+    $process.Environment['LOCALAPPDATA'] = $Profile
     if ($UseDefaultIndexMemoryLimit) {
         $null = $process.Environment.Remove('ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY')
     } else {
@@ -94,10 +108,10 @@ function Invoke-AltoveBenchmark([string] $Executable, [string] $InputPath, [stri
         $stdout = $child.StandardOutput.ReadToEndAsync()
         $stderr = $child.StandardError.ReadToEndAsync()
         $child.WaitForExit()
-        [IO.File]::WriteAllText((Join-Path $runDirectory 'altove.stdout.log'), $stdout.GetAwaiter().GetResult())
-        [IO.File]::WriteAllText((Join-Path $runDirectory 'altove.stderr.log'), $stderr.GetAwaiter().GetResult())
+        [IO.File]::WriteAllText("$LogPrefix.stdout.log", $stdout.GetAwaiter().GetResult())
+        [IO.File]::WriteAllText("$LogPrefix.stderr.log", $stderr.GetAwaiter().GetResult())
         if ($child.ExitCode -ne 0 -or -not [IO.File]::Exists($OutputPath)) {
-            throw "Altove benchmark failed with exit code $($child.ExitCode). See $runDirectory."
+            throw "Altove benchmark failed with exit code $($child.ExitCode). See $LogPrefix.stderr.log."
         }
     } finally {
         $child.Dispose()
@@ -132,6 +146,22 @@ function Invoke-EverythingCase($Sdk, [string] $Scope, $Case) {
     [ordered] @{ ipc_ms = $sample.IpcMs; finished_ms = $sample.FinishedMs }
 }
 
+function Add-LiveExpectedPaths($Sdk, [string] $Scope, $Case) {
+    $sample = $Sdk.Search("$Scope $($Case.everything_term)", 100, $true)
+    if ($sample.Total -gt 100 -or ($sample.Total -eq 0) -ne ($Case.id -eq 'name-miss')) {
+        throw "The live comparison fixture returned $($sample.Total) paths for $($Case.id)."
+    }
+    $Case.expected = @(
+        foreach ($path in $sample.Paths) {
+            if (-not $path.StartsWith('C:\Windows\', [StringComparison]::OrdinalIgnoreCase)) {
+                throw "The live comparison returned a path outside the Windows directory for $($Case.id)."
+            }
+            [IO.Path]::GetRelativePath('C:\', $path)
+        }
+    )
+    $Case
+}
+
 function Get-LiveDriveCases($Sdk, [string] $Scope) {
     $cases = @(
         @{ id = 'name-exact'; query = '^taskmgr\.exe$'; path = $false; regex = $true; everything_term = 'nopath:regex:"^taskmgr\.exe$"' },
@@ -142,19 +172,117 @@ function Get-LiveDriveCases($Sdk, [string] $Scope) {
         @{ id = 'name-miss'; query = 'altove-c-root-probe-miss-349785231'; path = $false; regex = $true; everything_term = 'nopath:"altove-c-root-probe-miss-349785231"' }
     )
     foreach ($case in $cases) {
-        $sample = $Sdk.Search("$Scope $($case.everything_term)", 100, $true)
-        if ($sample.Total -gt 100 -or ($sample.Total -eq 0) -ne ($case.id -eq 'name-miss')) {
-            throw "The live comparison fixture returned $($sample.Total) paths for $($case.id)."
-        }
-        $case.expected = @(
-            foreach ($path in $sample.Paths) {
-                if (-not $path.StartsWith('C:\Windows\', [StringComparison]::OrdinalIgnoreCase)) {
-                    throw "The live comparison returned a path outside the Windows directory for $($case.id)."
-                }
-                [IO.Path]::GetRelativePath('C:\', $path)
+        Add-LiveExpectedPaths $Sdk $Scope $case
+    }
+}
+
+function Invoke-RestartComparison($Sdk, [string] $Scope, $Case) {
+    $primeCase = Add-LiveExpectedPaths $Sdk $Scope @{
+        id = 'prime-different-name'; query = '^fsutil\.exe$'; path = $false; regex = $true
+        everything_term = 'nopath:regex:"^fsutil\.exe$"'
+    }
+    $pairs = if ($PrimeRestartCache) { 1 } else { $RestartPairs }
+    $runs = for ($pair = 0; $pair -lt $pairs; $pair++) {
+        $order = if ($PrimeRestartCache) { @($RestartCacheGiB) }
+        elseif ($pair % 2 -eq 0) { @(0, $RestartCacheGiB) } else { @($RestartCacheGiB, 0) }
+        foreach ($diskGiB in $order) {
+            $mode = if ($diskGiB -eq 0) { 'disabled' } else { 'enabled' }
+            $trial = Join-Path $runDirectory ('pair-{0:D2}-{1}' -f ($pair + 1), $mode)
+            $profile = Join-Path $trial 'local-app-data'
+            $null = [IO.Directory]::CreateDirectory($profile)
+            $phases = [ordered]@{ prime = $primeCase }
+            if (-not $PrimeRestartCache) { $phases.measure = $Case }
+            foreach ($phase in $phases.Keys) {
+                @{
+                    root = $corpus; repetitions = 0; warmups = 0; live = $true
+                    cases = @($phases[$phase]); restart = @{ phase = $phase; disk_index_gib = $diskGiB }
+                } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $trial "$phase.input.json") -Encoding utf8NoBOM
             }
-        )
-        $case
+            $phaseResults = @{}
+            foreach ($phase in $phases.Keys) {
+                $output = Join-Path $trial "$phase.json"
+                Invoke-AltoveBenchmark $testSnapshot (Join-Path $trial "$phase.input.json") $output $profile (Join-Path $trial $phase)
+                $value = Get-Content -Raw -LiteralPath $output | ConvertFrom-Json -AsHashtable
+                if ($value.restart.phase -cne $phase -or $value.restart.disk_index_gib -ne $diskGiB -or
+                    -not $value.unlimited_index_memory -or $null -eq $value.cold.first_nonempty) {
+                    throw "The Altove test executable did not run the requested $phase phase for disk index $mode."
+                }
+                if ($phase -eq 'prime' -and $diskGiB -gt 0 -and $null -eq $value.restart.disk_flush_ms) {
+                    throw 'The enabled prime phase did not confirm the disk index flush.'
+                }
+                if ($phase -eq 'measure' -and @($value.cold.ordered_relative_paths).Count -ne $Case.expected.Count) {
+                    throw 'Use a benchmark build that records the final result order for restart comparisons.'
+                }
+                $phaseResults[$phase] = $value
+            }
+            if ($PrimeRestartCache) {
+                return [ordered]@{
+                    scope = $corpus
+                    prepared_profile = $profile
+                    prime_query = $primeCase.query
+                    prime_matches = $primeCase.expected.Count
+                    prime = $phaseResults.prime.cold
+                    disk_index_gib = $diskGiB
+                    disk_flush_ms = $phaseResults.prime.restart.disk_flush_ms
+                    altove_test_sha256 = (Get-FileHash -LiteralPath $testSnapshot).Hash
+                    everything_version = $everythingVersion
+                    altove_unlimited_index_memory = $true
+                }
+            }
+            [ordered]@{
+                pair = $pair + 1
+                mode = $mode
+                disk_index_gib = $diskGiB
+                prime = $phaseResults.prime.cold
+                disk_flush_ms = $phaseResults.prime.restart.disk_flush_ms
+                measure = $phaseResults.measure.cold
+                everything = Invoke-EverythingCase $Sdk $Scope $Case
+            }
+            Write-Host "Restart pair $($pair + 1)/$RestartPairs, disk index $mode complete"
+        }
+    }
+    $summaries = foreach ($mode in 'disabled', 'enabled') {
+        $samples = @($runs | Where-Object { $_.mode -eq $mode })
+        $diskResults = @($samples | Where-Object { $null -ne $_.measure.first_disk })
+        [ordered]@{
+            mode = $mode
+            repetitions = $samples.Count
+            nonempty_disk_previews = $diskResults.Count
+            disk_previews_first = @($samples | Where-Object { $_.measure.first_nonempty.source -ceq 'disk_batch' }).Count
+            disk_previews_match_everything = @($diskResults | Where-Object { $_.measure.first_disk.matches_everything -eq $true }).Count
+            altove_first_nonempty_ms = Get-Percentiles @($samples.measure.first_nonempty.ms)
+            altove_first_disk_ms = if ($diskResults.Count -gt 0) { Get-Percentiles @($diskResults.measure.first_disk.ms) }
+            altove_finished_ms = Get-Percentiles @($samples.measure.finished_ms)
+            prime_disk_flush_ms = if ($mode -eq 'enabled') { Get-Percentiles @($samples.disk_flush_ms) }
+        }
+    }
+    $rankChecks = for ($pair = 1; $pair -le $RestartPairs; $pair++) {
+        $samples = @($runs | Where-Object { $_.pair -eq $pair })
+        [ordered]@{
+            pair = $pair
+            final_order_matches = ($samples[0].measure.ordered_relative_paths -join "`n") -ceq
+                ($samples[1].measure.ordered_relative_paths -join "`n")
+        }
+    }
+    [ordered]@{
+        scope = $corpus
+        workload = 'first request after restarting with the profile from a different prime request'
+        prime_query = $primeCase.query
+        prime_matches = $primeCase.expected.Count
+        measured_case = $Case.id
+        measured_query = $Case.query
+        matches = $Case.expected.Count
+        top_limit = 100
+        pairs = $RestartPairs
+        altove_unlimited_index_memory = $true
+        altove_test_sha256 = (Get-FileHash -LiteralPath $testSnapshot).Hash
+        everything_version = $everythingVersion
+        everything_index_mode = 'installed'
+        everything_ipc_ms = Get-Percentiles @($runs.everything.ipc_ms)
+        everything_finished_ms = Get-Percentiles @($runs.everything.finished_ms)
+        rank_checks = @($rankChecks)
+        modes = @($summaries)
+        samples = @($runs)
     }
 }
 
@@ -260,7 +388,9 @@ try {
         throw 'The isolated Everything index contains files outside of the benchmark scope.'
     }
 
-    $cases = if ($LiveCDrive) {
+    $cases = if ($PrimeRestartCache) {
+        @()
+    } elseif ($LiveCDrive) {
         @(Get-LiveDriveCases $sdk $scope)
     } else { @(
         @{ id = 'name-1'; query = 'ZVPKX'; path = $false; expected = @([EverythingInstance]::RelativePath(0)) },
@@ -274,6 +404,19 @@ try {
         @{ id = 'name-1-char-100'; query = 'Q'; path = $false; expected = @(10..109 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
         @{ id = 'folder-exact'; query = 'JQTWR-BOX'; path = $false; directory = $true; expected = @('jqtwr-box') }
     ) }
+    if ($restartMode) {
+        $report = Invoke-RestartComparison $sdk $scope ($cases | Where-Object { $_.id -ceq $RestartFirstCase })
+        $report.corpus_files = $indexed
+        $report.everything_indexed_files_at_end = $sdk.Search($scope, 0, $false).Total
+        $reportPath = Join-Path $runDirectory 'report.json'
+        $report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $reportPath -Encoding utf8NoBOM
+        $report | ConvertTo-Json -Depth 10
+        Write-Host "Report: $reportPath"
+        if ($RestartCache -and @($report.rank_checks | Where-Object { -not $_.final_order_matches }).Count -gt 0) {
+            throw "The disk-enabled and disabled runs produced different final ranks. See $reportPath."
+        }
+        return
+    }
     $altoveUpdates = $null
     $altove = if (-not $EverythingOnly) {
         $input = Join-Path $runDirectory 'input.json'

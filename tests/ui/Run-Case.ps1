@@ -2,7 +2,9 @@
 param(
     [Parameter(Mandatory)][string]$Scenario,
     [Parameter(Mandatory)][string]$Binary,
-    [Parameter(Mandatory)][string]$Directory
+    [Parameter(Mandatory)][string]$Directory,
+    [string]$SearchProfile,
+    [int]$SearchDiskIndexGiB = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,11 +12,11 @@ $ErrorActionPreference = 'Stop'
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $result = [ordered]@{ scenario = $Scenario; status = 'failed'; reason = $null }
 try {
-    $sources = @('PrivateDesktop.cs', 'VisualCapture.cs', 'NativeDropTarget.cs', 'Scenarios.cs') |
+    $sources = @('PrivateDesktop.cs', 'VisualCapture.cs', 'NativeDropTarget.cs', 'Scenarios.cs', 'Scenarios.CDriveRender.cs') |
         ForEach-Object { Join-Path $PSScriptRoot $_ }
     Add-Type -LiteralPath $sources
     $result.input_desktop_before = [Altove.UiTests.PrivateDesktop]::ActiveInputDesktop()
-    [Altove.UiTests.Scenarios]::Run($Scenario, $Binary, $Directory)
+    [Altove.UiTests.Scenarios]::Run($Scenario, $Binary, $Directory, $SearchProfile, $SearchDiskIndexGiB)
     $result.status = 'passed'
 } catch {
     $result.reason = $_.Exception.GetBaseException().Message

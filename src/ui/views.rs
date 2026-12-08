@@ -2507,6 +2507,8 @@ impl Render for Explorer {
         });
         let status = if let Some(pending) = &tab.pending {
             format!("読み込み中 · {}", pending.location.address())
+        } else if tab.search_run.is_some() && tab.search_disk_preview {
+            format!("照合中 · 確認済み {} 件", tab.results.len())
         } else if tab.search_run.is_some() {
             "検索中…".into()
         } else if let Some(error) = &tab.search_error {

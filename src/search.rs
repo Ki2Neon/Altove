@@ -31,9 +31,12 @@ use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions, Requ
 mod benchmark;
 mod catalogue;
 mod content;
+mod disk_index;
+mod local_directory;
 mod merged_rows;
 mod name_index;
 mod path_query;
+mod preview_index;
 
 pub use content::Preview;
 pub(crate) use content::run_extract_worker;
@@ -41,6 +44,24 @@ pub(crate) use content::run_extract_worker;
 pub(crate) const DEFAULT_INDEX_MEMORY_MIB: u32 = 180;
 pub(crate) const INDEX_MEMORY_PRESETS_MIB: &[u32] =
     &[180, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768];
+pub(crate) const DEFAULT_DISK_INDEX_GIB: u32 = 4;
+pub(crate) const MAX_DISK_INDEX_GIB: u32 = 32;
+
+pub(crate) fn set_disk_index_gib(gib: u32) {
+    disk_index::set_budget_mib(gib.min(MAX_DISK_INDEX_GIB) * 1_024);
+}
+
+pub(crate) fn clear_disk_index() -> Result<(), String> {
+    disk_index::clear()
+}
+
+pub(crate) fn flush_disk_index(timeout: Duration) -> bool {
+    !disk_index::enabled() || catalogue::flush_disk(Instant::now() + timeout)
+}
+
+pub(crate) fn saving_disk_index() -> bool {
+    disk_index::enabled() && catalogue::saving()
+}
 
 const MIB: usize = 1_024 * 1_024;
 static INDEX_MEMORY_MIB: AtomicU32 = AtomicU32::new(DEFAULT_INDEX_MEMORY_MIB);
@@ -172,6 +193,7 @@ pub enum Event {
         processed: usize,
     },
     Batch(Finished),
+    DiskBatch(Finished),
     Finished(Finished),
     ScopeChanged(PathBuf),
 }
@@ -244,6 +266,7 @@ pub struct Spec {
     pub cache_content: bool,
 }
 
+#[derive(Clone)]
 struct Request {
     key: RequestKey,
     query_generation: u64,
@@ -262,6 +285,19 @@ impl Request {
             Source::Tree { root, .. } => Some(root),
         }
     }
+
+    fn normalized_query(&self) -> Cow<'_, str> {
+        let raw = self.options.pattern(&self.query);
+        if self.spec.target == Target::Path
+            && cfg!(windows)
+            && !self.options.regex
+            && raw.contains('/')
+        {
+            Cow::Owned(raw.replace('/', "\\"))
+        } else {
+            Cow::Borrowed(raw)
+        }
+    }
 }
 
 pub fn clear_content_cache() -> Result<(), String> {
@@ -276,6 +312,7 @@ pub(crate) fn prepare_nested(root: PathBuf, options: ListingOptions) {
     catalogue::prewarm(root, options);
 }
 
+#[derive(Clone)]
 enum Source {
     Listing(Arc<[Entry]>),
     Tree {
@@ -516,6 +553,11 @@ fn classify(shared: &Shared) {
 
 fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
     while let Some(request) = next(shared, lane) {
+        let disk_preview = if matches!(lane, Lane::Local) {
+            preview_index::schedule(&request, sender)
+        } else {
+            None
+        };
         let mut last_progress = Instant::now();
         #[cfg(feature = "ui-test-visuals")]
         let mut pause_after = match &request.source {
@@ -546,6 +588,9 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
             }
         };
         let mut batch = |outcome| {
+            if let Some(preview) = &disk_preview {
+                preview.stop();
+            }
             if !request.cancelled.load(Ordering::Relaxed) {
                 let _ = sender.try_send(Event::Batch(completion(&request, outcome)));
             }
@@ -555,7 +600,9 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
             batch: &mut batch,
             last_batch: None,
         };
-        let Some(outcome) = execute(&request, matches!(lane, Lane::Remote), &mut report) else {
+        let outcome = execute(&request, matches!(lane, Lane::Remote), &mut report);
+        drop(disk_preview);
+        let Some(outcome) = outcome else {
             continue;
         };
         let mut event = Event::Finished(completion(&request, outcome));
@@ -613,20 +660,12 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
     if request.cancelled.load(Ordering::Relaxed) {
         return None;
     }
-    let raw = request.options.pattern(&request.query);
-    if raw.is_empty() && (request.spec.target == Target::Content || request.spec.filter.is_empty())
+    let query = request.normalized_query();
+    if query.is_empty()
+        && (request.spec.target == Target::Content || request.spec.filter.is_empty())
     {
         return Some(Outcome::default());
     }
-    let query = if request.spec.target == Target::Path
-        && cfg!(windows)
-        && !request.options.regex
-        && raw.contains('/')
-    {
-        Cow::Owned(raw.replace('/', "\\"))
-    } else {
-        Cow::Borrowed(raw)
-    };
 
     // Validate the pattern before reading directory or file data.
     let prepared = if request.spec.target == Target::Content {
@@ -877,7 +916,7 @@ fn tree_folder(entry: &Entry) -> bool {
 const LOCAL_DIRECTORY_PAGE: usize = 128;
 
 struct LocalDirectory {
-    stream: Option<fs::ReadDir>,
+    stream: Option<local_directory::LocalDirectory>,
     entries: VecDeque<io::Result<Entry>>,
     scheduled: bool,
 }
@@ -885,7 +924,7 @@ struct LocalDirectory {
 impl LocalDirectory {
     fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
-            stream: Some(open_tree_directory(path)?),
+            stream: Some(local_directory::read(path)?),
             entries: VecDeque::new(),
             scheduled: false,
         })
@@ -898,13 +937,10 @@ impl LocalDirectory {
                 break;
             }
             match self.stream.as_mut().and_then(Iterator::next) {
-                Some(Ok(item)) => match Entry::from_dir_entry(&item) {
-                    Ok(entry) if visible_tree_entry(&entry, options) => {
-                        self.entries.push_back(Ok(entry))
-                    }
-                    Ok(_) => {}
-                    Err(error) => self.entries.push_back(Err(error)),
-                },
+                Some(Ok(entry)) if visible_tree_entry(&entry, options) => {
+                    self.entries.push_back(Ok(entry));
+                }
+                Some(Ok(_)) => {}
                 Some(Err(error)) => {
                     self.entries.push_back(Err(error));
                     self.stream = None;
@@ -1065,8 +1101,10 @@ fn rank_tree(
         }
         Some(())
     };
-    let local_pool = (local && path.is_none() && catalogue::fixed_drive(root))
-        .then(catalogue::directory_pool)
+    let local_scope = local && path.is_none() && catalogue::fixed_drive(root);
+    let local_pool = local_scope.then(catalogue::directory_pool).flatten();
+    let mut disk = local_scope
+        .then(|| catalogue::DiskStream::start(root, *options))
         .flatten();
     let rank_wave = local_pool
         .and_then(|_| search_pool(PARALLEL_THRESHOLD))
@@ -1076,6 +1114,11 @@ fn rank_tree(
                 .max(PARALLEL_THRESHOLD)
         });
     let visit = |index, entry| {
+        if let Some(stream) = disk.as_mut()
+            && !stream.record(&entry)
+        {
+            disk = None;
+        }
         if wave.is_empty() {
             start = index;
         }
@@ -1100,6 +1143,11 @@ fn rank_tree(
     }?;
     if !wave.is_empty() {
         flush(&wave, start, &mut top)?;
+    }
+    if !request.cancelled.load(Ordering::Relaxed)
+        && let Some(disk) = disk
+    {
+        disk.finish(warning.is_some());
     }
     Some(Outcome {
         entries: top.finish().collect(),
@@ -2198,7 +2246,10 @@ mod tests {
                 .expect("the worker must return a result")
             {
                 Event::Finished(result) => return result,
-                Event::Progress { .. } | Event::Batch(_) | Event::ScopeChanged(_) => continue,
+                Event::Progress { .. }
+                | Event::Batch(_)
+                | Event::DiskBatch(_)
+                | Event::ScopeChanged(_) => continue,
             }
         }
     }

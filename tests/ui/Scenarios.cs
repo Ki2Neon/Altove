@@ -13,7 +13,7 @@ using System.Threading;
 
 namespace Altove.UiTests
 {
-    public static class Scenarios
+    public static partial class Scenarios
     {
         private const int DraculaSurface = 0x282a36;
         private const int DraculaPanel = 0x21222c;
@@ -41,7 +41,8 @@ namespace Altove.UiTests
         private const string WorkspaceSettings =
             "{\"version\":1,\"theme\":\"dracula\",\"sidebar\":true,\"details\":false}";
 
-        public static void Run(string name, string executable, string artifactDirectory)
+        public static void Run(string name, string executable, string artifactDirectory,
+            string? searchProfile = null, int searchDiskIndexGiB = 0)
         {
             switch (name)
             {
@@ -164,6 +165,9 @@ namespace Altove.UiTests
                     break;
                 case "SearchIndexMemory":
                     SearchIndexMemory(executable, artifactDirectory);
+                    break;
+                case "CDriveSearchRender":
+                    CDriveSearchRender(executable, artifactDirectory, searchProfile, searchDiskIndexGiB);
                     break;
                 case "DetailsColumns":
                     DetailsColumns(executable, artifactDirectory);
@@ -3547,9 +3551,9 @@ namespace Altove.UiTests
             throw new InvalidOperationException(name + ": " + lastError);
         }
 
-        private static void RequireCleanExit(PrivateDesktop desktop)
+        private static void RequireCleanExit(PrivateDesktop desktop, int timeoutMs = 5000)
         {
-            int code = desktop.Close();
+            int code = desktop.Close(timeoutMs);
             if (code != 0)
                 throw new InvalidOperationException("Altove exited with code " + code + ".");
             if (PrivateDesktop.ActiveInputDesktop() != desktop.InputDesktopBefore)

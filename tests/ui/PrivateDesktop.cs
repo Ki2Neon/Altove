@@ -60,14 +60,14 @@ public sealed class PrivateDesktop : IDisposable
 
     public PrivateDesktop(string executable, string folder, string caseDirectory, string settingsJson,
         bool allowExplorerMigration = false, IReadOnlyDictionary<string, string> extraEnvironment = null,
-        bool selectItem = false)
+        bool selectItem = false, string isolatedProfile = null, bool searchBenchmark = false)
     {
         string directory = Path.GetFullPath(caseDirectory);
         Directory.CreateDirectory(directory);
         string copy = Path.Combine(directory, "altove.exe");
         File.Copy(Path.GetFullPath(executable), copy);
 
-        string profile = Path.Combine(directory, "local-app-data");
+        string profile = isolatedProfile ?? Path.Combine(directory, "local-app-data");
         string temporary = Path.Combine(directory, "tmp");
         Directory.CreateDirectory(temporary);
         PreferencesPath = Path.Combine(profile, "Altove", "settings.json");
@@ -83,8 +83,13 @@ public sealed class PrivateDesktop : IDisposable
         }
         if (!string.IsNullOrEmpty(settingsJson))
             File.WriteAllText(PreferencesPath, settingsJson, new UTF8Encoding(false));
-        StandardOutputPath = Path.Combine(directory, "stdout.log");
-        StandardErrorPath = Path.Combine(directory, "stderr.log");
+        // Drive-wide searches ignore their own cache tree. Keep perf telemetry there so
+        // timed writes from the executable do not feed new work to the C: watcher.
+        string logs = searchBenchmark
+            ? Directory.CreateDirectory(Path.Combine(profile, "Altove", "search-cache", "ui-benchmark-" + Guid.NewGuid().ToString("N"))).FullName
+            : directory;
+        StandardOutputPath = Path.Combine(logs, "stdout.log");
+        StandardErrorPath = Path.Combine(logs, "stderr.log");
 
         InputDesktopBefore = ActiveInputDesktop();
         string name = "AltoveTest-" + Guid.NewGuid().ToString("N");
@@ -879,8 +884,14 @@ public sealed class PrivateDesktop : IDisposable
 
     private static SafeFileHandle OpenHandle(string path, uint access, uint creation)
     {
+        string nativePath = path;
+        if (path.Length >= 260 && Path.IsPathFullyQualified(path) && !path.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            string full = Path.GetFullPath(path);
+            nativePath = full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+        }
         var security = new SecurityAttributes { Size = Marshal.SizeOf<SecurityAttributes>(), Inherit = true };
-        var handle = CreateFileW(path, access, 0x00000007, ref security, creation, 0x00000080, IntPtr.Zero);
+        var handle = CreateFileW(nativePath, access, 0x00000007, ref security, creation, 0x00000080, IntPtr.Zero);
         if (handle.IsInvalid)
         {
             var error = LastError($"CreateFileW ({path})");

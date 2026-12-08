@@ -36,6 +36,27 @@ pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -LiveCDrive -MembershipU
 
 更新付きの試行は各エンジンのウォームアップ後に開始する。`-MetadataUpdates` は `target` 内に事前作成した 1 ファイルのサイズと更新時刻を変更する。`-MembershipUpdates` は `target` 内で専用ファイル 1 件の作成と削除を交互に行う。どちらも同じワーカーを 150 ms 間隔で動かし、6 クエリを 750 ms 以上の間隔で繰り返す。各クエリの時間は試行間の待機を除いて測る。レポートに更新種別と両エンジンの成功更新回数を記録する。
 
+### ディスク索引を使う再起動を比較
+
+```powershell
+pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -LiveCDrive -RestartCache
+pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -LiveCDrive -RestartCache -RestartFirstCase path-suffix
+```
+
+ディスク索引の無効と有効を既定で各 5 回、順番を交互に測る。試行ごとに独立したプロファイルを用意し、1 番目のプロセスで `fsutil.exe` を検索して終了する。有効の場合は終了前に索引をディスクへ確定する。同じプロファイルで 2 番目のプロセスを起動し、最初の検索で名前またはパスを測る。`report.json` は初回の非空結果の出所、ディスク索引から届いた暫定結果、最終結果までの時間と Everything の IPC 時間を記録する。確定結果はすべて Everything と同じパス集合になることを検証する。ディスク索引の有無で確定結果の順序が一致することも検証する。`-RestartPairs` と `-RestartCacheGiB` で試行数と有効側の容量を変えられる。
+
+```powershell
+$prime = & tests/perf/Compare-Everything.ps1 -LiveCDrive -PrimeRestartCache | ConvertFrom-Json
+& tests/ui/Run.ps1 -Scenario CDriveSearchRender -Parallel 1 -TimeoutSeconds 180 -Binary target/release/altove.exe
+& tests/ui/Run.ps1 -Scenario CDriveSearchRender -Parallel 1 -TimeoutSeconds 180 -Binary target/release/altove.exe -SearchProfile $prime.prepared_profile -SearchDiskIndexGiB 4
+```
+
+`-PrimeRestartCache` は `fsutil.exe` の検索とディスク索引の確定だけを行い、`report.json` の `prepared_profile` にプロファイルを記録する。同じプロファイルを非表示デスクトップの `CDriveSearchRender` に渡すと、GUI 起動後の最初の `taskmgr.exe` 検索を測れる。比較では同じ 32 GiB のメモリ上限を使用する。`search-render-timing.json` は入力送信から全件を実際に描画した状態を確認するまでの時間を記録する。アプリ内部のフレーム通知は別欄に記録する。
+
+実機の C:\ で GUI を 5 組比較した。入力開始から 10 件の確定結果を画像で確認するまでの中央値は、従来版 11.30 秒、ハンドル単位の列挙と保存索引を使う版 6.16 秒。先行表示は 11.30 秒から 0.97 秒になった。1 組では改修版の確定描画に 13.22 秒かかった。改修版の計測例では、初回のディレクトリ列挙に 4.99 秒、走査順の復元に 0.41 秒、行の複製に 0.16 秒かかり、その後に変更の再照合も発生した。
+
+改修後の検索エンジンだけを使った別の 5 組では、ディスク索引の無効・有効で最初の結果の中央値は 5.62 秒・0.89 秒、確定は 5.62 秒・5.54 秒。各組で確定結果の順位が一致した。結果パスの集合は Everything とも一致した。
+
 ### C:\ の測定例
 
 Windows 11 の実機上で、Altove Release の索引メモリ上限を解除し、Everything 1.4.1.1028 の稼働中の索引と比較した。通常時、サイズ・日時の更新中、作成・削除中の各モードで、6 条件を各 24 回測定した。全試行で結果パスの集合が一致し、中央値・p95 ともに全条件で Altove が短かった。
