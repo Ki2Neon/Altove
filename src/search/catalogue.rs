@@ -151,8 +151,11 @@ impl Dirty {
     }
 
     fn contains(&self, path: &Path) -> bool {
+        self.dirs.contains(path) || self.covers_subtree(path)
+    }
+
+    fn covers_subtree(&self, path: &Path) -> bool {
         self.all
-            || self.dirs.contains(path)
             || (!self.subtrees.is_empty()
                 && path
                     .ancestors()
@@ -874,10 +877,11 @@ fn rebuild_scope(
         {
             return Ok(updated);
         }
-        let confirm_notifications = previous.is_none() || dirty.all;
+        #[cfg(not(test))]
+        let confirm_notifications = true;
         #[cfg(test)]
-        let confirm_notifications = confirm_notifications
-            && std::env::var_os("ALTOVE_TEST_REPLAY_VERIFIED_NOTIFICATIONS").is_none();
+        let confirm_notifications =
+            std::env::var_os("ALTOVE_TEST_REPLAY_VERIFIED_NOTIFICATIONS").is_none();
         scan_with_coverage(
             &scope.key,
             previous.as_ref(),
@@ -1514,6 +1518,11 @@ struct ScanCoverage<'a> {
     verified: HashMap<PathBuf, u64>,
 }
 
+struct PendingScanNotification {
+    sequence: u64,
+    children: Vec<PathBuf>,
+}
+
 fn scan_with_coverage(
     key: &Key,
     previous: Option<&Snapshot>,
@@ -1571,7 +1580,32 @@ fn scan_with_coverage(
             .dirty
             .as_ref()
             .filter(|dirty| !dirty.all && !dirty.notifications.is_empty())
-            .map(|dirty| dirty.notifications.clone())
+            .map(|pending| {
+                let mut notifications: HashMap<_, _> = pending
+                    .notifications
+                    .iter()
+                    .map(|(path, &sequence)| {
+                        (
+                            path.clone(),
+                            PendingScanNotification {
+                                sequence,
+                                children: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect();
+                if previous.is_some() && !dirty.all {
+                    for child in &pending.subtrees {
+                        if let Some(notification) = child
+                            .parent()
+                            .and_then(|parent| notifications.get_mut(parent))
+                        {
+                            notification.children.push(child.clone());
+                        }
+                    }
+                }
+                notifications
+            })
     });
     for (path, entries, error, sequence) in folders.into_iter().flatten() {
         if let Some(error) = error {
@@ -1580,7 +1614,18 @@ fn scan_with_coverage(
             && pending
                 .as_ref()
                 .and_then(|pending| pending.get(&path))
-                .is_some_and(|notified| *notified <= sequence)
+                .is_some_and(|notification| {
+                    notification.sequence <= sequence
+                        && (previous.is_none()
+                            || dirty.covers_subtree(&path)
+                            // A partial walk must see each exact child in the new
+                            // parent listing. Windows may report a case or 8.3 alias.
+                            || (!notification.children.is_empty()
+                                && notification.children.iter().all(|child| {
+                                    dirty.covers_subtree(child)
+                                        && entries.iter().any(|entry| entry.path == *child)
+                                })))
+                })
         {
             coverage.verified.insert(path.clone(), sequence);
         }
@@ -1876,12 +1921,16 @@ fn read_dir(
     let mut entries = Vec::new();
     let mut first_error = None;
     let mut memory = 0usize;
+    let cache = cache_dir().filter(|cache| listing_can_contain_cache(path, cache));
     for (index, item) in directory.enumerate() {
         if index.is_multiple_of(256) {
             progress.check()?;
         }
         match item {
-            Ok(entry) if options.is_visible(&entry) && !is_cache_path(&entry.path) => {
+            Ok(entry)
+                if options.is_visible(&entry)
+                    && cache.is_none_or(|cache| !entry.path.starts_with(cache)) =>
+            {
                 memory += entry_memory(&entry);
                 entries.push(entry);
                 if entries.len().is_multiple_of(128) {
@@ -1897,6 +1946,14 @@ fn read_dir(
     }
     progress.record(memory, entries.len() % 128)?;
     Ok((entries, first_error))
+}
+
+fn listing_can_contain_cache(path: &Path, cache: &Path) -> bool {
+    // A listing contains immediate children. Windows verbatim path joins can
+    // also normalize the parent, so keep the per-entry check for those paths.
+    matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim())
+        || cache.parent() == Some(path)
+        || path.starts_with(cache)
 }
 
 fn entry_memory(entry: &Entry) -> usize {
@@ -1946,6 +2003,26 @@ pub(super) fn fixed_drive(_: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_cache_filter_only_checks_the_parent_and_cache_subtree() {
+        let root = Path::new("data");
+        let parent = root.join("Altove");
+        let cache = parent.join("search-cache");
+        assert!(!listing_can_contain_cache(root, &cache));
+        assert!(!listing_can_contain_cache(
+            &parent.join("search-other"),
+            &cache
+        ));
+        assert!(listing_can_contain_cache(&parent, &cache));
+        assert!(listing_can_contain_cache(&cache, &cache));
+        assert!(listing_can_contain_cache(&cache.join("buffers"), &cache));
+        #[cfg(windows)]
+        assert!(listing_can_contain_cache(
+            Path::new(r"\\?\C:\other"),
+            &cache
+        ));
+    }
 
     fn unbounded() -> usize {
         usize::MAX
@@ -2623,6 +2700,81 @@ mod tests {
         pending.merge(Dirty::all());
         assert_eq!(pending.discard_verified(&coverage.verified), 0);
         assert!(pending.all);
+    }
+
+    #[test]
+    fn incremental_scan_only_settles_notifications_for_fully_walked_children() {
+        let fixture = Fixture::new();
+        let branch = fixture.0.join("branch");
+        let sibling = fixture.0.join("sibling");
+        fs::create_dir(&branch).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let scope = Scope::new(Key::new(fixture.0.clone(), ListingOptions::default()));
+        let previous = scan(
+            &scope.key,
+            None,
+            &Dirty::all(),
+            &scope.processed,
+            &|| false,
+            &unbounded,
+        )
+        .unwrap();
+        let added = branch.join("new.txt");
+        fs::write(&added, b"new").unwrap();
+        scope.notification_sequence.store(2, Ordering::Release);
+        let walked = Dirty {
+            dirs: HashSet::from([fixture.0.clone()]),
+            subtrees: HashSet::from([branch.clone()]),
+            ..Dirty::default()
+        };
+
+        for extra_child in [None, Some(sibling.clone()), Some(fixture.0.join("SIBLING"))] {
+            let mut walked = Dirty {
+                dirs: walked.dirs.clone(),
+                subtrees: walked.subtrees.clone(),
+                ..Dirty::default()
+            };
+            if let Some(alias) = extra_child.as_ref().filter(|child| **child != sibling) {
+                // The event used a spelling that cannot match the canonical row.
+                walked.subtrees.insert(alias.clone());
+            }
+            let mut pending = Dirty {
+                dirs: HashSet::from([fixture.0.clone(), branch.clone()]),
+                subtrees: HashSet::from([branch.clone(), added.clone()]),
+                ..Dirty::default()
+            };
+            if let Some(child) = &extra_child {
+                pending.subtrees.insert(child.clone());
+            }
+            pending.record_notification(2);
+            scope.state.lock().unwrap().dirty = Some(pending);
+            let mut coverage = ScanCoverage {
+                scope: &scope,
+                verified: HashMap::new(),
+            };
+            let snapshot = scan_with_coverage(
+                &scope.key,
+                Some(&previous),
+                &walked,
+                &scope.processed,
+                &|| false,
+                &unbounded,
+                Some(&mut coverage),
+            )
+            .unwrap();
+            assert!(snapshot.rows.iter().any(|entry| entry.path == added));
+            assert!(Arc::ptr_eq(
+                &snapshot.directories[&sibling],
+                &previous.directories[&sibling],
+            ));
+            let mut pending = scope.state.lock().unwrap().dirty.take().unwrap();
+            assert_eq!(
+                pending.discard_verified(&coverage.verified),
+                if extra_child.is_some() { 1 } else { 2 }
+            );
+            assert_eq!(pending.dirs.contains(&fixture.0), extra_child.is_some());
+            assert!(!pending.dirs.contains(&branch));
+        }
     }
 
     #[test]

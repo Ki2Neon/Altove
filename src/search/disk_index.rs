@@ -607,12 +607,19 @@ fn query(
         name_index::folded(literal)
     };
     let width = literal.len().clamp(1, 3);
-    let grams: Vec<_> = literal.as_bytes().windows(width).map(gram).collect();
     let filter_start = if target == Target::Path {
         FILTER_BYTES
     } else {
         0
     };
+    let mut filter_bits: Vec<_> = literal
+        .as_bytes()
+        .windows(width)
+        .flat_map(|window| bit_positions(gram(window)))
+        .map(|bit| (filter_start + bit / 8, 1_u8 << (bit % 8)))
+        .collect();
+    filter_bits.sort_unstable();
+    filter_bits.dedup();
     let mut visited_blocks = 0;
     for record in filters.range(scope..end.as_slice()).map_err(message)? {
         if stop() {
@@ -624,10 +631,7 @@ fn query(
         if bits.len() != 2 * FILTER_BYTES {
             return Err(invalid());
         }
-        if !grams
-            .iter()
-            .all(|&gram| has_gram(&bits[filter_start..filter_start + FILTER_BYTES], gram))
-        {
+        if !filter_bits.iter().all(|&(byte, bit)| bits[byte] & bit != 0) {
             continue;
         }
         let value = rows
@@ -679,6 +683,7 @@ fn bit_positions(gram: u32) -> [usize; 2] {
     [hash as usize & mask, (hash >> 13) as usize & mask]
 }
 
+#[cfg(test)]
 fn has_gram(bits: &[u8], gram: u32) -> bool {
     bit_positions(gram)
         .into_iter()

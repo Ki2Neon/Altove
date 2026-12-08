@@ -7,8 +7,8 @@ use std::{
 };
 
 use super::{
-    Entry, Event, ListingOptions, MATCHER, MatchPlan, Outcome, Request, RowOrder, Source, Target,
-    Top, catalogue, completion, disk_index, entry_text, name_index, open_tree_directory,
+    Entry, Event, ListingOptions, MATCHER, MatchPlan, Outcome, Rank, Request, RowOrder, Source,
+    Target, Top, catalogue, completion, disk_index, entry_text, name_index, open_tree_directory,
     path_query, tree_folder, visible_tree_entry,
 };
 
@@ -19,6 +19,60 @@ struct Job {
     request: Request,
     output: flume::Sender<Event>,
     live_pending: Arc<Mutex<bool>>,
+    disk_revision: u64,
+}
+
+impl Job {
+    fn active(&self) -> bool {
+        !self.request.cancelled.load(Ordering::Relaxed)
+            && self.disk_revision == disk_index::revision()
+            && disk_index::enabled()
+    }
+
+    fn publish(&self, entries: Vec<Entry>) -> bool {
+        let live_pending = self.live_pending.lock().unwrap();
+        *live_pending
+            && self.active()
+            && self
+                .output
+                .try_send(Event::DiskBatch(completion(
+                    &self.request,
+                    Outcome {
+                        entries,
+                        ..Outcome::default()
+                    },
+                )))
+                .is_ok()
+    }
+}
+
+struct PreviewBatch<'a> {
+    job: &'a Job,
+    top: Top<Entry>,
+    first_published: bool,
+}
+
+impl<'a> PreviewBatch<'a> {
+    fn new(job: &'a Job) -> Self {
+        Self {
+            job,
+            top: Top::new(),
+            first_published: false,
+        }
+    }
+
+    fn insert(&mut self, rank: Rank, entry: Entry) {
+        if !self.first_published {
+            self.first_published = self.job.publish(vec![entry.clone()]);
+        }
+        self.top.insert(rank, entry);
+    }
+
+    fn finish(self) {
+        if !self.top.is_empty() && (!self.first_published || self.top.len() > 1) {
+            self.job.publish(self.top.finish().collect());
+        }
+    }
 }
 
 type Jobs = (flume::Sender<Job>, flume::Receiver<Job>);
@@ -67,6 +121,7 @@ pub(super) fn schedule(request: &Request, output: &flume::Sender<Event>) -> Opti
         request: request.clone(),
         output: output.clone(),
         live_pending: pending.clone(),
+        disk_revision: disk_index::revision(),
     };
     match sender.try_send(job) {
         Ok(()) => {}
@@ -84,8 +139,7 @@ fn render_candidate_batch(job: Job) {
     let Source::Tree { root, options } = &request.source else {
         return;
     };
-    let still_pending =
-        || !request.cancelled.load(Ordering::Relaxed) && *job.live_pending.lock().unwrap();
+    let still_pending = || job.active() && *job.live_pending.lock().unwrap();
     if !still_pending() || !catalogue::fixed_drive(root) {
         return;
     }
@@ -107,10 +161,10 @@ fn render_candidate_batch(job: Job) {
     };
     let deadline = Instant::now() + PREVIEW_TIME;
     let stop = || Instant::now() >= deadline || !still_pending();
-    let entries = MATCHER.with_borrow_mut(|matcher| {
+    let mut batch = PreviewBatch::new(&job);
+    MATCHER.with_borrow_mut(|matcher| {
         let mut mode = plan.matcher(matcher);
         let mut seen = HashSet::new();
-        let mut top = Top::new();
         let mut checked = 0;
         for prefix in [literal.as_str(), ""] {
             let visit = |relative: PathBuf| {
@@ -134,7 +188,7 @@ fn render_candidate_batch(job: Job) {
                             false,
                         )
                     {
-                        top.insert(rank, entry);
+                        batch.insert(rank, entry);
                     }
                 }
                 !stop() && checked < MAX_LIVE_CHECKS
@@ -142,7 +196,7 @@ fn render_candidate_batch(job: Job) {
             let found_scope =
                 disk_index::candidates(root, *options, request.spec.target, prefix, stop, visit);
             if !matches!(found_scope, Ok(true))
-                || !top.is_empty()
+                || !batch.top.is_empty()
                 || stop()
                 || prefix.is_empty()
                 || request.options.regex
@@ -151,21 +205,8 @@ fn render_candidate_batch(job: Job) {
                 break;
             }
         }
-        top.finish().collect::<Vec<_>>()
     });
-    if entries.is_empty() {
-        return;
-    }
-    let live_pending = job.live_pending.lock().unwrap();
-    if *live_pending && !request.cancelled.load(Ordering::Relaxed) {
-        let _ = job.output.try_send(Event::DiskBatch(completion(
-            request,
-            Outcome {
-                entries,
-                ..Outcome::default()
-            },
-        )));
-    }
+    batch.finish();
 }
 
 fn verify(
@@ -312,6 +353,66 @@ mod tests {
             )
         }
         .unwrap();
+    }
+
+    #[test]
+    fn preview_delivers_first_row_before_finishing_ranked_batch() {
+        use super::super::{EntryKind, Options, RequestKey, Spec};
+        use std::sync::atomic::AtomicBool;
+
+        let (output, events) = flume::bounded(2);
+        let job = Job {
+            request: Request {
+                key: RequestKey {
+                    view: 11,
+                    generation: 12,
+                },
+                query_generation: 13,
+                query: "hit".into(),
+                options: Options::default(),
+                spec: Spec::default(),
+                listing_root: None,
+                source: Source::Listing(Arc::from([])),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            output,
+            live_pending: Arc::new(Mutex::new(true)),
+            disk_revision: disk_index::revision(),
+        };
+        let entry = |name: &str| Entry::new(name.into(), name.into(), EntryKind::File);
+        let rank = |tier, index| Rank {
+            tier,
+            score: 0,
+            index: std::cmp::Reverse(RowOrder::base(index)),
+        };
+        let mut batch = PreviewBatch::new(&job);
+        batch.insert(rank(2, 0), entry("first-hit"));
+        let Event::DiskBatch(first) = events.try_recv().unwrap() else {
+            panic!("missing first preview");
+        };
+        assert_eq!(first.key, job.request.key);
+        assert_eq!(first.query_generation, job.request.query_generation);
+        assert_eq!(first.entries.as_ref(), &[entry("first-hit")]);
+
+        batch.insert(rank(3, 1), entry("hit"));
+        batch.finish();
+        let Event::DiskBatch(updated) = events.try_recv().unwrap() else {
+            panic!("missing ranked preview");
+        };
+        assert_eq!(
+            updated.entries.as_ref(),
+            &[entry("hit"), entry("first-hit")]
+        );
+
+        let mut batch = PreviewBatch::new(&job);
+        batch.insert(rank(3, 0), entry("hit"));
+        batch.finish();
+        assert!(matches!(events.try_recv(), Ok(Event::DiskBatch(_))));
+        assert!(events.is_empty());
+
+        Pending(job.live_pending.clone()).stop();
+        assert!(!job.publish(vec![entry("hit")]));
+        assert!(events.is_empty());
     }
 
     #[test]

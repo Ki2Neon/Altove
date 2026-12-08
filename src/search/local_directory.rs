@@ -56,7 +56,7 @@ fn invalid_directory() -> io::Error {
 mod windows_directory {
     use std::{
         cell::RefCell,
-        ffi::OsString,
+        ffi::{OsStr, OsString},
         fs::{File, OpenOptions},
         io,
         mem::{align_of, offset_of, size_of, size_of_val},
@@ -173,7 +173,7 @@ mod windows_directory {
     }
 
     pub(super) struct NativeDirectory {
-        root: PathBuf,
+        root: ChildPaths,
         file: Option<File>,
         buffer: BatchBuffer,
         next: Option<usize>,
@@ -205,7 +205,7 @@ mod windows_directory {
             }
 
             let mut directory = Self {
-                root: path.to_path_buf(),
+                root: ChildPaths::new(path),
                 file: Some(file),
                 buffer: BatchBuffer::new(buffer_size),
                 next: None,
@@ -286,6 +286,41 @@ mod windows_directory {
         }
     }
 
+    enum ChildPaths {
+        Prefix(OsString),
+        Verbatim(PathBuf),
+    }
+
+    impl ChildPaths {
+        fn new(root: &Path) -> Self {
+            use std::path::Component;
+
+            if matches!(root.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim())
+            {
+                // Preserve the standard library's verbatim path normalization.
+                return Self::Verbatim(root.to_path_buf());
+            }
+            let mut prefix = PathBuf::with_capacity(root.as_os_str().len() + 1);
+            prefix.as_mut_os_string().push(root.as_os_str());
+            // Resolve the separator once, including the drive-relative `C:` case.
+            prefix.push("");
+            Self::Prefix(prefix.into_os_string())
+        }
+
+        fn join(&self, name: &OsStr) -> PathBuf {
+            match self {
+                Self::Prefix(prefix) => {
+                    // The native record has already validated a single relative name.
+                    let mut path = OsString::with_capacity(prefix.len() + name.len());
+                    path.push(prefix);
+                    path.push(name);
+                    path.into()
+                }
+                Self::Verbatim(root) => root.join(name),
+            }
+        }
+    }
+
     struct Record<'a> {
         next: Option<usize>,
         name: &'a [u16],
@@ -340,7 +375,7 @@ mod windows_directory {
             })
         }
 
-        fn entry(self, root: &Path) -> io::Result<Entry> {
+        fn entry(self, root: &ChildPaths) -> io::Result<Entry> {
             if self
                 .name
                 .iter()
@@ -438,17 +473,33 @@ mod windows_directory {
             let tag = offset_of!(FILE_FULL_DIR_INFO, EaSize);
             write_u32(bytes, attrs, REPARSE_POINT);
             write_u32(bytes, tag, 0xa000_000c);
-            let root = Path::new(r"C:\");
-            let entry = || Record::parse(bytes, 0).unwrap().entry(root).unwrap();
+            let root = ChildPaths::new(Path::new(r"C:\"));
+            let entry = || Record::parse(bytes, 0).unwrap().entry(&root).unwrap();
             assert_eq!(entry().name, OsString::from_wide(&[0xd800]));
+            for root in [
+                "",
+                "C:",
+                r"C:\",
+                r"C:\ディレクトリ",
+                r"C:/folder/",
+                r"\\server\share",
+                r"\\?\C:\root\folder\..",
+            ] {
+                let root = Path::new(root);
+                let entry = Record::parse(bytes, 0)
+                    .unwrap()
+                    .entry(&ChildPaths::new(root))
+                    .unwrap();
+                assert_eq!(entry.path.as_os_str(), root.join(entry.name).as_os_str());
+            }
             assert_eq!(entry().kind, EntryKind::Other);
             write_u32(bytes, attrs, REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY.0);
-            let folder = Record::parse(bytes, 0).unwrap().entry(root).unwrap();
+            let folder = Record::parse(bytes, 0).unwrap().entry(&root).unwrap();
             assert_eq!(folder.kind, EntryKind::Directory);
             assert!(folder.metadata.is_reparse_point());
             write_u32(bytes, attrs, REPARSE_POINT);
             write_u32(bytes, tag, 0x8000_0013);
-            let file = Record::parse(bytes, 0).unwrap().entry(root).unwrap();
+            let file = Record::parse(bytes, 0).unwrap().entry(&root).unwrap();
             assert_eq!(file.kind, EntryKind::File);
         }
 
