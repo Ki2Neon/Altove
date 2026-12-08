@@ -21,6 +21,9 @@ use super::{Filter, IndexMemoryLimits, Target, entry_text, index_memory_limits};
 use crate::browser::{Entry, EntryKind};
 
 const PARALLEL_BUILD_ROWS: usize = 16_384;
+const BASE_BUILD_SHARDS: usize = 4;
+const ROWS_PER_BUILD_SHARD: usize = 65_536;
+const BYTES_PER_BUILD_SHARD: usize = 12 * 1024 * 1024;
 const BUDGET_CHECK_ROWS: usize = 4_096;
 const BUDGET_CHECK_WORK: usize = 512 * 1024;
 const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
@@ -29,8 +32,13 @@ const UNICODE_BUCKETS: usize = 256;
 const CHARACTER_SLOTS: usize = ASCII_CHARACTERS + UNICODE_BUCKETS;
 
 static BUILD_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
-    let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
-    let workers = cores.saturating_sub(2).min(4);
+    let workers = thread::available_parallelism().map_or(1, |cores| cores.get());
+    #[cfg(test)]
+    let workers = std::env::var("ALTOVE_TEST_NAME_INDEX_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&count| (1..=workers).contains(&count))
+        .unwrap_or(workers);
     if workers < 2 {
         return None;
     }
@@ -504,29 +512,44 @@ impl Index {
         let Some(pool) = pool else {
             return Self::build_chunk(&scope.entries, 0, root, budget);
         };
-        let chunk_rows = scope.entries.len().div_ceil(pool.current_num_threads());
-        let indexes: Vec<_> = pool.install(|| {
-            scope
+        let shards = build_shards(
+            scope.entries.len(),
+            pool.current_num_threads(),
+            budget.limits.candidate_build,
+        );
+        let chunk_rows = scope.entries.len().div_ceil(shards);
+        pool.install(|| {
+            let mut indexes: Vec<_> = scope
                 .entries
                 .par_chunks(chunk_rows)
                 .enumerate()
                 .map(|(chunk, entries)| {
                     Self::build_chunk(entries, chunk * chunk_rows, root, budget)
                 })
-                .collect()
-        });
-        // The shards hold consecutive row ranges. Merge in that order to
-        // preserve the listing order for ties, including exact duplicate names.
-        let mut indexes = indexes.into_iter();
-        let mut index = indexes.next()??;
-        for shard in indexes {
-            let shard = shard?;
-            let previous = index.bytes + shard.bytes;
-            index.merge(shard);
-            index.bytes = index.estimated_bytes();
-            budget.account(previous, index.bytes)?;
-        }
-        Some(index)
+                .collect();
+            while indexes.len() > 1 {
+                if indexes.iter().any(Option::is_none) {
+                    return None;
+                }
+                // Every pair holds consecutive ranges. The earlier range
+                // stays first at each level, including exact-name duplicates.
+                indexes = indexes
+                    .par_chunks_mut(2)
+                    .map(|pair| {
+                        let mut left = pair[0].take()?;
+                        if let Some(right) = pair.get_mut(1) {
+                            let right = right.take()?;
+                            let previous = left.bytes.checked_add(right.bytes)?;
+                            left.merge(right);
+                            left.bytes = left.estimated_bytes();
+                            budget.account(previous, left.bytes)?;
+                        }
+                        Some(left)
+                    })
+                    .collect();
+            }
+            indexes.pop().flatten()
+        })
     }
 
     fn build_chunk(
@@ -628,13 +651,17 @@ impl Index {
     fn merge(&mut self, other: Self) {
         self.exact.extend(other.exact);
         self.exact_payload_bytes += other.exact_payload_bytes;
-        merge_postings(&mut self.grams, other.grams);
-        merge_postings(&mut self.extensions, other.extensions);
-        merge_postings(&mut self.attrs, other.attrs);
-        for (base, added) in self.kinds.iter_mut().zip(other.kinds) {
-            *base |= added;
-        }
-        self.characters.merge(other.characters);
+        rayon::join(
+            || merge_postings(&mut self.grams, other.grams),
+            || {
+                merge_postings(&mut self.extensions, other.extensions);
+                merge_postings(&mut self.attrs, other.attrs);
+                for (base, added) in self.kinds.iter_mut().zip(other.kinds) {
+                    *base |= added;
+                }
+                self.characters.merge(other.characters);
+            },
+        );
     }
 
     pub(super) fn exact<'a>(&'a self, query: &'a str) -> impl Iterator<Item = u32> + 'a {
@@ -727,6 +754,14 @@ impl Index {
         }
         intersect(postings, cancelled)
     }
+}
+
+fn build_shards(rows: usize, workers: usize, budget: usize) -> usize {
+    // Each shard needs its own mutable tables until the merge. More workers
+    // pay off for large scopes when the configured build budget has room.
+    workers
+        .min(rows.div_ceil(ROWS_PER_BUILD_SHARD).max(BASE_BUILD_SHARDS))
+        .min((budget / BYTES_PER_BUILD_SHARD).max(BASE_BUILD_SHARDS))
 }
 
 fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
@@ -931,6 +966,17 @@ mod tests {
         assert_eq!(budget.account(0, usize::MAX - 1), Some(()));
         assert_eq!(budget.account(0, 1), Some(()));
         assert_eq!(budget.account(0, 1), None);
+    }
+
+    #[test]
+    fn candidate_build_uses_available_workers_for_large_scopes_with_room() {
+        let drive_rows = 3_200_000;
+        let mib = 1024 * 1024;
+        assert_eq!(build_shards(drive_rows, 16, usize::MAX), 16);
+        assert_eq!(build_shards(drive_rows, 16, 48 * mib), 4);
+        assert_eq!(build_shards(drive_rows, 16, 60 * mib), 5);
+        assert_eq!(build_shards(drive_rows, 2, usize::MAX), 2);
+        assert_eq!(build_shards(200_000, 16, usize::MAX), 4);
     }
 
     #[test]

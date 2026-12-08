@@ -1,7 +1,7 @@
 //! Shared, losslessly persisted directory snapshots for nested searches.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs, io,
     ops::Range,
     path::{Path, PathBuf},
@@ -1309,6 +1309,9 @@ fn scan(
     should_stop: &(dyn Fn() -> bool + Sync),
     limit: &(dyn Fn() -> usize + Sync),
 ) -> Result<Snapshot, ScanAbort> {
+    #[cfg(test)]
+    let mut timing = std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX")
+        .map(|_| super::benchmark::PhaseTiming::start());
     processed.store(0, Ordering::Relaxed);
     let progress = ScanProgress {
         memory: AtomicUsize::new(0),
@@ -1316,11 +1319,6 @@ fn scan(
         should_stop,
         limit,
     };
-    let mut opened = Directories::new();
-    let mut pending = VecDeque::from([key.root.clone()]);
-    let mut failures = 0;
-    let mut first_error = None;
-    let mut incomplete = HashSet::new();
     // Fold live overrides into the new base through normal directory enumeration.
     let mut overlay_parents = HashSet::new();
     if let Some(previous) = previous.filter(|_| !dirty.all) {
@@ -1328,7 +1326,7 @@ fn scan(
         overlay_parents.extend(previous.folder_deltas.keys().map(PathBuf::as_path));
     }
     let open_dir = |path: PathBuf| {
-        progress.check()?;
+        progress.record(directory_range_memory(&path), 0)?;
         if let Some(entries) = previous
             .filter(|_| !dirty.contains(&path) && !overlay_parents.contains(path.as_path()))
             .and_then(|snapshot| snapshot.directories.get(&path))
@@ -1339,38 +1337,28 @@ fn scan(
         let (entries, error) = read_dir(&path, key.options(), &progress)?;
         Ok((path, entries.into(), error))
     };
-    const DIRECTORY_WAVE: usize = 64;
-    while !pending.is_empty() {
-        let wave: Vec<_> = pending.drain(..pending.len().min(DIRECTORY_WAVE)).collect();
-        let folders: Result<Vec<_>, ScanAbort> = if wave.len() >= 4
-            && let Some(pool) = directory_pool()
-        {
-            pool.install(|| wave.into_par_iter().map(open_dir).collect())
-        } else {
-            wave.into_iter().map(open_dir).collect()
-        };
-        for (path, entries, error) in folders? {
-            if let Some(error) = error {
-                failures += 1;
-                first_error.get_or_insert(error);
-                incomplete.insert(path.clone());
-            }
-            pending.extend(
-                entries
-                    .iter()
-                    .filter(|entry| can_descend(entry))
-                    .map(|entry| entry.path.clone()),
-            );
-            opened.insert(path, entries);
+    let folders = open_directories(key.root.clone(), directory_pool(), &open_dir)?;
+    #[cfg(test)]
+    if let Some(timing) = &mut timing {
+        timing.report("catalogue directory enumeration");
+        let active = folders.iter().filter(|worker| !worker.is_empty()).count();
+        eprintln!("catalogue directory workers: {active}/{}", folders.len());
+    }
+    let mut opened = Directories::with_capacity(folders.iter().map(Vec::len).sum());
+    let mut incomplete = HashMap::new();
+    for (path, entries, error) in folders.into_iter().flatten() {
+        if let Some(error) = error {
+            incomplete.insert(path.clone(), error);
         }
+        opened.insert(path, entries);
     }
     // Retain depth-first row order independently of directory I/O completion order.
     let mut ordered = Vec::with_capacity(processed.load(Ordering::Relaxed));
     let mut ranges = HashMap::with_capacity(opened.len());
+    let mut first_error = incomplete.get(&key.root);
     let mut stack = vec![(&key.root, opened[&key.root].iter(), 0)];
     while let Some((path, folder, start)) = stack.last_mut() {
         let Some(entry) = folder.next() else {
-            progress.record(directory_range_memory(path), 0)?;
             ranges.insert((*path).clone(), *start..ordered.len());
             stack.pop();
             continue;
@@ -1382,8 +1370,15 @@ fn scan(
         if can_descend(entry)
             && let Some(child) = opened.get(&entry.path)
         {
+            if first_error.is_none() {
+                first_error = incomplete.get(&entry.path);
+            }
             stack.push((&entry.path, child.iter(), ordered.len()));
         }
+    }
+    #[cfg(test)]
+    if let Some(timing) = &mut timing {
+        timing.report("catalogue depth-first ordering");
     }
     let rows: Vec<_> = if ordered.len() >= super::PARALLEL_THRESHOLD
         && let Some(pool) = directory_pool()
@@ -1398,9 +1393,19 @@ fn scan(
     } else {
         ordered.into_iter().cloned().collect()
     };
+    #[cfg(test)]
+    if let Some(timing) = &mut timing {
+        timing.report("catalogue row cloning");
+    }
     progress.check()?;
-    for path in incomplete {
-        opened.remove(&path);
+    let warning = first_error.map(|error| {
+        format!(
+            "{} 件の範囲を検索できませんでした: {error}",
+            incomplete.len()
+        )
+    });
+    for path in incomplete.keys() {
+        opened.remove(path);
     }
     Ok(Snapshot {
         directories: Arc::new(opened),
@@ -1411,10 +1416,86 @@ fn scan(
         folder_deltas: Arc::default(),
         delta: Arc::default(),
         delta_memory: 0,
-        warning: first_error
-            .map(|error| format!("{failures} 件の範囲を検索できませんでした: {error}")),
+        warning,
         memory: progress.memory.into_inner(),
     })
+}
+
+type OpenedDirectory = (PathBuf, Arc<[Entry]>, Option<io::Error>);
+
+fn open_directories(
+    root: PathBuf,
+    pool: Option<&rayon::ThreadPool>,
+    open: &(impl Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync),
+) -> Result<Vec<Vec<OpenedDirectory>>, ScanAbort> {
+    let Some(pool) = pool else {
+        let mut folders = Vec::new();
+        let mut pending = vec![root];
+        while let Some(path) = pending.pop() {
+            let folder = open(path)?;
+            pending.extend(child_paths(&folder.1));
+            folders.push(folder);
+        }
+        return Ok(vec![folders]);
+    };
+    let walk = DirectoryWalk {
+        open,
+        completed: (0..pool.current_num_threads())
+            .map(|_| Mutex::default())
+            .collect(),
+        stopped: AtomicBool::new(false),
+        failure: Mutex::new(None),
+    };
+    pool.scope(|scope| walk.visit(root, scope));
+    if let Some(error) = walk.failure.into_inner().unwrap() {
+        return Err(error);
+    }
+    Ok(walk
+        .completed
+        .into_iter()
+        .map(|rows| rows.into_inner().unwrap())
+        .collect())
+}
+
+struct DirectoryWalk<'a, F> {
+    open: &'a F,
+    completed: Vec<Mutex<Vec<OpenedDirectory>>>,
+    stopped: AtomicBool,
+    failure: Mutex<Option<ScanAbort>>,
+}
+
+impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<'_, F> {
+    fn visit<'scope>(&'scope self, mut path: PathBuf, scope: &rayon::Scope<'scope>) {
+        let worker = rayon::current_thread_index().expect("directory pool worker");
+        while !self.stopped.load(Ordering::Relaxed) {
+            let folder = match (self.open)(path) {
+                Ok(folder) => folder,
+                Err(error) => {
+                    self.failure.lock().unwrap().get_or_insert(error);
+                    self.stopped.store(true, Ordering::Relaxed);
+                    return;
+                }
+            };
+            let mut children = child_paths(&folder.1);
+            let next = children.next();
+            for child in children {
+                if self.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                scope.spawn(move |scope| self.visit(child, scope));
+            }
+            self.completed[worker].lock().unwrap().push(folder);
+            let Some(next) = next else { return };
+            path = next;
+        }
+    }
+}
+
+fn child_paths(entries: &[Entry]) -> impl Iterator<Item = PathBuf> + '_ {
+    entries
+        .iter()
+        .filter(|entry| can_descend(entry))
+        .map(|entry| entry.path.clone())
 }
 
 fn directory_range_memory(path: &Path) -> usize {
@@ -1425,11 +1506,10 @@ fn can_descend(entry: &Entry) -> bool {
     entry.kind == EntryKind::Directory && !entry.metadata.is_reparse_point()
 }
 
-fn directory_pool() -> Option<&'static rayon::ThreadPool> {
+pub(super) fn directory_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let cores = thread::available_parallelism().ok()?.get();
-        let workers = cores.saturating_sub(2).clamp(1, 16);
+        let workers = thread::available_parallelism().ok()?.get();
         #[cfg(test)]
         let workers = std::env::var("ALTOVE_TEST_CATALOGUE_THREADS")
             .ok()
@@ -1502,7 +1582,10 @@ fn read_dir(
     let mut entries = Vec::new();
     let mut first_error = None;
     let mut memory = 0usize;
-    for item in directory {
+    for (index, item) in directory.enumerate() {
+        if index.is_multiple_of(256) {
+            progress.check()?;
+        }
         match item.and_then(|item| Entry::from_dir_entry(&item)) {
             Ok(entry) if options.is_visible(&entry) && !is_cache_path(&entry.path) => {
                 memory += entry_memory(&entry);
@@ -1552,7 +1635,7 @@ fn is_reparse(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn fixed_drive(path: &Path) -> bool {
+pub(super) fn fixed_drive(path: &Path) -> bool {
     use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
     browser::drive_letter(path).is_some_and(|letter| {
         let base = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
@@ -1562,7 +1645,7 @@ fn fixed_drive(path: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn fixed_drive(_: &Path) -> bool {
+pub(super) fn fixed_drive(_: &Path) -> bool {
     false
 }
 
@@ -2395,6 +2478,35 @@ mod tests {
         );
         assert_eq!(processed.load(Ordering::Relaxed), 48);
         assert_eq!(snapshot.directories.len(), 33);
+    }
+
+    #[test]
+    fn parallel_catalogue_opens_descendants_without_waiting_for_a_slow_sibling() {
+        let fixture = Fixture::new();
+        let leaf = fixture.0.join("branch").join("leaf");
+        let slow = fixture.0.join("slow");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::create_dir(&slow).unwrap();
+        let (finished, descendant) = flume::bounded(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let folders = open_directories(fixture.0.clone(), Some(&pool), &|path| {
+            if path == slow {
+                descendant.recv_timeout(Duration::from_secs(5)).unwrap();
+            } else if path == leaf {
+                finished.send(()).unwrap();
+            }
+            let mut entries = fs::read_dir(&path)
+                .unwrap()
+                .map(|entry| Entry::from_dir_entry(&entry.unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+            Ok((path, entries.into(), None))
+        })
+        .unwrap();
+        assert_eq!(folders.iter().map(Vec::len).sum::<usize>(), 4);
     }
 
     #[test]

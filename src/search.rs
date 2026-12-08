@@ -118,8 +118,7 @@ const LOCAL_READS: usize = 4;
 const CONTENT_BATCH: usize = 32;
 
 static SEARCH_CPU: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
-    let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
-    let workers = cores.saturating_sub(2).max(1);
+    let workers = thread::available_parallelism().map_or(1, |cores| cores.get());
     #[cfg(feature = "ui-test-visuals")]
     let workers = std::env::var("ALTOVE_TEST_SEARCH_THREADS")
         .ok()
@@ -667,7 +666,7 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
         && let Prepared::Name(plan) = &prepared
         && let Some(path) = path_query::AnchoredPath::parse(&query, !request.options.match_case)
     {
-        let result = rank_tree(request, plan, Some(&path), report)?;
+        let result = rank_tree(request, plan, Some(&path), false, report)?;
         return (!request.cancelled.load(Ordering::Relaxed)).then_some(result);
     }
     let input = match &request.source {
@@ -694,7 +693,7 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
         (prepared, Some(cached)) => {
             search_cached(request, prepared, &query, cached, remote, report)?
         }
-        (Prepared::Name(plan), None) => rank_tree(request, &plan, None, report)?,
+        (Prepared::Name(plan), None) => rank_tree(request, &plan, None, !remote, report)?,
         (Prepared::Content(query), None) => {
             let mut search = ContentSearch::new(request, *query, remote);
             search.tree(report)?
@@ -797,18 +796,7 @@ fn walk_tree(
     path: Option<&path_query::AnchoredPath>,
     mut visit: impl FnMut(usize, Entry),
 ) -> Option<Option<String>> {
-    let open_root = || {
-        let metadata = fs::symlink_metadata(root)?;
-        #[cfg(windows)]
-        let is_reparse_point = metadata.file_attributes() & REPARSE_POINT != 0;
-        #[cfg(not(windows))]
-        let is_reparse_point = metadata.is_symlink();
-        if is_reparse_point {
-            return Err(io::Error::other("再解析ポイントは再帰検索の対象外です"));
-        }
-        fs::read_dir(root)
-    };
-    let first = match open_root() {
+    let first = match open_tree_directory(root) {
         Ok(directory) => directory,
         Err(error) => return Some(Some(format!("{}: {error}", root.display()))),
     };
@@ -846,15 +834,10 @@ fn walk_tree(
                 continue;
             }
         };
-        if !options.is_visible(&entry)
-            || (entry.kind == EntryKind::Directory && catalogue::is_cache_path(&entry.path))
-        {
+        if !visible_tree_entry(&entry, options) {
             continue;
         }
-        if path.is_none_or(|path| path.descend(depth))
-            && entry.kind == EntryKind::Directory
-            && !entry.metadata.is_reparse_point()
-        {
+        if path.is_none_or(|path| path.descend(depth)) && tree_folder(&entry) {
             match fs::read_dir(&entry.path) {
                 Ok(directory) => directories.push(directory),
                 Err(error) => record_error(&mut failures, &mut first_error, error),
@@ -870,6 +853,180 @@ fn walk_tree(
     Some(warning)
 }
 
+fn open_tree_directory(path: &Path) -> io::Result<fs::ReadDir> {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    let is_reparse_point = metadata.file_attributes() & REPARSE_POINT != 0;
+    #[cfg(not(windows))]
+    let is_reparse_point = metadata.is_symlink();
+    if is_reparse_point {
+        return Err(io::Error::other("再解析ポイントは再帰検索の対象外です"));
+    }
+    fs::read_dir(path)
+}
+
+fn visible_tree_entry(entry: &Entry, options: ListingOptions) -> bool {
+    options.is_visible(entry)
+        && !(entry.kind == EntryKind::Directory && catalogue::is_cache_path(&entry.path))
+}
+
+fn tree_folder(entry: &Entry) -> bool {
+    entry.kind == EntryKind::Directory && !entry.metadata.is_reparse_point()
+}
+
+const LOCAL_DIRECTORY_PAGE: usize = 128;
+
+struct LocalDirectory {
+    stream: Option<fs::ReadDir>,
+    entries: VecDeque<io::Result<Entry>>,
+    scheduled: bool,
+}
+
+impl LocalDirectory {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            stream: Some(open_tree_directory(path)?),
+            entries: VecDeque::new(),
+            scheduled: false,
+        })
+    }
+
+    fn fill(&mut self, options: ListingOptions, cancelled: &AtomicBool, count: usize) {
+        self.scheduled = false;
+        for _ in 0..count {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            match self.stream.as_mut().and_then(Iterator::next) {
+                Some(Ok(item)) => match Entry::from_dir_entry(&item) {
+                    Ok(entry) if visible_tree_entry(&entry, options) => {
+                        self.entries.push_back(Ok(entry))
+                    }
+                    Ok(_) => {}
+                    Err(error) => self.entries.push_back(Err(error)),
+                },
+                Some(Err(error)) => {
+                    self.entries.push_back(Err(error));
+                    self.stream = None;
+                    break;
+                }
+                None => {
+                    self.stream = None;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn walk_local_tree(
+    root: &Path,
+    options: ListingOptions,
+    cancelled: &AtomicBool,
+    pool: &rayon::ThreadPool,
+    mut visit: impl FnMut(usize, Entry),
+) -> Option<Option<String>> {
+    let first = match LocalDirectory::open(root) {
+        Ok(directory) => directory,
+        Err(error) => return Some(Some(format!("{}: {error}", root.display()))),
+    };
+    let slots = pool.current_num_threads().saturating_mul(2);
+    let mut stack = vec![first];
+    let mut prefetched = HashMap::new();
+    let mut order = 0;
+    let mut failures = 0;
+    let mut first_error = None;
+
+    while !stack.is_empty() {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Each live page owns at most LOCAL_DIRECTORY_PAGE entries. Keep the
+        // combined read-ahead bounded even if the tree has many nested branches.
+        let last = stack.last().unwrap();
+        let empty = last.entries.is_empty();
+        let available = if empty || !last.scheduled {
+            let buffered = stack
+                .iter()
+                .filter(|folder| !folder.entries.is_empty())
+                .count();
+            slots.saturating_sub(prefetched.len() + buffered + usize::from(empty))
+        } else {
+            0
+        };
+        let folder = stack.last_mut().unwrap();
+        if folder.entries.is_empty() {
+            if folder.stream.is_none() {
+                stack.pop();
+                continue;
+            }
+            let count = if available == 0 {
+                1
+            } else {
+                LOCAL_DIRECTORY_PAGE
+            };
+            folder.fill(options, cancelled, count);
+            if folder.entries.is_empty() {
+                continue;
+            }
+        }
+        if !folder.scheduled {
+            // The current page takes a slot. Keep later sibling pages bounded
+            // while the coordinator visits children in filesystem order.
+            let count = available.min(pool.current_num_threads());
+            let paths: Vec<_> = folder
+                .entries
+                .iter()
+                .filter_map(|entry| entry.as_ref().ok())
+                .filter(|entry| tree_folder(entry) && !prefetched.contains_key(&entry.path))
+                .map(|entry| entry.path.clone())
+                .take(count)
+                .collect();
+            if paths.len() >= 2 {
+                let pages: Vec<_> = pool.install(|| {
+                    paths
+                        .into_par_iter()
+                        .map(|path| {
+                            let page = LocalDirectory::open(&path).map(|mut directory| {
+                                directory.fill(options, cancelled, LOCAL_DIRECTORY_PAGE);
+                                directory
+                            });
+                            (path, page)
+                        })
+                        .collect()
+                });
+                prefetched.extend(pages);
+            }
+            folder.scheduled = true;
+        }
+        let result = folder.entries.pop_front().unwrap();
+        if folder.entries.is_empty() {
+            folder.entries = VecDeque::new();
+        }
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(error) => {
+                record_error(&mut failures, &mut first_error, error);
+                continue;
+            }
+        };
+        if tree_folder(&entry) {
+            let child = prefetched
+                .remove(&entry.path)
+                .unwrap_or_else(|| LocalDirectory::open(&entry.path));
+            match child {
+                Ok(directory) => stack.push(directory),
+                Err(error) => record_error(&mut failures, &mut first_error, error),
+            }
+        }
+        visit(order, entry);
+        order += 1;
+    }
+    let warning =
+        first_error.map(|error| format!("{failures} 件の項目を検索できませんでした: {error}"));
+    Some(warning)
+}
+
 fn record_error(failures: &mut usize, first_error: &mut Option<io::Error>, error: io::Error) {
     *failures += 1;
     first_error.get_or_insert(error);
@@ -879,6 +1036,7 @@ fn rank_tree(
     request: &Request,
     plan: &MatchPlan,
     path: Option<&path_query::AnchoredPath>,
+    local: bool,
     report: &mut Reporter<'_>,
 ) -> Option<Outcome> {
     let Source::Tree { root, options } = &request.source else {
@@ -907,7 +1065,17 @@ fn rank_tree(
         }
         Some(())
     };
-    let warning = walk_tree(root, *options, &request.cancelled, path, |index, entry| {
+    let local_pool = (local && path.is_none() && catalogue::fixed_drive(root))
+        .then(catalogue::directory_pool)
+        .flatten();
+    let rank_wave = local_pool
+        .and_then(|_| search_pool(PARALLEL_THRESHOLD))
+        .map_or(PARALLEL_THRESHOLD, |pool| {
+            pool.current_num_threads()
+                .saturating_mul(RANK_CHUNK)
+                .max(PARALLEL_THRESHOLD)
+        });
+    let visit = |index, entry| {
         if wave.is_empty() {
             start = index;
         }
@@ -915,7 +1083,7 @@ fn rank_tree(
         if wave.len() == wave_size {
             let _ = flush(&wave, start, &mut top);
             wave.clear();
-            wave_size = PARALLEL_THRESHOLD;
+            wave_size = rank_wave;
             if !top.is_empty() {
                 report.batch(|| Outcome {
                     entries: top.ordered().into_iter().cloned().collect(),
@@ -924,7 +1092,12 @@ fn rank_tree(
             }
         }
         (report.progress)(index + 1);
-    })?;
+    };
+    let warning = if let Some(pool) = local_pool {
+        walk_local_tree(root, *options, &request.cancelled, pool, visit)
+    } else {
+        walk_tree(root, *options, &request.cancelled, path, visit)
+    }?;
     if !wave.is_empty() {
         flush(&wave, start, &mut top)?;
     }
@@ -1906,6 +2079,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn local_direct_search_preserves_streaming_dfs_order_and_cancels() {
+        let root =
+            std::env::temp_dir().join(format!("altove-local-direct-search-{}", std::process::id()));
+        for name in ["first", "second", "third", "fourth"] {
+            let folder = root.join(name).join("nested");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("equal.txt"), b"fixture").unwrap();
+        }
+        let wide = root.join("first");
+        for row in 0..=LOCAL_DIRECTORY_PAGE {
+            fs::write(wide.join(format!("entry-{row:03}.txt")), b"fixture").unwrap();
+        }
+        let requested = AtomicBool::new(false);
+        let options = ListingOptions::default();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut serial = Vec::new();
+        let mut parallel = Vec::new();
+        let stable_row = |order, row: Entry| (order, row.path, row.kind, row.metadata.size);
+        let expected_warning = scan_tree(&root, options, &requested, |order, row| {
+            serial.push(stable_row(order, row))
+        });
+        let actual_warning = walk_local_tree(&root, options, &requested, &pool, |order, row| {
+            parallel.push(stable_row(order, row))
+        });
+        assert_eq!(actual_warning, expected_warning);
+        assert_eq!(parallel.len(), serial.len());
+        for (actual, expected) in parallel.iter().zip(&serial) {
+            assert_eq!(actual, expected);
+        }
+
+        let result = walk_local_tree(&root, options, &requested, &pool, |order, _| {
+            assert_eq!(order, 0);
+            requested.store(true, Ordering::Relaxed);
+        });
+        assert!(result.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn anchored_path_search_matches_full_walk_with_visibility_and_filter() {
@@ -1965,7 +2180,7 @@ mod tests {
                 batch: &mut |_| {},
                 last_batch: None,
             };
-            let scan = rank_tree(&request, &plan, None, &mut reporter).unwrap();
+            let scan = rank_tree(&request, &plan, None, false, &mut reporter).unwrap();
             let pruned = perform(&request, |_| {}).unwrap();
             assert!(pruned.warning.is_none());
             assert_eq!(pruned.entries.len(), 1);

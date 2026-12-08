@@ -148,6 +148,27 @@ fn process_cpu_ms() -> f64 {
     (ticks(kernel) + ticks(user)) as f64 / 10_000.0
 }
 
+pub(super) struct PhaseTiming {
+    wall: Instant,
+    cpu_ms: f64,
+}
+
+impl PhaseTiming {
+    pub(super) fn start() -> Self {
+        Self {
+            wall: Instant::now(),
+            cpu_ms: process_cpu_ms(),
+        }
+    }
+
+    pub(super) fn report(&mut self, phase: &str) {
+        let previous = std::mem::replace(self, Self::start());
+        let wall_ms = (self.wall - previous.wall).as_secs_f64() * 1_000.0;
+        let cpu_ms = self.cpu_ms - previous.cpu_ms;
+        eprintln!("search phase {phase}: {wall_ms:.3} ms wall, {cpu_ms:.3} ms CPU");
+    }
+}
+
 fn search_case(
     search: &Search,
     events: &flume::Receiver<Event>,
