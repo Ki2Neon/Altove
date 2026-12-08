@@ -26,7 +26,29 @@ pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -LiveCDrive -Repetitions
 pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -LiveCDrive -EverythingOnly -Repetitions 60
 ```
 
-`-LiveCDrive` は実行中の Everything の既定インスタンスを使う。C:\ を検索し、C:\Windows 配下にある既知ファイルの名前完全一致・部分一致、パス完全一致・正規表現・末尾一致、0 件の検索を比較する。毎回、大小文字を区別せず結果パスの集合が一致することを検証する。レポートには一致件数と検索時間を記録する。`-IndexSettleSeconds` は Altove のウォームアップ後、計測開始前にバックグラウンド構築へ与える秒数。`-EverythingOnly` は Everything の応答時間を測る。
+`-LiveCDrive` は実行中の Everything の既定インスタンスを使う。C:\ を検索し、C:\Windows 配下にある既知ファイルの名前完全一致・部分一致、パス完全一致・正規表現・末尾一致、0 件の検索を比較する。毎回、大小文字を区別せず結果パスの集合が一致することを検証する。レポートには一致件数と検索時間を記録する。`-IndexSettleSeconds` はウォームアップ後、最新の名前索引が利用可能になるまで待つ最大秒数。開始時に索引を使える状態だったかも記録する。`-EverythingOnly` は Everything の応答時間を測る。
+
+```powershell
+pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -LiveCDrive -MetadataUpdates -Repetitions 60 -Warmups 12 -IndexSettleSeconds 15
+pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -LiveCDrive -MembershipUpdates -Repetitions 60 -Warmups 12 -IndexSettleSeconds 15
+```
+
+更新付きの試行は各エンジンのウォームアップ後に開始する。`-MetadataUpdates` は `target` 内に事前作成した 1 ファイルのサイズと更新時刻を変更する。`-MembershipUpdates` は `target` 内で専用ファイル 1 件の作成と削除を交互に行う。どちらも同じワーカーを 150 ms 間隔で動かし、6 クエリを 750 ms 以上の間隔で繰り返す。各クエリの時間は試行間の待機を除いて測る。レポートに更新種別と両エンジンの成功更新回数を記録する。
+
+### C:\ の測定例
+
+Windows 11 の実機上で、Altove Release の索引メモリ上限を解除し、Everything 1.4.1.1028 の稼働中の索引と比較した。通常時、サイズ・日時の更新中、作成・削除中の各モードで、6 条件を各 24 回測定した。全試行で結果パスの集合が一致し、中央値・p95 ともに全条件で Altove が短かった。
+
+| 通常時の検索条件 | Altove p95 (ms) | Everything p95 (ms) |
+|---|---:|---:|
+| 名前完全一致 | 0.22 | 48.31 |
+| 名前部分一致 | 0.33 | 30.53 |
+| パス完全一致 | 2.96 | 88.86 |
+| 固定フォルダー配下のパス正規表現 | 10.05 | 91.51 |
+| パス末尾一致 | 0.29 | 123.18 |
+| 0 件 | 0.25 | 17.91 |
+
+通常時の Altove 初回検索は索引の構築を含めて 14.26 秒。上表は構築後の検索要求から結果受信までを計測した。
 
 ## Windows での測定例
 

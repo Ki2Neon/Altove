@@ -1,5 +1,5 @@
 use std::{
-    borrow::Cow,
+    borrow::{Borrow, Cow},
     cell::RefCell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, VecDeque},
@@ -31,6 +31,7 @@ use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions, Requ
 mod benchmark;
 mod catalogue;
 mod content;
+mod merged_rows;
 mod name_index;
 mod path_query;
 
@@ -674,13 +675,15 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
             entries: entries.clone(),
             warning: None,
             metadata: None,
+            delta: None,
         }),
         Source::Tree { root, options } if !remote => {
             match catalogue::read(root, *options, &request.cancelled, &mut |_| {})? {
-                catalogue::Read::Ready(entries, warning, metadata) => Some(CachedRows {
+                catalogue::Read::Ready(entries, warning, metadata, delta) => Some(CachedRows {
                     entries,
                     warning,
                     metadata: (!metadata.is_empty()).then_some(metadata),
+                    delta: (!delta.added.is_empty() || !delta.removed.is_empty()).then_some(delta),
                 }),
                 catalogue::Read::Direct => None,
             }
@@ -704,6 +707,7 @@ struct CachedRows {
     entries: Arc<[Entry]>,
     warning: Option<String>,
     metadata: Option<Arc<HashMap<PathBuf, EntryMetadata>>>,
+    delta: Option<Arc<catalogue::RowDelta>>,
 }
 
 fn search_cached(
@@ -735,10 +739,21 @@ fn search_cached(
         last_batch: report.last_batch,
     };
     let mut outcome = match prepared {
-        Prepared::Name(plan) => rank_names(request, &plan, query, &cached.entries, &mut report)?,
+        Prepared::Name(plan) => rank_names(
+            request,
+            &plan,
+            query,
+            &cached.entries,
+            cached.delta.as_deref(),
+            &mut report,
+        )?,
         Prepared::Content(query) => {
             let mut search = ContentSearch::new(request, *query, remote);
-            search.list(&cached.entries, &mut report)?;
+            if let Some(delta) = &cached.delta {
+                search.list_merged(&cached.entries, delta, &mut report)?;
+            } else {
+                search.list(&cached.entries, &mut report)?;
+            }
             search.outcome()
         }
     };
@@ -878,13 +893,14 @@ fn rank_tree(
             request,
             plan,
             entries: wave,
+            delta: None,
             pool: search_pool(wave.len()),
         };
         let mut local = Top::new();
         work.pass(0..wave.len(), &mut local, None)?;
         for Reverse(found) in local.best {
             let rank = Rank {
-                index: Reverse(start + found.value),
+                index: Reverse(RowOrder::base(start + found.value)),
                 ..found.rank
             };
             top.insert(rank, wave[found.value].clone());
@@ -923,6 +939,7 @@ struct NameSearch<'a> {
     request: &'a Request,
     plan: &'a MatchPlan,
     entries: &'a [Entry],
+    delta: Option<&'a catalogue::RowDelta>,
     pool: Option<&'a rayon::ThreadPool>,
 }
 
@@ -932,10 +949,45 @@ impl NameSearch<'_> {
             entries: top
                 .ordered()
                 .into_iter()
-                .map(|&index| self.entries[index].clone())
+                .map(|&index| self.entry(index).clone())
                 .collect(),
             ..Outcome::default()
         }
+    }
+
+    fn entry(&self, index: usize) -> &Entry {
+        if let Some(entry) = self.entries.get(index) {
+            entry
+        } else {
+            &self.delta.expect("added row requires a delta").added[index - self.entries.len()].entry
+        }
+    }
+
+    fn finish(&self, mut top: Top<usize>) -> Option<Outcome> {
+        if let Some(delta) = self.delta {
+            MATCHER.with_borrow_mut(|matcher| {
+                let mut mode = self.plan.matcher(matcher);
+                for (offset, added) in delta.added.iter().enumerate() {
+                    if self.request.cancelled.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    if let Some(rank) = self.rank_entry(
+                        &mut mode,
+                        &added.entry,
+                        RowOrder {
+                            anchor: added.anchor,
+                            depth: Reverse(added.depth),
+                            order: added.order,
+                        },
+                        false,
+                    ) {
+                        top.insert(rank, self.entries.len() + offset);
+                    }
+                }
+                Some(())
+            })?;
+        }
+        Some(self.outcome(&top))
     }
 
     fn pass(
@@ -1026,16 +1078,33 @@ impl NameSearch<'_> {
     }
 
     fn score(&self, mode: &mut MatchMode<'_>, top: &mut Top<usize>, row: usize, literal: bool) {
-        let entry = &self.entries[row];
-        if self.request.spec.filter.matches(entry)
-            && let Some(rank) = mode.rank(
-                row,
-                &entry_text(entry, self.request.spec.target, self.request.root()),
-                literal,
-            )
+        if self
+            .delta
+            .is_some_and(|delta| u32::try_from(row).is_ok_and(|row| delta.removed.contains(row)))
+        {
+            return;
+        }
+        if let Some(rank) = self.rank_entry(mode, &self.entries[row], RowOrder::base(row), literal)
         {
             top.insert(rank, row);
         }
+    }
+
+    fn rank_entry(
+        &self,
+        mode: &mut MatchMode<'_>,
+        entry: &Entry,
+        order: RowOrder,
+        literal: bool,
+    ) -> Option<Rank> {
+        if !self.request.spec.filter.matches(entry) {
+            return None;
+        }
+        mode.rank_in_order(
+            order,
+            &entry_text(entry, self.request.spec.target, self.request.root()),
+            literal,
+        )
     }
 }
 
@@ -1044,6 +1113,7 @@ fn rank_names(
     plan: &MatchPlan,
     query: &str,
     entries: &Arc<[Entry]>,
+    delta: Option<&catalogue::RowDelta>,
     report: &mut Reporter<'_>,
 ) -> Option<Outcome> {
     let parallel = entries.len() >= PARALLEL_THRESHOLD;
@@ -1051,6 +1121,7 @@ fn rank_names(
         request,
         plan,
         entries,
+        delta,
         pool: search_pool(entries.len()),
     };
     let path =
@@ -1060,12 +1131,19 @@ fn rank_names(
         && request.options.regex
         && let Some(suffix) = path_query::end_of_name(query, !request.options.match_case)
         && let Some(index) = name_index::lookup(entries, None)
-        && let Some(rows) = index.regex_candidates(&suffix, false, &request.cancelled)
+        && let Some(rows) = match suffix {
+            path_query::NameSuffix::Exact(names) => Some(Cow::Owned(
+                names.iter().flat_map(|name| index.exact(name)).collect(),
+            )),
+            path_query::NameSuffix::Regex(pattern) => {
+                index.regex_candidates(&pattern, false, &request.cancelled)
+            }
+        }
         && rows.len() < PARALLEL_THRESHOLD as u64
     {
         let mut top = Top::new();
         work.pass(rows.iter().map(|row| row as usize), &mut top, Some(report))?;
-        return Some(work.outcome(&top));
+        return work.finish(top);
     }
     let index = parallel
         .then(|| name_index::lookup(entries, path))
@@ -1102,7 +1180,7 @@ fn rank_indexed(
                 *rows.to_mut() &= eligible;
             }
             work.pass(rows.iter().map(|row| row as usize), &mut top, Some(report))?;
-            return Some(work.outcome(&top));
+            return work.finish(top);
         }
     }
     if let Some(index) = index
@@ -1123,7 +1201,7 @@ fn rank_indexed(
             &mut top,
         )?;
         if top.len() == RESULT_LIMIT {
-            return Some(work.outcome(&top));
+            return work.finish(top);
         }
         already_matched.extend(top.best.iter().map(|Reverse(found)| found.value as u32));
 
@@ -1138,7 +1216,7 @@ fn rank_indexed(
             )?;
         }
         if top.len() == RESULT_LIMIT {
-            return Some(work.outcome(&top));
+            return work.finish(top);
         }
         already_matched.extend(top.best.iter().map(|Reverse(found)| found.value as u32));
         fuzzy_rows = index.fuzzy_candidates(pattern, &request.cancelled);
@@ -1173,7 +1251,7 @@ fn rank_indexed(
             Some(report),
         )?;
     }
-    Some(work.outcome(&top))
+    work.finish(top)
 }
 
 struct ContentSearch<'a> {
@@ -1205,7 +1283,12 @@ impl<'a> ContentSearch<'a> {
         self.query.search(entry, &self.request.cancelled)
     }
 
-    fn wave(&mut self, start: usize, entries: &[Entry], report: &mut Reporter<'_>) -> Option<()> {
+    fn wave(
+        &mut self,
+        start: usize,
+        entries: &[impl Borrow<Entry> + Sync],
+        report: &mut Reporter<'_>,
+    ) -> Option<()> {
         if self.request.cancelled.load(Ordering::Relaxed) {
             return None;
         }
@@ -1213,7 +1296,7 @@ impl<'a> ContentSearch<'a> {
             let _slot = REMOTE_CONTENT.lock().unwrap();
             entries
                 .iter()
-                .map(|entry| self.match_entry(entry))
+                .map(|entry| self.match_entry(entry.borrow()))
                 .collect()
         } else if entries.len() > 1
             && let Some(pool) = LOCAL_CONTENT.as_ref()
@@ -1221,13 +1304,13 @@ impl<'a> ContentSearch<'a> {
             pool.install(|| {
                 entries
                     .par_iter()
-                    .map(|entry| self.match_entry(entry))
+                    .map(|entry| self.match_entry(entry.borrow()))
                     .collect()
             })
         } else {
             entries
                 .iter()
-                .map(|entry| self.match_entry(entry))
+                .map(|entry| self.match_entry(entry.borrow()))
                 .collect()
         };
         if self.request.cancelled.load(Ordering::Relaxed) {
@@ -1240,9 +1323,10 @@ impl<'a> ContentSearch<'a> {
                     let rank = Rank {
                         tier: 0,
                         score: 0,
-                        index: Reverse(start + offset),
+                        index: Reverse(RowOrder::base(start + offset)),
                     };
-                    self.best.insert(rank, (entries[offset].clone(), preview));
+                    self.best
+                        .insert(rank, (entries[offset].borrow().clone(), preview));
                     changed = true;
                 }
                 Err(_) => self.skipped += 1,
@@ -1267,6 +1351,30 @@ impl<'a> ContentSearch<'a> {
             self.wave(first_size + chunk * size, batch, report)?;
         }
         Some(())
+    }
+
+    fn list_merged(
+        &mut self,
+        entries: &[Entry],
+        delta: &catalogue::RowDelta,
+        report: &mut Reporter<'_>,
+    ) -> Option<()> {
+        let mut rows = merged_rows::merged_rows(entries, delta);
+        let mut batch = Vec::with_capacity(CONTENT_BATCH);
+        let mut offset = 0;
+        let mut count = if self.remote { 1 } else { LOCAL_READS };
+        loop {
+            batch.extend(rows.by_ref().take(count));
+            if batch.is_empty() {
+                return Some(());
+            }
+            self.wave(offset, &batch, report)?;
+            offset += batch.len();
+            batch.clear();
+            if !self.remote {
+                count = CONTENT_BATCH;
+            }
+        }
     }
 
     fn tree(&mut self, report: &mut Reporter<'_>) -> Option<Outcome> {
@@ -1318,7 +1426,25 @@ struct Rank {
     tier: u8,
     score: u32,
     // Ties follow the traversal's order.
-    index: Reverse<usize>,
+    index: Reverse<RowOrder>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RowOrder {
+    anchor: usize,
+    // Insertions at a shared anchor put descendants before ancestor siblings.
+    depth: Reverse<usize>,
+    order: usize,
+}
+
+impl RowOrder {
+    fn base(anchor: usize) -> Self {
+        Self {
+            anchor,
+            depth: Reverse(0),
+            order: 0,
+        }
+    }
 }
 
 struct Ranked<T> {
@@ -1452,7 +1578,7 @@ impl<'a> MatchMode<'a> {
         self.score_inner(name, false)
     }
 
-    fn rank(&mut self, index: usize, name: &str, literal: bool) -> Option<Rank> {
+    fn rank_in_order(&mut self, index: RowOrder, name: &str, literal: bool) -> Option<Rank> {
         let (tier, score) = self.score_inner(name, literal)?;
         Some(Rank {
             tier,
@@ -1571,7 +1697,9 @@ mod tests {
     use super::*;
 
     fn add(ranking: &mut Top<usize>, mode: &mut MatchMode<'_>, index: usize, name: &str) {
-        let rank = mode.rank(index, name, false).unwrap();
+        let rank = mode
+            .rank_in_order(RowOrder::base(index), name, false)
+            .unwrap();
         ranking.insert(rank, index);
     }
 
@@ -1895,6 +2023,7 @@ mod tests {
                 entries: entries.clone(),
                 warning: None,
                 metadata: Some(Arc::new(HashMap::from([(path, metadata)]))),
+                delta: None,
             },
             false,
             &mut Reporter {
@@ -1906,6 +2035,66 @@ mod tests {
         .unwrap();
         assert_eq!(entries[0].metadata.size, Some(1));
         assert_eq!(result.entries[0].metadata.size, Some(2));
+    }
+
+    #[test]
+    fn indexed_delta_preserves_traversal_ties_and_existing_result_cap() {
+        let entries: Arc<[Entry]> = (0..RESULT_LIMIT + 2)
+            .map(|index| {
+                Entry::new(
+                    PathBuf::from(format!("base-{index}/hit")),
+                    "hit".into(),
+                    EntryKind::File,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let delta = catalogue::RowDelta {
+            removed: RoaringBitmap::from_iter([0]),
+            added: vec![
+                catalogue::AddedRow {
+                    anchor: 1,
+                    depth: 2,
+                    order: 0,
+                    entry: Entry::new("deeper/hit".into(), "hit".into(), EntryKind::File),
+                },
+                catalogue::AddedRow {
+                    anchor: 1,
+                    depth: 1,
+                    order: 0,
+                    entry: Entry::new("shallower/hit".into(), "hit".into(), EntryKind::File),
+                },
+            ],
+        };
+        let request = listing_request("hit", entries.clone());
+        let plan = MatchPlan::new("hit", request.options).unwrap();
+        let work = NameSearch {
+            request: &request,
+            plan: &plan,
+            entries: &entries,
+            delta: Some(&delta),
+            pool: None,
+        };
+        let index = name_index::Index::for_test(entries.clone(), None);
+        let result = rank_indexed(
+            &work,
+            "hit",
+            Some(&index),
+            &mut Reporter {
+                progress: &mut |_| {},
+                batch: &mut |_| {},
+                last_batch: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.entries.len(), RESULT_LIMIT);
+        assert_eq!(result.entries[0].path, delta.added[0].entry.path);
+        assert_eq!(result.entries[1].path, delta.added[1].entry.path);
+        assert_eq!(result.entries[2].path, entries[1].path);
+        assert_eq!(
+            result.entries[RESULT_LIMIT - 1].path,
+            entries[RESULT_LIMIT - 2].path
+        );
     }
 
     fn listing_request(query: &str, entries: Arc<[Entry]>) -> Request {
@@ -1948,6 +2137,7 @@ mod tests {
             request: &request,
             plan: &plan,
             entries: &entries,
+            delta: None,
             pool: None,
         };
         let pool = rayon::ThreadPoolBuilder::new()
@@ -2137,6 +2327,7 @@ mod tests {
             request,
             plan: &plan,
             entries,
+            delta: None,
             pool: None,
         };
         let mut report = Reporter {
@@ -2178,6 +2369,7 @@ mod tests {
             request: &request,
             plan: &plan,
             entries: &entries,
+            delta: None,
             pool: None,
         };
         let mut report = Reporter {
@@ -2225,6 +2417,7 @@ mod tests {
             request: &request,
             plan: &plan,
             entries: &entries,
+            delta: None,
             pool: None,
         };
         let pool = SEARCH_CPU.as_ref().unwrap();

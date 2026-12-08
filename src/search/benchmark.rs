@@ -1,11 +1,18 @@
-use super::{Event, Filter, Options, Search, Spec, Target, index_memory_limits, start};
+use super::{
+    Event, Filter, Options, Search, Spec, Target, catalogue, index_memory_limits, name_index, start,
+};
 use crate::browser::{EntryKind, ListingOptions, RequestKey};
 use serde::{Deserialize, Serialize};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::FILETIME;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::Foundation::{FILETIME, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    EVENT_MODIFY_STATE, GetCurrentProcess, GetProcessTimes, OpenEventW,
+    SYNCHRONIZATION_ACCESS_RIGHTS, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+};
+use windows::core::HSTRING;
 
 #[derive(Deserialize)]
 struct Run {
@@ -16,7 +23,52 @@ struct Run {
     live: bool,
     #[serde(default)]
     index_settle_seconds: u64,
+    controlled_updates: Option<ControlledUpdates>,
     cases: Vec<Case>,
+}
+
+#[derive(Deserialize)]
+struct ControlledUpdates {
+    start_event: String,
+    first_update_event: String,
+    stop_event: String,
+    round_interval_ms: u64,
+}
+
+struct StopUpdates(OwnedHandle);
+
+impl Drop for StopUpdates {
+    fn drop(&mut self) {
+        // The open event stays alive through the signal, including on a failed assertion.
+        let _ = unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) };
+    }
+}
+
+impl ControlledUpdates {
+    fn begin(&self) -> StopUpdates {
+        let stop = StopUpdates(open_update_event(&self.stop_event, EVENT_MODIFY_STATE));
+        let start = open_update_event(&self.start_event, EVENT_MODIFY_STATE);
+        let first = open_update_event(&self.first_update_event, SYNCHRONIZATION_SYNCHRONIZE);
+        // The parent owns the writer; its first completed mutation acknowledges readiness.
+        unsafe {
+            SetEvent(HANDLE(start.as_raw_handle())).expect("signal benchmark update writer");
+            assert_eq!(
+                WaitForSingleObject(HANDLE(first.as_raw_handle()), 5_000),
+                WAIT_OBJECT_0,
+                "benchmark update writer did not complete its first update"
+            );
+        }
+        stop
+    }
+}
+
+fn open_update_event(name: &str, access: SYNCHRONIZATION_ACCESS_RIGHTS) -> OwnedHandle {
+    let name = HSTRING::from(name);
+    // OpenEventW returns a new handle that is owned by this process.
+    unsafe {
+        let handle = OpenEventW(access, false, &name).expect("open benchmark update event");
+        OwnedHandle::from_raw_handle(handle.0)
+    }
 }
 
 #[derive(Deserialize)]
@@ -45,8 +97,28 @@ struct Results<'a> {
     cold: Timing,
     cold_cpu_ms: f64,
     preparation_ms: f64,
+    name_index_ready: Option<bool>,
     unlimited_index_memory: bool,
     warm: Vec<CaseResults<'a>>,
+}
+
+fn wait_for_name_index(root: &Path, duration: Duration) -> bool {
+    let options = ListingOptions::default();
+    let deadline = Instant::now() + duration;
+    loop {
+        if let Some(entries) = catalogue::ready_entries(root, options)
+            && name_index::lookup(&entries, None).is_some()
+            && catalogue::ready_entries(root, options)
+                .is_some_and(|current| Arc::ptr_eq(&entries, &current))
+        {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
 }
 
 #[derive(Serialize)]
@@ -238,7 +310,13 @@ fn everything_comparison() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::thread::sleep(Duration::from_secs(run.index_settle_seconds));
+    let settle = Duration::from_secs(run.index_settle_seconds);
+    let name_index_ready = if run.live && run.cases.iter().any(|case| !case.path) {
+        Some(wait_for_name_index(&run.root, settle))
+    } else {
+        std::thread::sleep(settle);
+        None
+    };
     let preparation_ms = preparation_started.elapsed().as_secs_f64() * 1_000.0;
     let mut warm = run
         .cases
@@ -248,15 +326,26 @@ fn everything_comparison() {
             timings: Vec::with_capacity(run.repetitions),
         })
         .collect::<Vec<_>>();
+    let update_guard = run
+        .controlled_updates
+        .as_ref()
+        .map(ControlledUpdates::begin);
     for _ in 0..run.repetitions {
+        let round_started = Instant::now();
         for (case, results) in run.cases.iter().zip(&mut warm) {
             results.timings.push(search_case(case));
         }
+        if let Some(updates) = &run.controlled_updates {
+            let round_interval = Duration::from_millis(updates.round_interval_ms);
+            std::thread::sleep(round_interval.saturating_sub(round_started.elapsed()));
+        }
     }
+    drop(update_guard);
     let bytes = serde_json::to_vec(&Results {
         cold,
         cold_cpu_ms,
         preparation_ms,
+        name_index_ready,
         unlimited_index_memory: index_memory_limits().catalogue == usize::MAX,
         warm,
     })

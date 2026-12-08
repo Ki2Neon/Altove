@@ -63,7 +63,12 @@ impl AnchoredPath {
     }
 }
 
-pub(super) fn end_of_name(pattern: &str, case_insensitive: bool) -> Option<String> {
+pub(super) enum NameSuffix {
+    Exact(Vec<String>),
+    Regex(String),
+}
+
+pub(super) fn end_of_name(pattern: &str, case_insensitive: bool) -> Option<NameSuffix> {
     let hir = parse(pattern, case_insensitive)?;
     let HirKind::Concat(parts) = hir.kind() else {
         return None;
@@ -76,6 +81,7 @@ pub(super) fn end_of_name(pattern: &str, case_insensitive: bool) -> Option<Strin
     // Any suffix whose characters exclude separators also occurs at the
     // end of the basename. The full relative path is still verified.
     let mut suffix = Vec::new();
+    let mut complete_name = false;
     for part in head.iter().rev() {
         match part.kind() {
             HirKind::Literal(literal) => {
@@ -85,6 +91,7 @@ pub(super) fn end_of_name(pattern: &str, case_insensitive: bool) -> Option<Strin
                     .rposition(|&byte| byte == MAIN_SEPARATOR as u8)
                 {
                     push_literal(&mut suffix, &literal.0[separator + 1..]);
+                    complete_name = true;
                     break;
                 }
                 suffix.push(part.clone());
@@ -99,7 +106,55 @@ pub(super) fn end_of_name(pattern: &str, case_insensitive: bool) -> Option<Strin
         return None;
     }
     suffix.reverse();
-    Some(format!("(?:{})\\z", Hir::concat(suffix)))
+    if complete_name && let Some(choices) = exact_names(&suffix) {
+        return Some(NameSuffix::Exact(choices));
+    }
+    Some(NameSuffix::Regex(format!("(?:{})\\z", Hir::concat(suffix))))
+}
+
+fn exact_names(parts: &[Hir]) -> Option<Vec<String>> {
+    const MAX_NAMES: usize = 32;
+    let mut names = vec![String::new()];
+    for part in parts {
+        match part.kind() {
+            HirKind::Literal(literal) => {
+                let folded = super::name_index::folded(std::str::from_utf8(&literal.0).ok()?);
+                for name in &mut names {
+                    name.push_str(&folded);
+                }
+            }
+            HirKind::Class(Class::Unicode(class)) if component_class(class) => {
+                let mut options: Vec<String> = class
+                    .ranges()
+                    .iter()
+                    .map(|range| range.start().to_lowercase().collect())
+                    .collect();
+                options.sort_unstable();
+                options.dedup();
+                if names.len() * options.len() > MAX_NAMES {
+                    return None;
+                }
+                if let [only] = options.as_slice() {
+                    for name in &mut names {
+                        name.push_str(only);
+                    }
+                } else {
+                    names = names
+                        .into_iter()
+                        .flat_map(|name| {
+                            options.iter().map(move |option| {
+                                let mut combined = name.clone();
+                                combined.push_str(option);
+                                combined
+                            })
+                        })
+                        .collect();
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(names)
 }
 
 fn parse(pattern: &str, case_insensitive: bool) -> Option<Hir> {
@@ -165,10 +220,24 @@ mod tests {
 
     #[test]
     fn trailing_name_prefilter_does_not_require_path_components() {
-        let suffix = end_of_name(r"Windows\\System32\\Kelvin\.exe$", true).unwrap();
+        let Some(NameSuffix::Exact(names)) = end_of_name(r"Windows\\System32\\Kelvin\.exe$", true)
+        else {
+            panic!("expected exact basename");
+        };
+        assert_eq!(names, ["kelvin.exe"]);
+        let Some(NameSuffix::Exact(mut names)) =
+            end_of_name(r"System32\\drivers\\etc\\hosts$", true)
+        else {
+            panic!("expected folded alternatives");
+        };
+        names.sort_unstable();
+        assert_eq!(names, ["hosts", "hostſ", "hoſts", "hoſtſ"]);
+        let Some(NameSuffix::Regex(suffix)) = end_of_name(r".*Kelvin\.exe$", true) else {
+            panic!("expected basename suffix regex");
+        };
         let prefilter = Regex::new(&suffix).unwrap();
-        assert!(prefilter.is_match("KELVIN.EXE"));
-        assert!(!prefilter.is_match("Kelvin.exe.tmp"));
+        assert!(prefilter.is_match("app-KELVIN.EXE"));
+        assert!(!prefilter.is_match("app-Kelvin.exe.tmp"));
         assert!(end_of_name(r"(?m)Windows\\System32\\Kelvin\.exe$", true).is_none());
         assert!(end_of_name(r"Windows\\System32\\Kelvin\.exe$|other$", true).is_none());
     }

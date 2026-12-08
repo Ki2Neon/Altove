@@ -15,6 +15,8 @@ param(
     [string] $EverythingExe,
     [switch] $InstalledIndex,
     [switch] $LiveCDrive,
+    [switch] $MetadataUpdates,
+    [switch] $MembershipUpdates,
     [switch] $EverythingOnly,
     [switch] $UseDefaultIndexMemoryLimit,
     [string] $AltoveTestExe
@@ -23,6 +25,10 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or -not [Environment]::Is64BitProcess) {
     throw 'Run the benchmark in 64-bit PowerShell on Windows.'
+}
+$withUpdates = $MetadataUpdates -or $MembershipUpdates
+if ($withUpdates -and (-not $LiveCDrive -or ($MetadataUpdates -and $MembershipUpdates))) {
+    throw 'Choose one controlled update mode with -LiveCDrive.'
 }
 if ($LiveCDrive) { $InstalledIndex = $true }
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -206,6 +212,21 @@ $testSnapshot = if (-not $EverythingOnly) {
 }
 $everythingVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo([IO.Path]::GetFullPath($EverythingExe)).FileVersion
 
+$updateFixture = if ($withUpdates) {
+    if (-not ('BenchmarkUpdates' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'BenchmarkUpdates.cs')
+    }
+    $fixtureTarget = [IO.Directory]::CreateDirectory((Join-Path $repository 'target'))
+    if ([IO.Path]::GetPathRoot($fixtureTarget.FullName) -ine 'C:\' -or
+        ($fixtureTarget.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The controlled update fixture needs a local project target directory on C:.'
+    }
+    $fixtureDirectory = $fixtureTarget.CreateSubdirectory('everything-updates-' + [Guid]::NewGuid().ToString('N'))
+    $fixture = Join-Path $fixtureDirectory.FullName 'fixture.dat'
+    if ($MetadataUpdates) { [IO.File]::Open($fixture, [IO.FileMode]::CreateNew).Dispose() }
+    $fixture
+}
+
 # Reuse completed data while keeping both isolated indexes cold for each run.
 $corpus = if ($LiveCDrive) { 'C:\' } else { Join-Path $ArtifactDirectory "corpus-v2-$Rows" }
 $marker = "$corpus.ready"
@@ -253,16 +274,32 @@ try {
         @{ id = 'name-1-char-100'; query = 'Q'; path = $false; expected = @(10..109 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
         @{ id = 'folder-exact'; query = 'JQTWR-BOX'; path = $false; directory = $true; expected = @('jqtwr-box') }
     ) }
+    $altoveUpdates = $null
     $altove = if (-not $EverythingOnly) {
         $input = Join-Path $runDirectory 'input.json'
         $altoveOutput = Join-Path $runDirectory 'altove.json'
-        @{
+        $manifest = @{
             root = $corpus; repetitions = $Repetitions; warmups = $Warmups
             cases = $cases; live = [bool]$LiveCDrive
             index_settle_seconds = $IndexSettleSeconds
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $input -Encoding utf8NoBOM
-        Invoke-AltoveBenchmark $testSnapshot $input $altoveOutput
-        Get-Content -Raw -LiteralPath $altoveOutput | ConvertFrom-Json -AsHashtable
+        }
+        $writer = if ($withUpdates) { [BenchmarkUpdates]::new($updateFixture, [bool]$MembershipUpdates) }
+        try {
+            if ($writer) {
+                $manifest.controlled_updates = @{
+                    start_event = $writer.StartName
+                    first_update_event = $writer.FirstUpdateName
+                    stop_event = $writer.StopName
+                    round_interval_ms = [BenchmarkUpdates]::RoundIntervalMs
+                }
+            }
+            $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $input -Encoding utf8NoBOM
+            Invoke-AltoveBenchmark $testSnapshot $input $altoveOutput
+            if ($writer) { $altoveUpdates = $writer.Finish() }
+            Get-Content -Raw -LiteralPath $altoveOutput | ConvertFrom-Json -AsHashtable
+        } finally {
+            if ($writer) { $writer.Dispose() }
+        }
     }
 
     $everythingSamples = @{}
@@ -270,8 +307,21 @@ try {
     for ($i = 0; $i -lt $Warmups; $i++) {
         foreach ($case in $cases) { $null = Invoke-EverythingCase $sdk $scope $case }
     }
-    for ($i = 0; $i -lt $Repetitions; $i++) {
-        foreach ($case in $cases) { $everythingSamples[$case.id].Add((Invoke-EverythingCase $sdk $scope $case)) }
+    $everythingUpdates = $null
+    $writer = if ($withUpdates) { [BenchmarkUpdates]::new($updateFixture, [bool]$MembershipUpdates) }
+    try {
+        if ($writer) { $writer.Begin() }
+        for ($i = 0; $i -lt $Repetitions; $i++) {
+            if ($writer) { $round = [Diagnostics.Stopwatch]::StartNew() }
+            foreach ($case in $cases) { $everythingSamples[$case.id].Add((Invoke-EverythingCase $sdk $scope $case)) }
+            if ($writer) {
+                $pauseMs = [BenchmarkUpdates]::RoundIntervalMs - $round.Elapsed.TotalMilliseconds
+                if ($pauseMs -gt 0) { Start-Sleep -Milliseconds $pauseMs }
+            }
+        }
+        if ($writer) { $everythingUpdates = $writer.Finish() }
+    } finally {
+        if ($writer) { $writer.Dispose() }
     }
     $indexedAfter = if ($LiveCDrive) { $sdk.Search($scope, 0, $false).Total } else { $indexed }
 
@@ -304,6 +354,7 @@ try {
         altove_cold_request_ms = $altove.cold
         altove_cold_process_cpu_ms = $altove.cold_cpu_ms
         altove_preparation_ms = $altove.preparation_ms
+        altove_name_index_ready = $altove.name_index_ready
         altove_unlimited_index_memory = $altove.unlimited_index_memory
         altove_cold_effective_cores = if ($altove) { $altove.cold_cpu_ms / $altove.cold.finished_ms }
         altove_catalogue_threads_override = $env:ALTOVE_TEST_CATALOGUE_THREADS
@@ -312,6 +363,15 @@ try {
         everything_index_ready_ms = $catchup.Elapsed.TotalMilliseconds
         everything_version = $everythingVersion
         everything_exe_sha256 = (Get-FileHash -LiteralPath $EverythingExe).Hash
+        controlled_updates = if ($withUpdates) {
+            [ordered] @{
+                mode = if ($MetadataUpdates) { 'metadata-only' } else { 'file-membership' }
+                update_interval_ms = [BenchmarkUpdates]::UpdateIntervalMs
+                round_interval_ms = [BenchmarkUpdates]::RoundIntervalMs
+                altove_updates = $altoveUpdates
+                everything_updates = $everythingUpdates
+            }
+        }
         queries = @($comparisons)
     }
     $reportPath = Join-Path $runDirectory 'report.json'
