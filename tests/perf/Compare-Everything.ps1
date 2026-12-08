@@ -9,9 +9,13 @@ param(
     [int] $Warmups = 3,
     [ValidateRange(1, 600)]
     [int] $IndexWaitSeconds = 120,
+    [ValidateRange(0, 120)]
+    [int] $IndexSettleSeconds = 0,
     [string] $ArtifactDirectory,
     [string] $EverythingExe,
     [switch] $InstalledIndex,
+    [switch] $LiveCDrive,
+    [switch] $EverythingOnly,
     [switch] $UseDefaultIndexMemoryLimit,
     [string] $AltoveTestExe
 )
@@ -20,6 +24,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or -not [Environment]::Is64BitProcess) {
     throw 'Run the benchmark in 64-bit PowerShell on Windows.'
 }
+if ($LiveCDrive) { $InstalledIndex = $true }
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 if (-not $ArtifactDirectory) {
     $ArtifactDirectory = Join-Path $repository 'target/everything-bench'
@@ -61,6 +66,10 @@ function Invoke-AltoveBenchmark([string] $Executable, [string] $InputPath, [stri
     $process.CreateNoWindow = $true
     $process.UseShellExecute = $false
     $process.WorkingDirectory = $repository
+    $process.RedirectStandardOutput = $true
+    $process.RedirectStandardError = $true
+    $process.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $process.StandardErrorEncoding = [Text.Encoding]::UTF8
     foreach ($argument in @('search::benchmark::everything_comparison', '--exact', '--ignored', '--nocapture', '--test-threads=1')) {
         $process.ArgumentList.Add($argument)
     }
@@ -74,9 +83,15 @@ function Invoke-AltoveBenchmark([string] $Executable, [string] $InputPath, [stri
     }
     $child = [Diagnostics.Process]::Start($process)
     try {
+        # Write diagnostics after the process exits, so the drive watcher
+        # does not see our own benchmark output during the timed requests.
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
         $child.WaitForExit()
+        [IO.File]::WriteAllText((Join-Path $runDirectory 'altove.stdout.log'), $stdout.GetAwaiter().GetResult())
+        [IO.File]::WriteAllText((Join-Path $runDirectory 'altove.stderr.log'), $stderr.GetAwaiter().GetResult())
         if ($child.ExitCode -ne 0 -or -not [IO.File]::Exists($OutputPath)) {
-            throw "Altove benchmark failed with exit code $($child.ExitCode)."
+            throw "Altove benchmark failed with exit code $($child.ExitCode). See $runDirectory."
         }
     } finally {
         $child.Dispose()
@@ -94,14 +109,47 @@ function Get-Percentiles([double[]] $Samples) {
 function Invoke-EverythingCase($Sdk, [string] $Scope, $Case) {
     $modifier = if ($Case.path) { 'path' } else { 'nopath' }
     if ($Case.directory) { $Scope = $Scope -replace '^file:', 'folder:' }
-    $expression = '{0} {1}:"{2}"' -f $Scope, $modifier, $Case.query
+    $expression = if ($Case.everything_term) {
+        "$Scope $($Case.everything_term)"
+    } else {
+        '{0} {1}:"{2}"' -f $Scope, $modifier, $Case.query
+    }
     $sample = $Sdk.Search($expression, 100, $true)
     $actual = @($sample.Paths | ForEach-Object { [IO.Path]::GetRelativePath($corpus, $_) } | Sort-Object)
     $expected = @($Case.expected | Sort-Object)
-    if ($sample.Total -ne $expected.Count -or ($actual -join "`n") -cne ($expected -join "`n")) {
+    $actualPaths = $actual -join "`n"
+    $expectedPaths = $expected -join "`n"
+    $samePaths = if ($LiveCDrive) { $actualPaths -ieq $expectedPaths } else { $actualPaths -ceq $expectedPaths }
+    if ($sample.Total -ne $expected.Count -or -not $samePaths) {
         throw "Everything returned $($sample.Total) matches for '$expression'; expected $($expected.Count) exact paths."
     }
     [ordered] @{ ipc_ms = $sample.IpcMs; finished_ms = $sample.FinishedMs }
+}
+
+function Get-LiveDriveCases($Sdk, [string] $Scope) {
+    $cases = @(
+        @{ id = 'name-exact'; query = '^taskmgr\.exe$'; path = $false; regex = $true; everything_term = 'nopath:regex:"^taskmgr\.exe$"' },
+        @{ id = 'name-substring'; query = 'dismhost'; path = $false; regex = $true; everything_term = 'nopath:"dismhost"' },
+        @{ id = 'path-exact'; query = '^Windows\\System32\\taskmgr\.exe$'; path = $true; regex = $true; everything_term = 'path:regex:"^C:\\Windows\\System32\\taskmgr\.exe$"' },
+        @{ id = 'path-family'; query = '^Windows\\System32\\WindowsPowerShell\\v1\.0\\[^\\]*\.exe$'; path = $true; regex = $true; everything_term = 'path:regex:"^C:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\[^\\]*\.exe$"' },
+        @{ id = 'path-suffix'; query = 'Windows\\System32\\drivers\\etc\\hosts$'; path = $true; regex = $true; everything_term = 'path:regex:"Windows\\System32\\drivers\\etc\\hosts$"' },
+        @{ id = 'name-miss'; query = 'altove-c-root-probe-miss-349785231'; path = $false; regex = $true; everything_term = 'nopath:"altove-c-root-probe-miss-349785231"' }
+    )
+    foreach ($case in $cases) {
+        $sample = $Sdk.Search("$Scope $($case.everything_term)", 100, $true)
+        if ($sample.Total -gt 100 -or ($sample.Total -eq 0) -ne ($case.id -eq 'name-miss')) {
+            throw "The live comparison fixture returned $($sample.Total) paths for $($case.id)."
+        }
+        $case.expected = @(
+            foreach ($path in $sample.Paths) {
+                if (-not $path.StartsWith('C:\Windows\', [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "The live comparison returned a path outside the Windows directory for $($case.id)."
+                }
+                [IO.Path]::GetRelativePath('C:\', $path)
+            }
+        )
+        $case
+    }
 }
 
 function New-EverythingStartInfo([string] $Executable, [string] $Name, [string] $CorpusPath) {
@@ -150,15 +198,18 @@ if (-not $EverythingExe) {
         throw 'Specify the local x64 Everything.exe with -EverythingExe.'
     }
 }
-if (-not $AltoveTestExe) { $AltoveTestExe = Get-AltoveTestExecutable }
-$testSnapshot = Join-Path $runDirectory 'altove-test.exe'
-Copy-Item -LiteralPath $AltoveTestExe -Destination $testSnapshot
+$testSnapshot = if (-not $EverythingOnly) {
+    if (-not $AltoveTestExe) { $AltoveTestExe = Get-AltoveTestExecutable }
+    $snapshot = Join-Path $runDirectory 'altove-test.exe'
+    Copy-Item -LiteralPath $AltoveTestExe -Destination $snapshot
+    $snapshot
+}
 $everythingVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo([IO.Path]::GetFullPath($EverythingExe)).FileVersion
 
 # Reuse completed data while keeping both isolated indexes cold for each run.
-$corpus = Join-Path $ArtifactDirectory "corpus-v2-$Rows"
+$corpus = if ($LiveCDrive) { 'C:\' } else { Join-Path $ArtifactDirectory "corpus-v2-$Rows" }
 $marker = "$corpus.ready"
-$corpusCreated = -not [IO.File]::Exists($marker)
+$corpusCreated = -not $LiveCDrive -and -not [IO.File]::Exists($marker)
 if ($corpusCreated) {
     [EverythingInstance]::CreateCorpus($corpus, $Rows)
     [IO.File]::WriteAllText($marker, [string] $Rows)
@@ -177,8 +228,8 @@ try {
             throw "Isolated Everything exited with code $($isolated.ExitCode)."
         }
         if ($sdk.IsReady()) { $indexed = $sdk.Search($scope, 0, $false).Total }
-        if ($indexed -eq $Rows) { break }
-        if ($indexed -gt $Rows -or $catchup.Elapsed.TotalSeconds -ge $IndexWaitSeconds) {
+        if (($LiveCDrive -and $indexed -gt 0) -or (-not $LiveCDrive -and $indexed -eq $Rows)) { break }
+        if ((-not $LiveCDrive -and $indexed -gt $Rows) -or $catchup.Elapsed.TotalSeconds -ge $IndexWaitSeconds) {
             throw "Everything indexed $indexed of $Rows files in '$corpus'. Check the instance and its indexing scope."
         }
         Start-Sleep -Milliseconds 20
@@ -188,7 +239,9 @@ try {
         throw 'The isolated Everything index contains files outside of the benchmark scope.'
     }
 
-    $cases = @(
+    $cases = if ($LiveCDrive) {
+        @(Get-LiveDriveCases $sdk $scope)
+    } else { @(
         @{ id = 'name-1'; query = 'ZVPKX'; path = $false; expected = @([EverythingInstance]::RelativePath(0)) },
         @{ id = 'name-100'; query = 'vzyqm'; path = $false; expected = @(10..109 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
         @{ id = 'name-0'; query = 'zqxbj'; path = $false; expected = @() },
@@ -199,14 +252,18 @@ try {
         @{ id = 'name-exact'; query = 'DATA-ZVPKX.TXT'; path = $false; expected = @([EverythingInstance]::RelativePath(0)) },
         @{ id = 'name-1-char-100'; query = 'Q'; path = $false; expected = @(10..109 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
         @{ id = 'folder-exact'; query = 'JQTWR-BOX'; path = $false; directory = $true; expected = @('jqtwr-box') }
-    )
-    $input = Join-Path $runDirectory 'input.json'
-    $altoveOutput = Join-Path $runDirectory 'altove.json'
-    @{
-        root = $corpus; repetitions = $Repetitions; warmups = $Warmups; cases = $cases
-    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $input -Encoding utf8NoBOM
-    Invoke-AltoveBenchmark $testSnapshot $input $altoveOutput
-    $altove = Get-Content -Raw -LiteralPath $altoveOutput | ConvertFrom-Json -AsHashtable
+    ) }
+    $altove = if (-not $EverythingOnly) {
+        $input = Join-Path $runDirectory 'input.json'
+        $altoveOutput = Join-Path $runDirectory 'altove.json'
+        @{
+            root = $corpus; repetitions = $Repetitions; warmups = $Warmups
+            cases = $cases; live = [bool]$LiveCDrive
+            index_settle_seconds = $IndexSettleSeconds
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $input -Encoding utf8NoBOM
+        Invoke-AltoveBenchmark $testSnapshot $input $altoveOutput
+        Get-Content -Raw -LiteralPath $altoveOutput | ConvertFrom-Json -AsHashtable
+    }
 
     $everythingSamples = @{}
     foreach ($case in $cases) { $everythingSamples[$case.id] = [Collections.Generic.List[object]]::new() }
@@ -216,25 +273,28 @@ try {
     for ($i = 0; $i -lt $Repetitions; $i++) {
         foreach ($case in $cases) { $everythingSamples[$case.id].Add((Invoke-EverythingCase $sdk $scope $case)) }
     }
+    $indexedAfter = if ($LiveCDrive) { $sdk.Search($scope, 0, $false).Total } else { $indexed }
 
     $comparisons = for ($i = 0; $i -lt $cases.Count; $i++) {
         $case = $cases[$i]
-        $altoveSamples = $altove.warm[$i].timings
+        $altoveSamples = if ($altove) { $altove.warm[$i].timings }
         $samples = $everythingSamples[$case.id]
         [ordered] @{
             id = $case.id
             query = $case.query
             kind = if ($case.directory) { 'directory' } else { 'file' }
             matches = $case.expected.Count
-            altove_first_ms = Get-Percentiles @($altoveSamples.first_ms)
-            altove_finished_ms = Get-Percentiles @($altoveSamples.finished_ms)
+            altove_first_ms = if ($altove) { Get-Percentiles @($altoveSamples.first_ms) }
+            altove_finished_ms = if ($altove) { Get-Percentiles @($altoveSamples.finished_ms) }
             everything_ipc_ms = Get-Percentiles @($samples.ipc_ms)
             everything_finished_ms = Get-Percentiles @($samples.finished_ms)
             everything_samples = $samples
         }
     }
     $report = [ordered] @{
-        corpus_files = $Rows
+        corpus_files = $indexed
+        scope = if ($LiveCDrive) { 'C:\' } else { 'synthetic' }
+        everything_indexed_files_at_end = $indexedAfter
         logical_processors = [Environment]::ProcessorCount
         os = [Runtime.InteropServices.RuntimeInformation]::OSDescription
         repetitions = $Repetitions
@@ -243,10 +303,11 @@ try {
         corpus_created = $corpusCreated
         altove_cold_request_ms = $altove.cold
         altove_cold_process_cpu_ms = $altove.cold_cpu_ms
+        altove_preparation_ms = $altove.preparation_ms
         altove_unlimited_index_memory = $altove.unlimited_index_memory
-        altove_cold_effective_cores = $altove.cold_cpu_ms / $altove.cold.finished_ms
+        altove_cold_effective_cores = if ($altove) { $altove.cold_cpu_ms / $altove.cold.finished_ms }
         altove_catalogue_threads_override = $env:ALTOVE_TEST_CATALOGUE_THREADS
-        altove_test_sha256 = (Get-FileHash -LiteralPath $testSnapshot).Hash
+        altove_test_sha256 = if ($testSnapshot) { (Get-FileHash -LiteralPath $testSnapshot).Hash }
         everything_index_mode = if ($InstalledIndex) { 'installed' } else { 'isolated-folder' }
         everything_index_ready_ms = $catchup.Elapsed.TotalMilliseconds
         everything_version = $everythingVersion

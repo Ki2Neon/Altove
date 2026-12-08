@@ -47,6 +47,18 @@ struct Scope {
     path_root: Option<PathBuf>,
 }
 
+#[derive(Clone)]
+struct ScopeKey {
+    source: Weak<[Entry]>,
+    path_root: Option<PathBuf>,
+}
+
+impl ScopeKey {
+    fn matches(&self, source: &Weak<[Entry]>, path_root: Option<&Path>) -> bool {
+        Weak::ptr_eq(&self.source, source) && self.path_root.as_deref() == path_root
+    }
+}
+
 struct Cached {
     source: Weak<[Entry]>,
     path_root: Option<PathBuf>,
@@ -56,11 +68,23 @@ struct Cached {
 
 struct Cache {
     scopes: VecDeque<Cached>,
-    updates: flume::Sender<Scope>,
-    pending: bool,
+    updates: flume::Sender<ScopeKey>,
+    queued: Option<ScopeKey>,
+    building: Option<ScopeKey>,
 }
 
 impl Cache {
+    fn begin(&mut self, key: &ScopeKey) {
+        if self
+            .queued
+            .as_ref()
+            .is_some_and(|queued| queued.matches(&key.source, key.path_root.as_deref()))
+        {
+            self.queued = None;
+        }
+        self.building = Some(key.clone());
+    }
+
     fn prune(&mut self) {
         self.scopes.retain(|scope| scope.source.strong_count() != 0);
     }
@@ -98,7 +122,13 @@ impl Cache {
         budget: &BuildBudget<'_>,
         limits: IndexMemoryLimits,
     ) {
-        self.pending = false;
+        self.building = None;
+        if budget
+            .source
+            .is_some_and(|source| source.strong_count() <= 1)
+        {
+            return;
+        }
         if index.is_none()
             && (budget.interrupted.load(Ordering::Relaxed) || budget.limits != limits)
         {
@@ -127,6 +157,7 @@ struct BuildBudget<'a> {
     used: AtomicUsize,
     interrupted: AtomicBool,
     cache: Option<&'a Mutex<Cache>>,
+    source: Option<&'a Weak<[Entry]>>,
 }
 
 impl<'a> BuildBudget<'a> {
@@ -136,11 +167,12 @@ impl<'a> BuildBudget<'a> {
             used: AtomicUsize::new(0),
             interrupted: AtomicBool::new(false),
             cache,
+            source: None,
         }
     }
 
     fn account(&self, previous: usize, current: usize) -> Option<()> {
-        if self.interrupted.load(Ordering::Relaxed) {
+        if !self.active() {
             return None;
         }
         let used = self
@@ -162,18 +194,29 @@ impl<'a> BuildBudget<'a> {
         }
         Some(())
     }
+
+    fn active(&self) -> bool {
+        !self.interrupted.load(Ordering::Relaxed)
+            && self.source.is_none_or(|source| source.strong_count() > 1)
+    }
+
+    fn unlimited(&self) -> bool {
+        self.limits.candidate_build == usize::MAX && self.limits.candidate_cache == usize::MAX
+    }
 }
 
 static CACHE: LazyLock<Option<Mutex<Cache>>> = LazyLock::new(|| {
-    let (updates, receive) = flume::bounded::<Scope>(1);
+    let (updates, receive) = flume::bounded::<ScopeKey>(1);
     thread::Builder::new()
         .name("altove-name-index".into())
         .spawn(move || {
             super::lower_index_priority();
             let Some(cache) = CACHE.as_ref() else { return };
+            #[cfg(test)]
+            let trace = std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX").is_some();
             loop {
-                let scope = match receive.recv_timeout(CACHE_PRUNE_INTERVAL) {
-                    Ok(scope) => scope,
+                let key = match receive.recv_timeout(CACHE_PRUNE_INTERVAL) {
+                    Ok(key) => key,
                     Err(flume::RecvTimeoutError::Timeout) => {
                         // A dead Weak retains its allocation even though the
                         // catalogue no longer owns the snapshot's entries.
@@ -182,8 +225,37 @@ static CACHE: LazyLock<Option<Mutex<Cache>>> = LazyLock::new(|| {
                     }
                     Err(flume::RecvTimeoutError::Disconnected) => return,
                 };
-                let budget = BuildBudget::new(index_memory_limits(), Some(cache));
+                cache.lock().unwrap().begin(&key);
+                let Some(entries) = key.source.upgrade() else {
+                    cache.lock().unwrap().building = None;
+                    continue;
+                };
+                let scope = Scope {
+                    entries,
+                    path_root: key.path_root,
+                };
+                let mut budget = BuildBudget::new(index_memory_limits(), Some(cache));
+                budget.source = Some(&key.source);
+                #[cfg(test)]
+                let started = trace.then(std::time::Instant::now);
                 let index = Index::build(&scope, &budget).map(Arc::new);
+                #[cfg(test)]
+                if let Some(started) = started {
+                    let status = if !budget.active() {
+                        "interrupted"
+                    } else if index.is_some() {
+                        "built"
+                    } else {
+                        "rejected"
+                    };
+                    eprintln!(
+                        "candidate index {status}: path={}, rows={}, bytes={}, time={:?}",
+                        scope.path_root.is_some(),
+                        scope.entries.len(),
+                        index.as_ref().map_or(0, |index| index.bytes),
+                        started.elapsed(),
+                    );
+                }
                 let mut cache = cache.lock().unwrap();
                 cache.finish(scope, index, &budget, index_memory_limits());
             }
@@ -192,7 +264,8 @@ static CACHE: LazyLock<Option<Mutex<Cache>>> = LazyLock::new(|| {
     Some(Mutex::new(Cache {
         scopes: VecDeque::new(),
         updates,
-        pending: false,
+        queued: None,
+        building: None,
     }))
 });
 
@@ -217,15 +290,19 @@ pub(super) fn lookup(entries: &Arc<[Entry]>, path_root: Option<&Path>) -> Option
         cache.scopes.push_back(found);
         return result;
     }
-    if !cache.pending {
+    let pending = [cache.building.as_ref(), cache.queued.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|key| key.matches(&source, path_root));
+    if !pending {
         cache.prune();
-        cache.pending = cache
-            .updates
-            .try_send(Scope {
-                entries: entries.clone(),
-                path_root: path_root.map(Path::to_path_buf),
-            })
-            .is_ok();
+        let key = ScopeKey {
+            source,
+            path_root: path_root.map(Path::to_path_buf),
+        };
+        if cache.updates.try_send(key.clone()).is_ok() {
+            cache.queued = Some(key);
+        }
     }
     None
 }
@@ -272,6 +349,49 @@ impl ExactRows {
 
 struct CharacterPostings {
     rows: [RoaringBitmap; CHARACTER_SLOTS],
+}
+
+struct PathGramRun {
+    prefix: Vec<u8>,
+    first: u32,
+}
+
+impl PathGramRun {
+    fn suffix<'a>(
+        &mut self,
+        text: &'a [u8],
+        row: u32,
+        postings: &mut HashMap<u32, RoaringBitmap>,
+    ) -> &'a [u8] {
+        let split = text
+            .iter()
+            .rposition(|&byte| byte == std::path::MAIN_SEPARATOR as u8)
+            .map_or(0, |position| position + 1);
+        let prefix = &text[..split];
+        if prefix != self.prefix.as_slice() {
+            self.flush(row, postings);
+            self.prefix.clear();
+            self.prefix.extend_from_slice(prefix);
+        }
+        // The name portion also includes the windows that span the final
+        // separator. Internal directory grams are written once for the run.
+        &text[split.saturating_sub(2)..]
+    }
+
+    fn flush(&mut self, end: u32, postings: &mut HashMap<u32, RoaringBitmap>) {
+        if self.first == end {
+            return;
+        }
+        for gram in grams(&self.prefix) {
+            let rows = postings.entry(gram).or_default();
+            if end - self.first == 1 {
+                rows.insert(self.first);
+            } else {
+                rows.insert_range(self.first..end);
+            }
+        }
+        self.first = end;
+    }
 }
 
 impl Default for CharacterPostings {
@@ -421,6 +541,10 @@ impl Index {
         };
         let mut work = 0;
         let mut utf32 = Vec::new();
+        let mut path_run = PathGramRun {
+            prefix: Vec::new(),
+            first: u32::try_from(start).ok()?,
+        };
         let target = if root.is_some() {
             Target::Path
         } else {
@@ -432,7 +556,13 @@ impl Index {
             let text = folded(&original);
             index.characters.insert(&original, &text, row, &mut utf32);
             let gram_count = index.grams.len();
-            for gram in grams(text.as_bytes()) {
+            let text_bytes = text.as_bytes();
+            let suffix = if root.is_some() {
+                path_run.suffix(text_bytes, row, &mut index.grams)
+            } else {
+                text_bytes
+            };
+            for gram in grams(suffix) {
                 index.grams.entry(gram).or_default().insert(row);
             }
             work += text.len() * 4 + (index.grams.len() - gram_count) * 256;
@@ -456,12 +586,19 @@ impl Index {
                 index.extensions.entry(extension).or_default().insert(row);
             }
             if (offset + 1).is_multiple_of(BUDGET_CHECK_ROWS) || work >= BUDGET_CHECK_WORK {
-                let bytes = index.estimated_bytes();
-                budget.account(index.bytes, bytes)?;
-                index.bytes = bytes;
+                if !budget.active() {
+                    return None;
+                }
+                if !budget.unlimited() {
+                    path_run.flush(row + 1, &mut index.grams);
+                    let bytes = index.estimated_bytes();
+                    budget.account(index.bytes, bytes)?;
+                    index.bytes = bytes;
+                }
                 work = 0;
             }
         }
+        path_run.flush(u32::try_from(start + entries.len()).ok()?, &mut index.grams);
         let bytes = index.estimated_bytes();
         budget.account(index.bytes, bytes)?;
         index.bytes = bytes;
@@ -772,7 +909,8 @@ mod tests {
         Cache {
             scopes: VecDeque::new(),
             updates: flume::bounded(1).0,
-            pending: true,
+            queued: None,
+            building: None,
         }
     }
 
@@ -827,9 +965,13 @@ mod tests {
         };
         let initial = limits(100, 200);
         let budget = BuildBudget::new(initial, None);
+        cache.begin(&ScopeKey {
+            source: Arc::downgrade(&entries),
+            path_root: None,
+        });
 
         cache.finish(scope(), None, &budget, limits(200, 500));
-        assert!(!cache.pending);
+        assert!(cache.building.is_none());
         assert!(cache.scopes.is_empty());
 
         let oversized = Arc::new(Index {
@@ -846,5 +988,61 @@ mod tests {
         budget.interrupted.store(true, Ordering::Relaxed);
         cache.finish(scope(), None, &budget, initial);
         assert!(cache.scopes.is_empty());
+    }
+
+    #[test]
+    fn taking_older_job_preserves_next_target_already_queued() {
+        let mut cache = cache();
+        let entries: Arc<[Entry]> = Arc::from([]);
+        let name = ScopeKey {
+            source: Arc::downgrade(&entries),
+            path_root: None,
+        };
+        let path = ScopeKey {
+            source: Arc::downgrade(&entries),
+            path_root: Some(PathBuf::from("root")),
+        };
+        cache.queued = Some(path.clone());
+        cache.begin(&name);
+        assert!(cache.building.as_ref().unwrap().path_root.is_none());
+        assert!(cache.queued.is_some());
+        cache.begin(&path);
+        assert!(cache.building.as_ref().unwrap().path_root.is_some());
+        assert!(cache.queued.is_none());
+    }
+
+    #[test]
+    fn path_gram_runs_include_shared_prefixes_and_name_boundaries() {
+        let separator = std::path::MAIN_SEPARATOR;
+        let names = [
+            format!("上{separator}姓{separator}alpha"),
+            format!("上{separator}姓{separator}beta"),
+            format!("上{separator}姓{separator}gamma"),
+            "root-file".into(),
+            format!("上{separator}別{separator}alpha"),
+            format!("上{separator}姓{separator}alpha"),
+        ];
+        let first = u32::from(u16::MAX) - 1;
+        let mut run = PathGramRun {
+            prefix: Vec::new(),
+            first,
+        };
+        let mut actual = HashMap::<_, RoaringBitmap>::new();
+        let mut expected = HashMap::<_, RoaringBitmap>::new();
+        for (offset, name) in names.iter().enumerate() {
+            let row = first + offset as u32;
+            let suffix = run.suffix(name.as_bytes(), row, &mut actual);
+            for gram in grams(suffix) {
+                actual.entry(gram).or_default().insert(row);
+            }
+            for gram in grams(name.as_bytes()) {
+                expected.entry(gram).or_default().insert(row);
+            }
+            if offset == 1 {
+                run.flush(row + 1, &mut actual);
+            }
+        }
+        run.flush(first + names.len() as u32, &mut actual);
+        assert_eq!(actual, expected);
     }
 }

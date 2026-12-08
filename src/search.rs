@@ -25,13 +25,14 @@ use roaring::RoaringBitmap;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
-use crate::browser::{self, Entry, EntryKind, ListingOptions, RequestKey};
+use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions, RequestKey};
 
 #[cfg(all(test, windows))]
 mod benchmark;
 mod catalogue;
 mod content;
 mod name_index;
+mod path_query;
 
 pub use content::Preview;
 pub(crate) use content::run_extract_worker;
@@ -658,36 +659,92 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
             });
         }
     };
+    if !remote
+        && request.options.regex
+        && request.spec.target == Target::Path
+        && matches!(request.source, Source::Tree { .. })
+        && let Prepared::Name(plan) = &prepared
+        && let Some(path) = path_query::AnchoredPath::parse(&query, !request.options.match_case)
+    {
+        let result = rank_tree(request, plan, Some(&path), report)?;
+        return (!request.cancelled.load(Ordering::Relaxed)).then_some(result);
+    }
     let input = match &request.source {
-        Source::Listing(entries) => Some((entries.clone(), None)),
+        Source::Listing(entries) => Some(CachedRows {
+            entries: entries.clone(),
+            warning: None,
+            metadata: None,
+        }),
         Source::Tree { root, options } if !remote => {
             match catalogue::read(root, *options, &request.cancelled, &mut |_| {})? {
-                catalogue::Read::Ready(entries, warning) => Some((entries, warning)),
+                catalogue::Read::Ready(entries, warning, metadata) => Some(CachedRows {
+                    entries,
+                    warning,
+                    metadata: (!metadata.is_empty()).then_some(metadata),
+                }),
                 catalogue::Read::Direct => None,
             }
         }
         Source::Tree { .. } => None,
     };
     let result = match (prepared, input) {
-        (Prepared::Name(plan), Some((entries, warning))) => {
-            let mut outcome = rank_names(request, &plan, &query, &entries, report)?;
-            outcome.warning = warning;
-            outcome
+        (prepared, Some(cached)) => {
+            search_cached(request, prepared, &query, cached, remote, report)?
         }
-        (Prepared::Content(query), Some((entries, warning))) => {
-            let mut search = ContentSearch::new(request, *query, remote);
-            search.list(&entries, report)?;
-            let mut outcome = search.outcome();
-            outcome.warning = warning;
-            outcome
-        }
-        (Prepared::Name(plan), None) => rank_tree(request, &plan, report)?,
+        (Prepared::Name(plan), None) => rank_tree(request, &plan, None, report)?,
         (Prepared::Content(query), None) => {
             let mut search = ContentSearch::new(request, *query, remote);
             search.tree(report)?
         }
     };
     (!request.cancelled.load(Ordering::Relaxed)).then_some(result)
+}
+
+struct CachedRows {
+    entries: Arc<[Entry]>,
+    warning: Option<String>,
+    metadata: Option<Arc<HashMap<PathBuf, EntryMetadata>>>,
+}
+
+fn search_cached(
+    request: &Request,
+    prepared: Prepared,
+    query: &str,
+    cached: CachedRows,
+    remote: bool,
+    report: &mut Reporter<'_>,
+) -> Option<Outcome> {
+    let metadata = cached.metadata.as_deref();
+    let refresh = |outcome: &mut Outcome| {
+        if let Some(metadata) = metadata {
+            for entry in &mut outcome.entries {
+                if let Some(current) = metadata.get(&entry.path) {
+                    entry.metadata.clone_from(current);
+                }
+            }
+        }
+    };
+    let batch = &mut *report.batch;
+    let mut distribute = |mut outcome| {
+        refresh(&mut outcome);
+        batch(outcome);
+    };
+    let mut report = Reporter {
+        progress: report.progress,
+        batch: &mut distribute,
+        last_batch: report.last_batch,
+    };
+    let mut outcome = match prepared {
+        Prepared::Name(plan) => rank_names(request, &plan, query, &cached.entries, &mut report)?,
+        Prepared::Content(query) => {
+            let mut search = ContentSearch::new(request, *query, remote);
+            search.list(&cached.entries, &mut report)?;
+            search.outcome()
+        }
+    };
+    refresh(&mut outcome);
+    outcome.warning = cached.warning;
+    Some(outcome)
 }
 
 enum Prepared {
@@ -713,6 +770,16 @@ fn scan_tree(
     root: &Path,
     options: ListingOptions,
     cancelled: &AtomicBool,
+    visit: impl FnMut(usize, Entry),
+) -> Option<Option<String>> {
+    walk_tree(root, options, cancelled, None, visit)
+}
+
+fn walk_tree(
+    root: &Path,
+    options: ListingOptions,
+    cancelled: &AtomicBool,
+    path: Option<&path_query::AnchoredPath>,
     mut visit: impl FnMut(usize, Entry),
 ) -> Option<Option<String>> {
     let open_root = || {
@@ -736,7 +803,9 @@ fn scan_tree(
     let mut first_error = None;
 
     // Keep only ancestor iterators, so a wide tree does not queue every directory path.
-    while let Some(directory) = directories.last_mut() {
+    while let Some(index) = directories.len().checked_sub(1) {
+        let directory = &mut directories[index];
+        let depth = index + 1;
         if cancelled.load(Ordering::Relaxed) {
             return None;
         }
@@ -752,6 +821,9 @@ fn scan_tree(
                 continue;
             }
         };
+        if path.is_some_and(|path| !path.accepts(depth, &item.file_name())) {
+            continue;
+        }
         let entry = match Entry::from_dir_entry(&item) {
             Ok(entry) => entry,
             Err(error) => {
@@ -764,14 +836,19 @@ fn scan_tree(
         {
             continue;
         }
-        if entry.kind == EntryKind::Directory && !entry.metadata.is_reparse_point() {
+        if path.is_none_or(|path| path.descend(depth))
+            && entry.kind == EntryKind::Directory
+            && !entry.metadata.is_reparse_point()
+        {
             match fs::read_dir(&entry.path) {
                 Ok(directory) => directories.push(directory),
                 Err(error) => record_error(&mut failures, &mut first_error, error),
             }
         }
-        visit(order, entry);
-        order += 1;
+        if path.is_none_or(|path| path.visit(depth)) {
+            visit(order, entry);
+            order += 1;
+        }
     }
     let warning =
         first_error.map(|error| format!("{failures} 件の項目を検索できませんでした: {error}"));
@@ -783,7 +860,12 @@ fn record_error(failures: &mut usize, first_error: &mut Option<io::Error>, error
     first_error.get_or_insert(error);
 }
 
-fn rank_tree(request: &Request, plan: &MatchPlan, report: &mut Reporter<'_>) -> Option<Outcome> {
+fn rank_tree(
+    request: &Request,
+    plan: &MatchPlan,
+    path: Option<&path_query::AnchoredPath>,
+    report: &mut Reporter<'_>,
+) -> Option<Outcome> {
     let Source::Tree { root, options } = &request.source else {
         return None;
     };
@@ -809,7 +891,7 @@ fn rank_tree(request: &Request, plan: &MatchPlan, report: &mut Reporter<'_>) -> 
         }
         Some(())
     };
-    let warning = scan_tree(root, *options, &request.cancelled, |index, entry| {
+    let warning = walk_tree(root, *options, &request.cancelled, path, |index, entry| {
         if wave.is_empty() {
             start = index;
         }
@@ -973,6 +1055,18 @@ fn rank_names(
     };
     let path =
         (request.spec.target == Target::Path).then(|| request.root().unwrap_or(Path::new("")));
+    if parallel
+        && path.is_some()
+        && request.options.regex
+        && let Some(suffix) = path_query::end_of_name(query, !request.options.match_case)
+        && let Some(index) = name_index::lookup(entries, None)
+        && let Some(rows) = index.regex_candidates(&suffix, false, &request.cancelled)
+        && rows.len() < PARALLEL_THRESHOLD as u64
+    {
+        let mut top = Top::new();
+        work.pass(rows.iter().map(|row| row as usize), &mut top, Some(report))?;
+        return Some(work.outcome(&top));
+    }
     let index = parallel
         .then(|| name_index::lookup(entries, path))
         .flatten();
@@ -1684,6 +1778,75 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn anchored_path_search_matches_full_walk_with_visibility_and_filter() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{
+            Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW},
+            core::PCWSTR,
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("altove-anchored-path-{}", std::process::id()));
+        let program = root.join("Windows").join("Tools");
+        let hidden = program.join("Archive");
+        let rival = root.join("Windows.old").join("Tools");
+        for folder in [&program, &hidden, &rival] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("Runner.exe"), b"fixture").unwrap();
+        }
+        let wide: Vec<_> = hidden.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN) }.unwrap();
+
+        let options = Options {
+            regex: true,
+            ..Options::default()
+        };
+        let mut request = Request {
+            key: RequestKey {
+                view: 1,
+                generation: 1,
+            },
+            query_generation: 1,
+            query: String::new(),
+            options,
+            spec: Spec {
+                target: Target::Path,
+                filter: Filter {
+                    kind: Some(EntryKind::File),
+                    ..Filter::default()
+                },
+                ..Spec::default()
+            },
+            listing_root: None,
+            source: Source::Tree {
+                root: root.clone(),
+                options: ListingOptions::default(),
+            },
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        for pattern in [
+            r"^WINDOWS\\tools\\runner\.exe$",
+            r"^Windows\\Tools\\.*\.exe$",
+        ] {
+            request.query = pattern.into();
+            let plan = MatchPlan::new(pattern, options).unwrap();
+            let mut reporter = Reporter {
+                progress: &mut |_| {},
+                batch: &mut |_| {},
+                last_batch: None,
+            };
+            let scan = rank_tree(&request, &plan, None, &mut reporter).unwrap();
+            let pruned = perform(&request, |_| {}).unwrap();
+            assert!(pruned.warning.is_none());
+            assert_eq!(pruned.entries.len(), 1);
+            assert_eq!(pruned.entries[0].path, program.join("Runner.exe"));
+            assert_eq!(pruned.entries[0].path, scan.entries[0].path);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn finished(events: &flume::Receiver<Event>) -> Finished {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1710,6 +1873,39 @@ mod tests {
         let matches = perform(&request, |count| processed.push(count)).unwrap();
         assert_eq!(processed, [1, 2]);
         assert_eq!(matches.entries.len(), 1);
+    }
+
+    #[test]
+    fn cached_name_search_returns_current_metadata_with_reused_entries() {
+        let path = PathBuf::from("report.txt");
+        let mut entry = Entry::new(path.clone(), "report.txt".into(), EntryKind::File);
+        entry.metadata.size = Some(1);
+        let entries: Arc<[Entry]> = Arc::new([entry]);
+        let request = listing_request("report", entries.clone());
+        let plan = MatchPlan::new("report", request.options).unwrap();
+        let metadata = EntryMetadata {
+            size: Some(2),
+            ..entries[0].metadata.clone()
+        };
+        let result = search_cached(
+            &request,
+            Prepared::Name(plan),
+            "report",
+            CachedRows {
+                entries: entries.clone(),
+                warning: None,
+                metadata: Some(Arc::new(HashMap::from([(path, metadata)]))),
+            },
+            false,
+            &mut Reporter {
+                progress: &mut |_| {},
+                batch: &mut |_| {},
+                last_batch: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(entries[0].metadata.size, Some(1));
+        assert_eq!(result.entries[0].metadata.size, Some(2));
     }
 
     fn listing_request(query: &str, entries: Arc<[Entry]>) -> Request {

@@ -14,6 +14,8 @@ struct Run {
     warmups: usize,
     #[serde(default)]
     live: bool,
+    #[serde(default)]
+    index_settle_seconds: u64,
     cases: Vec<Case>,
 }
 
@@ -42,6 +44,7 @@ struct Timing {
 struct Results<'a> {
     cold: Timing,
     cold_cpu_ms: f64,
+    preparation_ms: f64,
     unlimited_index_memory: bool,
     warm: Vec<CaseResults<'a>>,
 }
@@ -79,6 +82,7 @@ fn search_case(
     root: &Path,
     generation: u64,
     case: &Case,
+    live: bool,
 ) -> Timing {
     let key = RequestKey {
         view: 1,
@@ -136,7 +140,7 @@ fn search_case(
                 let cpu_ms = process_cpu_ms() - cpu_started;
                 if let Some(expected) = &case.expected {
                     assert!(
-                        result.warning.is_none(),
+                        live || result.warning.is_none(),
                         "{}: {:?}",
                         case.id,
                         result.warning
@@ -151,16 +155,49 @@ fn search_case(
                                 .expect("result escaped benchmark scope")
                         })
                         .collect();
-                    actual.sort_unstable();
                     let mut expected: Vec<_> = expected.iter().map(PathBuf::as_path).collect();
-                    expected.sort_unstable();
-                    assert_eq!(actual, expected, "Altove result paths for {}", case.id);
+                    if live {
+                        let normalized = |paths: Vec<&Path>| {
+                            let mut paths: Vec<_> = paths
+                                .into_iter()
+                                .map(|path| path.to_string_lossy().to_ascii_lowercase())
+                                .collect();
+                            paths.sort_unstable();
+                            paths
+                        };
+                        let actual = normalized(actual);
+                        let expected = normalized(expected);
+                        assert!(
+                            actual == expected,
+                            "{} returned a different path set (Altove {}, Everything {})",
+                            case.id,
+                            actual.len(),
+                            expected.len()
+                        );
+                    } else {
+                        actual.sort_unstable();
+                        expected.sort_unstable();
+                        assert_eq!(actual, expected, "Altove result paths for {}", case.id);
+                    }
                 }
+                let warning = result.warning.map(|warning| {
+                    if live && case.expected.is_some() {
+                        if let Some(count) = warning.split_whitespace().next()
+                            && let Ok(count) = count.parse::<usize>()
+                        {
+                            format!("{count} unreadable scopes")
+                        } else {
+                            "Incomplete live scope".into()
+                        }
+                    } else {
+                        warning
+                    }
+                });
                 let timing = Timing {
                     first_ms: first.unwrap_or(finished).as_secs_f64() * 1_000.0,
                     finished_ms: finished.as_secs_f64() * 1_000.0,
                     count: result.entries.len(),
-                    warning: result.warning,
+                    warning,
                     cpu_ms,
                 };
                 if case.expected.is_none() {
@@ -189,17 +226,20 @@ fn everything_comparison() {
     let mut generation = 0;
     let mut search_case = |case: &Case| {
         generation += 1;
-        search_case(&search, &events, &run.root, generation, case)
+        search_case(&search, &events, &run.root, generation, case, run.live)
     };
     let cpu_started = process_cpu_ms();
     let cold = search_case(&run.cases[0]);
     let cold_cpu_ms = process_cpu_ms() - cpu_started;
+    let preparation_started = Instant::now();
     for _ in 0..run.warmups {
         for case in &run.cases {
             search_case(case);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    std::thread::sleep(Duration::from_secs(run.index_settle_seconds));
+    let preparation_ms = preparation_started.elapsed().as_secs_f64() * 1_000.0;
     let mut warm = run
         .cases
         .iter()
@@ -216,6 +256,7 @@ fn everything_comparison() {
     let bytes = serde_json::to_vec(&Results {
         cold,
         cold_cpu_ms,
+        preparation_ms,
         unlimited_index_memory: index_memory_limits().catalogue == usize::MAX,
         warm,
     })

@@ -19,6 +19,15 @@ pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -Rows 100000 -Repetition
 - `ALTOVE_TEST_CATALOGUE_THREADS` に `1` などを設定すると、テスト実行ファイルのディレクトリ索引ワーカー数を指定できる。同じ実行ファイルとデータで、各ワーカー数の計測順を入れ替えて比較する。
 - 比較スクリプトはテストプロセス内の索引メモリ上限を解除する。通常起動の既定値で比較する場合は `-UseDefaultIndexMemoryLimit` を指定する。
 
+## 実機の C:\ ドライブを比較
+
+```powershell
+pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -LiveCDrive -Repetitions 60 -Warmups 12 -IndexSettleSeconds 15
+pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -LiveCDrive -EverythingOnly -Repetitions 60
+```
+
+`-LiveCDrive` は実行中の Everything の既定インスタンスを使う。C:\ を検索し、C:\Windows 配下にある既知ファイルの名前完全一致・部分一致、パス完全一致・正規表現・末尾一致、0 件の検索を比較する。毎回、大小文字を区別せず結果パスの集合が一致することを検証する。レポートには一致件数と検索時間を記録する。`-IndexSettleSeconds` は Altove のウォームアップ後、計測開始前にバックグラウンド構築へ与える秒数。`-EverythingOnly` は Everything の応答時間を測る。
+
 ## Windows での測定例
 
 Ryzen 7 7800X3D（8 コア・16 論理プロセッサ）、NTFS、既定のメモリ上限を使った Altove Release と Everything 1.4.1.1028 の分離フォルダー索引。1 条件につき 60 回測定し、全試行で結果パスの集合が一致した。表の各範囲は 10 条件それぞれの p95 の最小値と最大値。

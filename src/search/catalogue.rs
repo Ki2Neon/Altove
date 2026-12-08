@@ -24,16 +24,19 @@ use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
 const MAX_SCOPES: usize = 8;
 const DISK_LIMIT: u64 = 256 * 1024 * 1024;
 const DISK_CACHE: usize = 16 * 1024 * 1024;
-const MAX_DIRTY_PATHS: usize = 128;
+const MAX_DIRTY_PATHS: usize = 4_096;
+const MAX_METADATA_OVERRIDES: usize = 65_536;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEBOUNCE: Duration = Duration::from_millis(75);
 const DIRECTORIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("directories_v1");
 const SCOPES: TableDefinition<&[u8], (u64, u64)> = TableDefinition::new("scopes_v1");
 
 pub(super) enum Read {
-    Ready(Arc<[Entry]>, Option<String>),
+    Ready(Arc<[Entry]>, Option<String>, Arc<MetadataOverrides>),
     Direct,
 }
+
+pub(super) type MetadataOverrides = HashMap<PathBuf, EntryMetadata>;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -89,10 +92,13 @@ impl Dirty {
     }
 
     fn merge(&mut self, next: Self) {
-        self.all |= next.all;
+        if self.all || next.all {
+            *self = Self::all();
+            return;
+        }
         self.dirs.extend(next.dirs);
         self.subtrees.extend(next.subtrees);
-        if self.all || self.dirs.len() + self.subtrees.len() > MAX_DIRTY_PATHS {
+        if self.dirs.len() + self.subtrees.len() > MAX_DIRTY_PATHS {
             *self = Self::all();
         }
     }
@@ -100,13 +106,19 @@ impl Dirty {
     fn contains(&self, path: &Path) -> bool {
         self.all
             || self.dirs.contains(path)
-            || self.subtrees.iter().any(|root| path.starts_with(root))
+            || (!self.subtrees.is_empty()
+                && path
+                    .ancestors()
+                    .any(|parent| self.subtrees.contains(parent)))
     }
 }
 
+#[derive(Clone)]
 struct Snapshot {
     directories: Arc<Directories>,
     rows: Arc<[Entry]>,
+    metadata: Arc<MetadataOverrides>,
+    metadata_memory: usize,
     warning: Option<String>,
     memory: usize,
 }
@@ -357,7 +369,11 @@ fn read_scope(
         }
         if !state.running && state.dirty.is_none() {
             if let Some(snapshot) = &state.snapshot {
-                return Some(Read::Ready(snapshot.rows.clone(), snapshot.warning.clone()));
+                return Some(Read::Ready(
+                    snapshot.rows.clone(),
+                    snapshot.warning.clone(),
+                    snapshot.metadata.clone(),
+                ));
             }
             return Some(Read::Direct);
         }
@@ -478,10 +494,13 @@ fn classify_change(root: &Path, event: notify::Result<notify::Event>) -> Option<
     let Ok(event) = event else {
         return Some(Dirty::all());
     };
+    if event.need_rescan() {
+        return Some(Dirty::all());
+    }
     if matches!(event.kind, EventKind::Access(_)) {
         return None;
     }
-    if event.need_rescan() || event.paths.is_empty() {
+    if event.paths.is_empty() {
         return Some(Dirty::all());
     }
     let mut dirty = Dirty::default();
@@ -633,6 +652,13 @@ fn rebuild_scope(
     // A restart requires live enumeration even with a disk snapshot. Loading an
     // old manifest before that enumeration adds work without establishing validity.
     let snapshot = watch_ready.then(|| {
+        if let Some(previous) = previous.as_ref()
+            && !dirty.all
+            && previous.memory <= limit()
+            && let Some(updated) = reconcile_metadata(&scope.key, previous, &dirty, preempt, limit)?
+        {
+            return Ok(updated);
+        }
         scan(
             &scope.key,
             previous.as_ref(),
@@ -673,10 +699,30 @@ fn rebuild_scope(
             return None;
         }
     };
+    #[cfg(test)]
+    if std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX").is_some() {
+        let reused_rows = previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(&snapshot.rows, &previous.rows));
+        eprintln!(
+            "catalogue rows {}, reused {}, overrides {}, dirty dirs {}, dirty subtrees {}, full {}",
+            snapshot.rows.len(),
+            reused_rows,
+            snapshot.metadata.len(),
+            dirty.dirs.len(),
+            dirty.subtrees.len(),
+            dirty.all,
+        );
+    }
     state.snapshot = Some(snapshot);
     let persist = state
         .snapshot
         .as_ref()
+        .filter(|snapshot| {
+            previous
+                .as_ref()
+                .is_none_or(|previous| !Arc::ptr_eq(&snapshot.rows, &previous.rows))
+        })
         .filter(|snapshot| snapshot.warning.is_none() && state.dirty.is_none())
         .map(|snapshot| snapshot.directories.clone());
     enqueue(scope, &mut state);
@@ -689,6 +735,183 @@ fn rebuild_scope(
 enum ScanAbort {
     Preempted,
     MemoryLimit(usize),
+}
+
+fn reconcile_metadata(
+    key: &Key,
+    previous: &Snapshot,
+    dirty: &Dirty,
+    preempt: &(dyn Fn() -> bool + Sync),
+    limit: &(dyn Fn() -> usize + Sync),
+) -> Result<Option<Snapshot>, ScanAbort> {
+    let processed = AtomicUsize::new(0);
+    let progress = ScanProgress {
+        memory: AtomicUsize::new(0),
+        processed: &processed,
+        should_stop: preempt,
+        limit,
+    };
+    // A watched directory can have different ACLs even when its parent's
+    // listing is unchanged. Treat any possibly visible directory as dirty.
+    for subtree in &dirty.subtrees {
+        progress.check()?;
+        let Some(parent) = subtree.parent().filter(|path| dirty.dirs.contains(*path)) else {
+            return Ok(None);
+        };
+        if let Some(entries) = previous.directories.get(parent)
+            && might_list_directory(entries, subtree)
+        {
+            return Ok(None);
+        }
+    }
+    let mut snapshot = previous.clone();
+    for path in &dirty.dirs {
+        progress.check()?;
+        let reachable = directory_reachable(key, path);
+        match previous.directories.get(path) {
+            Some(expected) if matches!(reachable, Ok(true)) => {
+                let (current, error) = read_dir(path, key.options(), &progress)?;
+                if error.is_some() || current.len() != expected.len() {
+                    return Ok(None);
+                }
+                for (current, base) in current.into_iter().zip(expected.iter()) {
+                    if current.path != base.path
+                        || current.name != base.name
+                        || current.kind != base.kind
+                        || current.metadata.attributes != base.metadata.attributes
+                    {
+                        return Ok(None);
+                    }
+                    let latest = snapshot
+                        .metadata
+                        .get(&current.path)
+                        .unwrap_or(&base.metadata);
+                    if &current.metadata != latest {
+                        let overrides = Arc::make_mut(&mut snapshot.metadata);
+                        if current.metadata == base.metadata {
+                            overrides.remove(&current.path);
+                        } else {
+                            overrides.insert(current.path, current.metadata);
+                            if overrides.len() > MAX_METADATA_OVERRIDES {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+            None if matches!(reachable, Ok(false)) && previously_excluded(previous, path) => {}
+            _ => return Ok(None),
+        }
+    }
+
+    if !Arc::ptr_eq(&snapshot.metadata, &previous.metadata) {
+        if snapshot.metadata.is_empty() {
+            snapshot.metadata = Arc::default();
+        }
+        snapshot.metadata_memory = metadata_memory(&snapshot.metadata);
+        snapshot.memory = previous.memory - previous.metadata_memory + snapshot.metadata_memory;
+        if snapshot.memory > limit() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(snapshot))
+}
+
+fn metadata_memory(overrides: &MetadataOverrides) -> usize {
+    overrides.capacity() * (size_of::<(PathBuf, EntryMetadata)>() + 1)
+        + overrides
+            .keys()
+            .map(|path| path.as_os_str().len())
+            .sum::<usize>()
+}
+
+fn previously_excluded(snapshot: &Snapshot, path: &Path) -> bool {
+    let mut child = path;
+    for parent in path.ancestors().skip(1) {
+        if let Some(entries) = snapshot.directories.get(parent) {
+            return !might_list_directory(entries, child);
+        }
+        child = parent;
+    }
+    false
+}
+
+fn might_list_directory(entries: &[Entry], path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return true;
+    };
+    if let Some(exact) = entries.iter().find(|entry| entry.name == name) {
+        return can_descend(exact);
+    }
+    #[cfg(windows)]
+    let maybe_short_name = {
+        use std::os::windows::ffi::OsStrExt;
+        name.encode_wide().take(13).count() <= 12
+    };
+    #[cfg(not(windows))]
+    let maybe_short_name = false;
+    entries
+        .iter()
+        .filter(|entry| can_descend(entry))
+        .any(|entry| {
+            if cfg!(windows) {
+                // Watch events can contain a short alias instead of the enumerated name.
+                maybe_short_name
+                    || entry.name.eq_ignore_ascii_case(name)
+                    || (!entry.name.as_encoded_bytes().is_ascii()
+                        && !name.as_encoded_bytes().is_ascii())
+            } else {
+                false
+            }
+        })
+}
+
+fn directory_reachable(key: &Key, path: &Path) -> io::Result<bool> {
+    let relative = path.strip_prefix(&key.root).map_err(io::Error::other)?;
+    let mut ancestor = key.root.clone();
+    let root = fs::symlink_metadata(&ancestor)?;
+    if !root.is_dir() || is_reparse(&root) {
+        return Ok(false);
+    }
+    for name in relative.components() {
+        ancestor.push(name);
+        if is_cache_path(&ancestor) {
+            return Ok(false);
+        }
+        let metadata = match fs::symlink_metadata(&ancestor) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_dir()
+            || is_reparse(&metadata)
+            || !directory_visible(&metadata, key.options())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn directory_visible(metadata: &fs::Metadata, options: ListingOptions) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        options.is_visible(&Entry {
+            path: PathBuf::new(),
+            name: Default::default(),
+            kind: EntryKind::Directory,
+            metadata: EntryMetadata {
+                attributes: metadata.file_attributes(),
+                ..EntryMetadata::default()
+            },
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (metadata, options);
+        true
+    }
 }
 
 fn scan(
@@ -711,10 +934,18 @@ fn scan(
     let mut failures = 0;
     let mut first_error = None;
     let mut incomplete = HashSet::new();
+    // A new base snapshot must include current metadata for directories whose
+    // rows carried overrides on top of the old base.
+    let metadata_parents = previous
+        .filter(|_| !dirty.all)
+        .into_iter()
+        .flat_map(|snapshot| snapshot.metadata.keys())
+        .filter_map(|path| path.parent())
+        .collect::<HashSet<_>>();
     let open_dir = |path: PathBuf| {
         progress.check()?;
         if let Some(entries) = previous
-            .filter(|_| !dirty.contains(&path))
+            .filter(|_| !dirty.contains(&path) && !metadata_parents.contains(path.as_path()))
             .and_then(|snapshot| snapshot.directories.get(&path))
         {
             progress.record(entries.iter().map(entry_memory).sum(), entries.len())?;
@@ -786,6 +1017,8 @@ fn scan(
     Ok(Snapshot {
         directories: Arc::new(opened),
         rows: rows.into(),
+        metadata: Arc::default(),
+        metadata_memory: 0,
         warning: first_error
             .map(|error| format!("{failures} 件の範囲を検索できませんでした: {error}")),
         memory: progress.memory.into_inner(),
@@ -1216,6 +1449,169 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_reuses_identical_rows_after_a_file_notification() {
+        use notify::event::ModifyKind;
+
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let file = root.join("note.txt");
+        fs::write(&file, b"fixture").unwrap();
+        let scope = Arc::new(Scope::new(Key::new(
+            root.clone(),
+            ListingOptions::default(),
+        )));
+        rebuild_scope(&scope, &|| false, &unbounded).unwrap();
+        let before = scope
+            .state
+            .lock()
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .rows
+            .clone();
+
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(file.clone());
+        scope.state.lock().unwrap().dirty = classify_change(root, Ok(event));
+        assert!(rebuild_scope(&scope, &|| false, &unbounded).is_none());
+        let state = scope.state.lock().unwrap();
+        let after = state.snapshot.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&before, &after.rows));
+        assert!(after.metadata.is_empty());
+    }
+
+    #[test]
+    fn catalogue_updates_file_metadata_without_replacing_candidate_rows() {
+        use notify::event::ModifyKind;
+
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let directory = root.join("directory");
+        let file = root.join("note.txt");
+        fs::create_dir(&directory).unwrap();
+        fs::write(&file, b"fixture").unwrap();
+        let key = Key::new(root.clone(), ListingOptions::default());
+        let processed = AtomicUsize::new(0);
+        let before = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
+        let dirty = |path: PathBuf| {
+            let event = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path);
+            classify_change(root, Ok(event)).unwrap()
+        };
+        assert!(
+            reconcile_metadata(&key, &before, &dirty(directory), &|| false, &unbounded)
+                .unwrap()
+                .is_none()
+        );
+        let base = &before
+            .rows
+            .iter()
+            .find(|entry| entry.path == file)
+            .unwrap()
+            .metadata;
+        fs::write(&file, b"new file length").unwrap();
+        let changed = dirty(file.clone());
+        assert!(
+            reconcile_metadata(&key, &before, &changed, &|| false, &|| before.memory)
+                .unwrap()
+                .is_none()
+        );
+        let updated = reconcile_metadata(&key, &before, &changed, &|| false, &unbounded)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&before.rows, &updated.rows));
+        assert_eq!(updated.metadata[&file].size, Some(15));
+        assert!(updated.memory > before.memory);
+
+        fs::write(&file, b"fixture").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(base.modified.unwrap()))
+            .unwrap();
+        let restored = reconcile_metadata(&key, &updated, &changed, &|| false, &unbounded)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&before.rows, &restored.rows));
+        assert!(restored.metadata.is_empty());
+        assert_eq!(restored.memory, before.memory);
+    }
+
+    #[test]
+    fn catalogue_reenumerates_override_parents_when_rebuilding_rows() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let edited = root.join("edited");
+        let added = root.join("added");
+        let file = edited.join("note.txt");
+        fs::create_dir(&edited).unwrap();
+        fs::create_dir(&added).unwrap();
+        fs::write(&file, b"before").unwrap();
+        let key = Key::new(root.clone(), ListingOptions::default());
+        let processed = AtomicUsize::new(0);
+        let original = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
+        fs::write(&file, b"updated file length").unwrap();
+        let changed = Dirty {
+            dirs: HashSet::from([edited]),
+            ..Dirty::default()
+        };
+        let first = reconcile_metadata(&key, &original, &changed, &|| false, &unbounded)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.metadata[&file].size, Some(19));
+        fs::write(added.join("new.txt"), b"new file").unwrap();
+        let structural = Dirty {
+            dirs: HashSet::from([added]),
+            ..Dirty::default()
+        };
+        assert!(
+            reconcile_metadata(&key, &first, &structural, &|| false, &unbounded)
+                .unwrap()
+                .is_none()
+        );
+        let rebuilt = scan(
+            &key,
+            Some(&first),
+            &structural,
+            &processed,
+            &|| false,
+            &unbounded,
+        )
+        .unwrap();
+        assert!(rebuilt.metadata.is_empty());
+        assert_eq!(
+            rebuilt
+                .rows
+                .iter()
+                .find(|entry| entry.path == file)
+                .unwrap()
+                .metadata
+                .size,
+            Some(19)
+        );
+    }
+
+    #[test]
+    fn catalogue_keeps_detail_until_the_dirty_limit_is_exceeded() {
+        let root = Path::new("root");
+        let mut dirty = Dirty::default();
+        let items = (0..MAX_DIRTY_PATHS).map(|row| root.join(row.to_string()));
+        dirty.merge(Dirty {
+            subtrees: items.collect(),
+            ..Dirty::default()
+        });
+        assert!(!dirty.all);
+        assert!(dirty.contains(&root.join("0").join("child")));
+        assert!(!dirty.contains(&root.join("unchanged")));
+        dirty.merge(Dirty {
+            dirs: HashSet::from([root.to_owned()]),
+            ..Dirty::default()
+        });
+        assert!(dirty.all);
+        assert!(dirty.contains(&root.join("unchanged")));
+    }
+
+    #[test]
     fn parallel_catalogue_preserves_depth_first_rows_and_resets_progress() {
         let fixture = Fixture::new();
         for number in 0..16 {
@@ -1336,16 +1732,18 @@ mod tests {
             state.snapshot = Some(Snapshot {
                 directories: Arc::new(Directories::new()),
                 rows: Arc::from([]),
+                metadata: Arc::default(),
+                metadata_memory: 0,
                 warning: None,
                 memory: 0,
             });
         });
-        assert!(matches!(result, Some(Read::Ready(_, None))));
+        assert!(matches!(result, Some(Read::Ready(_, None, _))));
         assert!(matches!(
             read_scope(&scope, &cancelled, &mut |_| panic!(
                 "warm read reported progress"
             )),
-            Some(Read::Ready(_, None))
+            Some(Read::Ready(_, None, _))
         ));
     }
 
