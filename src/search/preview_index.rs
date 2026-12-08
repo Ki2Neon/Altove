@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, atomic::Ordering},
@@ -7,9 +8,9 @@ use std::{
 };
 
 use super::{
-    Entry, Event, ListingOptions, MATCHER, MatchPlan, Outcome, Rank, Request, RowOrder, Source,
-    Target, Top, catalogue, completion, disk_index, entry_text, name_index, open_tree_directory,
-    path_query, tree_folder, visible_tree_entry,
+    Entry, EntryKind, Event, ListingOptions, MatchPlan, Options, Outcome, Rank, Request, RowOrder,
+    Source, Target, Top, catalogue, completion, disk_index, entry_text, name_index,
+    open_tree_directory, path_query, tree_folder, visible_tree_entry,
 };
 
 const PREVIEW_TIME: Duration = Duration::from_secs(2);
@@ -134,6 +135,23 @@ pub(super) fn schedule(request: &Request, output: &flume::Sender<Event>) -> Opti
     Some(Pending(pending))
 }
 
+fn candidate_literal<'a>(query: &'a str, options: Options, plan: &MatchPlan) -> Cow<'a, str> {
+    if options.regex {
+        Cow::Owned(name_index::preview_literal(query, !options.match_case))
+    } else if matches!(plan, MatchPlan::Terms { .. }) {
+        // Every successful match contains each term. Choose one without
+        // forcing the original query's word order or spacing onto filenames.
+        Cow::Borrowed(
+            query
+                .split_whitespace()
+                .max_by_key(|term| term.len())
+                .unwrap_or_default(),
+        )
+    } else {
+        Cow::Borrowed(query)
+    }
+}
+
 fn render_candidate_batch(job: Job) {
     let request = &job.request;
     let Source::Tree { root, options } = &request.source else {
@@ -151,61 +169,45 @@ fn render_candidate_batch(job: Job) {
     {
         return;
     }
-    let Ok(plan) = MatchPlan::new(&query, request.options) else {
+    let Ok(plan) = MatchPlan::new(&query, request.options, request.spec.target) else {
         return;
     };
-    let literal = if request.options.regex {
-        name_index::preview_literal(&query, !request.options.match_case)
-    } else {
-        query.into_owned()
-    };
+    let literal = candidate_literal(&query, request.options, &plan);
     let deadline = Instant::now() + PREVIEW_TIME;
     let stop = || Instant::now() >= deadline || !still_pending();
     let mut batch = PreviewBatch::new(&job);
-    MATCHER.with_borrow_mut(|matcher| {
-        let mut mode = plan.matcher(matcher);
-        let mut seen = HashSet::new();
-        let mut checked = 0;
-        for prefix in [literal.as_str(), ""] {
-            let visit = |relative: PathBuf| {
-                let expected = if request.spec.target == Target::Path {
-                    Some(relative.as_os_str())
-                } else {
-                    relative.file_name()
-                };
-                if let Some(expected) = expected
-                    && mode
-                        .rank_in_order(RowOrder::base(checked), &expected.to_string_lossy(), false)
-                        .is_some()
-                    && seen.insert(relative.clone())
-                {
-                    checked += 1;
-                    if let Some(entry) = verify(root, &relative, *options, &stop)
-                        && request.spec.filter.matches(&entry)
-                        && let Some(rank) = mode.rank_in_order(
-                            RowOrder::base(checked),
-                            &entry_text(&entry, request.spec.target, Some(root)),
-                            false,
-                        )
-                    {
-                        batch.insert(rank, entry);
-                    }
-                }
-                !stop() && checked < MAX_LIVE_CHECKS
-            };
-            let found_scope =
-                disk_index::candidates(root, *options, request.spec.target, prefix, stop, visit);
-            if !matches!(found_scope, Ok(true))
-                || !batch.top.is_empty()
-                || stop()
-                || prefix.is_empty()
-                || request.options.regex
-                || request.options.whole_word
+    let mut mode = plan.matcher();
+    let mut seen = HashSet::new();
+    let mut checked = 0;
+    let visit = |relative: PathBuf| {
+        let expected = if request.spec.target == Target::Path {
+            Some(relative.as_os_str())
+        } else {
+            relative.file_name()
+        };
+        // The cached path has no kind. Let possible extensions participate in
+        // the pre-check and use the live entry's kind for the final match.
+        if let Some(expected) = expected
+            && mode
+                .rank_in_order(RowOrder::base(checked), &expected.to_string_lossy(), true)
+                .is_some()
+            && seen.insert(relative.clone())
+        {
+            checked += 1;
+            if let Some(entry) = verify(root, &relative, *options, &stop)
+                && request.spec.filter.matches(&entry)
+                && let Some(rank) = mode.rank_in_order(
+                    RowOrder::base(checked),
+                    &entry_text(&entry, request.spec.target, Some(root)),
+                    entry.kind == EntryKind::File,
+                )
             {
-                break;
+                batch.insert(rank, entry);
             }
         }
-    });
+        !stop() && checked < MAX_LIVE_CHECKS
+    };
+    let _ = disk_index::candidates(root, *options, request.spec.target, &literal, stop, visit);
     batch.finish();
 }
 
@@ -356,8 +358,28 @@ mod tests {
     }
 
     #[test]
+    fn preview_seeds_unordered_terms_with_one_required_word() {
+        let query = "Q3\u{3000}報告";
+        let options = Options::default();
+        let plan = MatchPlan::new(query, options, Target::Name).unwrap();
+        assert_eq!(candidate_literal(query, options, &plan), "報告");
+        assert!(
+            plan.matcher()
+                .rank_in_order(RowOrder::base(0), "報告 Q3.txt", true)
+                .is_some()
+        );
+
+        let options = Options {
+            whole_word: true,
+            ..options
+        };
+        let plan = MatchPlan::new(query, options, Target::Name).unwrap();
+        assert_eq!(candidate_literal(query, options, &plan), query);
+    }
+
+    #[test]
     fn preview_delivers_first_row_before_finishing_ranked_batch() {
-        use super::super::{EntryKind, Options, RequestKey, Spec};
+        use super::super::{RequestKey, Spec};
         use std::sync::atomic::AtomicBool;
 
         let (output, events) = flume::bounded(2);

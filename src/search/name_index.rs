@@ -12,7 +12,6 @@ use std::{
     time::Duration,
 };
 
-use nucleo_matcher::{Utf32Str, chars, pattern::Pattern};
 use rayon::prelude::*;
 use regex_syntax::hir::{Class, Hir, HirKind};
 use roaring::RoaringBitmap;
@@ -443,11 +442,11 @@ impl Default for CharacterPostings {
 }
 
 impl CharacterPostings {
-    fn insert(&mut self, text: &str, folded: &str, row: u32, utf32: &mut Vec<char>) {
-        if text.is_ascii() {
+    fn insert(&mut self, folded: &str, row: u32) {
+        if folded.is_ascii() {
             let mut mask = 0_u128;
-            for byte in text.bytes() {
-                mask |= 1 << byte.to_ascii_lowercase();
+            for byte in folded.bytes() {
+                mask |= 1 << byte;
             }
             while mask != 0 {
                 self.rows[mask.trailing_zeros() as usize].insert(row);
@@ -455,29 +454,10 @@ impl CharacterPostings {
             }
             return;
         }
-        // Literal matching uses Unicode lowercase while nucleo scores the
-        // grapheme heads produced by Utf32Str with per-atom normalization.
         let mut mask = [0_u64; CHARACTER_SLOTS / u64::BITS as usize];
-        let mut include = |character| {
+        for character in folded.chars() {
             let slot = character_slot(character);
             mask[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
-        };
-        for character in folded.chars() {
-            include(character);
-        }
-        for character in Utf32Str::new(text, utf32).chars() {
-            include(character);
-            if character.is_ascii() {
-                continue;
-            }
-            include(chars::to_lower_case(character));
-            let normalized = chars::normalize(character);
-            if normalized != character {
-                include(normalized);
-                if !normalized.is_ascii() {
-                    include(chars::to_lower_case(normalized));
-                }
-            }
         }
         for (base, mut bits) in self.rows.chunks_exact_mut(u64::BITS as usize).zip(mask) {
             while bits != 0 {
@@ -595,7 +575,6 @@ impl Index {
             ..Self::default()
         };
         let mut work = 0;
-        let mut utf32 = Vec::new();
         let mut fold_buffer = String::new();
         let exact_hasher = &*EXACT_FINGERPRINTS;
         let mut path_run = PathGramRun {
@@ -616,7 +595,7 @@ impl Index {
                 fold_into(&original, &mut fold_buffer);
                 &fold_buffer
             };
-            index.characters.insert(&original, text, row, &mut utf32);
+            index.characters.insert(text, row);
             let gram_count = index.grams.len();
             let text_bytes = text.as_bytes();
             let suffix = if root.is_some() {
@@ -724,6 +703,8 @@ impl Index {
         self.exact[0].insert(exact_fingerprint(query), ExactRows::Many(rows));
     }
 
+    // A short folded literal uses character buckets. The matcher still
+    // checks the complete literal because these buckets can overmatch.
     pub(super) fn contains(
         &self,
         query: &str,
@@ -736,21 +717,6 @@ impl Index {
         grams.sort_unstable();
         grams.dedup();
         self.candidate_rows(grams, cancelled)
-    }
-
-    pub(super) fn fuzzy_candidates(
-        &self,
-        pattern: &Pattern,
-        cancelled: &AtomicBool,
-    ) -> Option<Cow<'_, RoaringBitmap>> {
-        self.characters.candidates(
-            pattern
-                .atoms
-                .iter()
-                .filter(|atom| !atom.negative)
-                .flat_map(|atom| atom.needle_text().chars()),
-            cancelled,
-        )
     }
 
     pub(super) fn regex_candidates(
@@ -1066,6 +1032,18 @@ mod tests {
             Some("ä")
         );
         assert!(extension(&entry("folder.txt", EntryKind::Directory)).is_none());
+    }
+
+    #[test]
+    fn literal_candidates_keep_short_unicode_and_expanding_case_folds() {
+        let entries = ["É.txt", "E.txt", "K.txt", "İ.txt"]
+            .map(|name| Entry::new(PathBuf::from(name), name.into(), EntryKind::File));
+        let index = Index::serial_for_test(&entries, None);
+        let cancelled = AtomicBool::new(false);
+        for (term, row) in [("É", 0), ("E", 1), ("K", 2), ("İ", 3)] {
+            let candidates = index.contains(&folded(term), &cancelled).unwrap();
+            assert!(candidates.iter().eq([row]), "{term}: {candidates:?}");
+        }
     }
 
     #[test]

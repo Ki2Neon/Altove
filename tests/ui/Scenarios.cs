@@ -190,7 +190,7 @@ namespace Altove.UiTests
         {
             string root = Directory.CreateDirectory(Path.Combine(artifacts, "nested-search")).FullName;
             string child = Directory.CreateDirectory(Path.Combine(root, "child", "deep")).FullName;
-            File.WriteAllText(Path.Combine(child, "z-match.txt"), "Nested search fixture");
+            File.WriteAllText(Path.Combine(child, "z match.txt"), "Nested search fixture");
             using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
             IntPtr owner = desktop.WaitForWindow("nested-search");
             WaitForWatchedListing(desktop);
@@ -222,7 +222,7 @@ namespace Altove.UiTests
             ExpectToggle("nested-search-on", DraculaSelected);
             int listings = Listings();
             File.WriteAllText(Path.Combine(root, "root-note.txt"), "Triggers a direct listing notification");
-            File.WriteAllText(Path.Combine(child, "z-after.txt"), "Changed while nested search was active");
+            File.WriteAllText(Path.Combine(child, "z after.txt"), "Changed while nested search was active");
             WaitForState(() => Results(2) > 0, "Nested search did not refresh for an external change.");
             if (Listings() != listings)
                 throw new InvalidOperationException("A change notification reloaded the hidden folder listing.");
@@ -239,8 +239,8 @@ namespace Altove.UiTests
             const int folderCount = 42;
             string root = Directory.CreateDirectory(Path.Combine(artifacts, "search-history-root")).FullName;
             for (int i = 0; i < folderCount; i++)
-                Directory.CreateDirectory(Path.Combine(root, $"z-folder-{i:00}"));
-            string last = $"z-folder-{folderCount - 1:00}";
+                Directory.CreateDirectory(Path.Combine(root, $"z folder {i:00}"));
+            string last = $"z folder {folderCount - 1:00}";
             Directory.CreateDirectory(Path.Combine(root, last, "explore-child"));
             using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
             IntPtr owner = desktop.WaitForWindow("search-history-root");
@@ -288,7 +288,11 @@ namespace Altove.UiTests
         private static void SearchOptions(string executable, string artifacts)
         {
             string root = Directory.CreateDirectory(Path.Combine(artifacts, "search-options")).FullName;
-            foreach (string file in new[] { "cat.txt", "catalog.txt", "Cat-01.txt", "dog.txt" })
+            foreach (string file in new[]
+            {
+                "cat.txt", "catalog.txt", "Cat-01.txt", "dog.txt",
+                "報告 月次.txt", "月次 報告.txt", "報告 年次.txt", "月次報告.txt", "報告 月次集計.txt", "月次 集計.txt", "報告.txt",
+            })
                 File.WriteAllText(Path.Combine(root, file), "Search option fixture");
             using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
             IntPtr owner = desktop.WaitForWindow("search-options");
@@ -313,17 +317,28 @@ namespace Altove.UiTests
                 desktop.Click(owner, Center(offset), y);
                 WaitForState(() => SearchResultCount(desktop, results) > previous, error);
             }
+            void Search(string value, int results, string error)
+            {
+                int previous = SearchResultCount(desktop, results);
+                desktop.Chord(owner, ConsoleModifiers.Control, 'F');
+                desktop.TypeText(owner, value);
+                WaitForState(() => SearchResultCount(desktop, results) > previous, error);
+            }
 
-            desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
-            desktop.TypeText(owner, "cat");
-            WaitForState(() => SearchResultCount(desktop, 3) > 0, "The plain query did not find the partial and case-insensitive matches.");
+            Search("報告  月次", 2, "The exact name query did not require both complete terms.");
+            Search("月次\u3000報告", 2, "Exact terms did not support reversed order and an ideographic space.");
+            Search("報告 月次 txt", 2, "The extension was not available as an exact term.");
+            Search("報告.txt", 2, "The filename with its extension was not available as an exact term.");
+            Search("月次集", 0, "A substring inside a filename term was treated as an exact match.");
+
+            Search("cat", 1, "The plain query did not limit matches to the exact stem.");
             Toggle(wholeWord, 2, "Whole-word search included a partial match or omitted a case variant.");
             Toggle(matchCase, 1, "Match case did not exclude the uppercase variant.");
             WaitForFrame(owner, artifacts, "search-whole-word-and-case", frame =>
                 On(frame, wholeWord) && On(frame, matchCase) && !On(frame, regex)
                     ? null : "The two active search options did not use the selected backgrounds.");
 
-            Toggle(wholeWord, 2, "Turning off whole-word search did not restore partial matches.");
+            Toggle(wholeWord, 1, "Turning off whole-word search did not restore exact name terms.");
             Toggle(regex, 2, "The regular expression switch did not run the search.");
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
             desktop.TypeText(owner, "[");
@@ -347,6 +362,7 @@ namespace Altove.UiTests
             string root = Directory.CreateDirectory(Path.Combine(artifacts, "search-targets")).FullName;
             string child = Directory.CreateDirectory(Path.Combine(root, marker, "inner")).FullName;
             File.WriteAllText(Path.Combine(child, "opaque.txt"), "Different text");
+            File.WriteAllText(Path.Combine(root, "opaque.txt"), "Outside the marked directory");
             File.WriteAllText(Path.Combine(root, needle + ".txt"), "Different text");
             File.WriteAllText(Path.Combine(root, "text.txt"), "first\r\n" + needle);
 
@@ -468,6 +484,10 @@ namespace Altove.UiTests
             File.Delete(added);
             WaitForState(() => SearchResultCount(desktop, 3) > prior,
                 "A deleted grandchild remained in active search results.");
+            prior = SearchResultCount(desktop, 1);
+            TypeQuery($"opaque  {marker}", "search-targets-path-exact-focus");
+            WaitForState(() => SearchResultCount(desktop, 1) > prior,
+                "Exact path terms did not match the reversed file stem and parent directory.");
             RequireCleanExit(desktop);
         }
 

@@ -52,7 +52,7 @@ foreach ($path in ($exact[0].expected + $partial[0].expected)) {
 $queries = [ordered]@{
     exact = @{ query = '(?:' + $exact[0].query + ')'; regex = $true; rows = 1 }
     partial = @{ query = '(?:' + $partial[0].query + ')'; regex = $true; rows = 8 }
-    common = @{ query = $CommonCharacter; regex = $false; rows = 100 }
+    common = @{ query = '(?:' + $CommonCharacter + ')'; regex = $true; rows = 100 }
     miss = @{ query = '(?:^51fa5e2e538e4013ba5de212117209cb\.altove$)'; regex = $true; rows = 0 }
 }
 $original = Get-FileHash -LiteralPath $Binary

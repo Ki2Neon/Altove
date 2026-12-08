@@ -1,6 +1,5 @@
 use std::{
     borrow::{Borrow, Cow},
-    cell::RefCell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, VecDeque},
     fs, io,
@@ -15,10 +14,6 @@ use std::{
 
 #[cfg(windows)]
 use crate::browser::REPARSE_POINT;
-use nucleo_matcher::{
-    Config, Matcher, Utf32Str,
-    pattern::{AtomKind, CaseMatching, Normalization, Pattern},
-};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use roaring::RoaringBitmap;
@@ -247,10 +242,6 @@ static LOCAL_CONTENT: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
         .ok()
 });
 static REMOTE_CONTENT: Mutex<()> = Mutex::new(());
-
-thread_local! {
-    static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT));
-}
 
 fn search_pool(rows: usize) -> Option<&'static rayon::ThreadPool> {
     if rows < PARALLEL_THRESHOLD {
@@ -787,7 +778,7 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
         .map(Box::new)
         .map(Prepared::Content)
     } else {
-        MatchPlan::new(&query, request.options)
+        MatchPlan::new(&query, request.options, request.spec.target)
             .map(Prepared::Name)
             .map_err(|err| err.to_string())
     };
@@ -891,7 +882,7 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
         }
         if !verified {
             catalogue::invalidate(root);
-            let plan = MatchPlan::new(&query, request.options).ok()?;
+            let plan = MatchPlan::new(&query, request.options, request.spec.target).ok()?;
             result = rank_tree(request, &plan, None, true, report)?;
             #[cfg(feature = "search-perf")]
             {
@@ -1394,27 +1385,23 @@ impl NameSearch<'_> {
 
     fn finish(&self, mut top: Top<usize>) -> Option<Outcome> {
         if let Some(delta) = self.delta {
-            MATCHER.with_borrow_mut(|matcher| {
-                let mut mode = self.plan.matcher(matcher);
-                for (offset, added) in delta.added.iter().enumerate() {
-                    if self.request.cancelled.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    if let Some(rank) = self.rank_entry(
-                        &mut mode,
-                        &added.entry,
-                        RowOrder {
-                            anchor: added.anchor,
-                            depth: Reverse(added.depth),
-                            order: added.order,
-                        },
-                        false,
-                    ) {
-                        top.insert(rank, self.entries.len() + offset);
-                    }
+            let mut mode = self.plan.matcher();
+            for (offset, added) in delta.added.iter().enumerate() {
+                if self.request.cancelled.load(Ordering::Relaxed) {
+                    return None;
                 }
-                Some(())
-            })?;
+                if let Some(rank) = self.rank_entry(
+                    &mut mode,
+                    &added.entry,
+                    RowOrder {
+                        anchor: added.anchor,
+                        depth: Reverse(added.depth),
+                        order: added.order,
+                    },
+                ) {
+                    top.insert(rank, self.entries.len() + offset);
+                }
+            }
         }
         Some(self.outcome(&top))
     }
@@ -1431,22 +1418,20 @@ impl NameSearch<'_> {
                 .is_none_or(|count| count >= PARALLEL_THRESHOLD)
         });
         let Some(pool) = pool else {
-            return MATCHER.with_borrow_mut(|matcher| {
-                let mut mode = self.plan.matcher(matcher);
-                for row in rows {
-                    if self.request.cancelled.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    self.score(&mut mode, top, row);
-                    if let Some(report) = report.as_deref_mut() {
-                        (report.progress)(row + 1);
-                        if (row + 1).is_multiple_of(RANK_CHUNK) && !top.is_empty() {
-                            report.batch(|| self.outcome(top));
-                        }
+            let mut mode = self.plan.matcher();
+            for row in rows {
+                if self.request.cancelled.load(Ordering::Relaxed) {
+                    return None;
+                }
+                self.score(&mut mode, top, row);
+                if let Some(report) = report.as_deref_mut() {
+                    (report.progress)(row + 1);
+                    if (row + 1).is_multiple_of(RANK_CHUNK) && !top.is_empty() {
+                        report.batch(|| self.outcome(top));
                     }
                 }
-                Some(())
-            });
+            }
+            return Some(());
         };
         let wave_size = pool.current_num_threads().saturating_mul(RANK_CHUNK);
         let mut wave = Vec::with_capacity(wave_size);
@@ -1462,17 +1447,15 @@ impl NameSearch<'_> {
             let chunks: Vec<_> = pool.install(|| {
                 wave.par_chunks(RANK_CHUNK)
                     .map(|chunk| {
-                        MATCHER.with_borrow_mut(|matcher| {
-                            let mut local = Top::new();
-                            let mut mode = self.plan.matcher(matcher);
-                            for &row in chunk {
-                                if self.request.cancelled.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                self.score(&mut mode, &mut local, row);
+                        let mut local = Top::new();
+                        let mut mode = self.plan.matcher();
+                        for &row in chunk {
+                            if self.request.cancelled.load(Ordering::Relaxed) {
+                                break;
                             }
-                            local
-                        })
+                            self.score(&mut mode, &mut local, row);
+                        }
+                        local
                     })
                     .collect()
             });
@@ -1490,61 +1473,48 @@ impl NameSearch<'_> {
         }
     }
 
-    fn literal_rows(
-        &self,
-        rows: impl Iterator<Item = u32>,
-        minimum_tier: u8,
-        top: &mut Top<usize>,
-    ) -> Option<()> {
-        MATCHER.with_borrow_mut(|matcher| {
-            let mut mode = self.plan.matcher(matcher);
-            for row in rows {
-                if self.request.cancelled.load(Ordering::Relaxed) {
-                    return None;
-                }
-                if let Some(rank) = self.rank_base_row(&mut mode, row as usize, true)
-                    && rank.tier >= minimum_tier
-                {
-                    top.insert(rank, row as usize);
-                }
-                if top.len() == RESULT_LIMIT {
-                    break;
-                }
+    fn exact_rows(&self, rows: impl Iterator<Item = u32>, top: &mut Top<usize>) -> Option<()> {
+        let mut mode = self.plan.matcher();
+        for row in rows {
+            if self.request.cancelled.load(Ordering::Relaxed) {
+                return None;
             }
-            Some(())
-        })
+            if let Some(rank) = self.rank_base_row(&mut mode, row as usize)
+                && rank.tier == 3
+            {
+                top.insert(rank, row as usize);
+            }
+            if top.len() == RESULT_LIMIT {
+                break;
+            }
+        }
+        Some(())
     }
 
     fn score(&self, mode: &mut MatchMode<'_>, top: &mut Top<usize>, row: usize) {
-        if let Some(rank) = self.rank_base_row(mode, row, false) {
+        if let Some(rank) = self.rank_base_row(mode, row) {
             top.insert(rank, row);
         }
     }
 
-    fn rank_base_row(&self, mode: &mut MatchMode<'_>, row: usize, literal: bool) -> Option<Rank> {
+    fn rank_base_row(&self, mode: &mut MatchMode<'_>, row: usize) -> Option<Rank> {
         if self
             .delta
             .is_some_and(|delta| u32::try_from(row).is_ok_and(|row| delta.removed.contains(row)))
         {
             return None;
         }
-        self.rank_entry(mode, &self.entries[row], RowOrder::base(row), literal)
+        self.rank_entry(mode, &self.entries[row], RowOrder::base(row))
     }
 
-    fn rank_entry(
-        &self,
-        mode: &mut MatchMode<'_>,
-        entry: &Entry,
-        order: RowOrder,
-        literal: bool,
-    ) -> Option<Rank> {
+    fn rank_entry(&self, mode: &mut MatchMode<'_>, entry: &Entry, order: RowOrder) -> Option<Rank> {
         if !self.request.spec.filter.matches(entry) {
             return None;
         }
         mode.rank_in_order(
             order,
             &entry_text(entry, self.request.spec.target, self.request.root()),
-            literal,
+            entry.kind == EntryKind::File,
         )
     }
 }
@@ -1604,10 +1574,10 @@ fn rank_indexed(
     let NameSearch {
         request, entries, ..
     } = *work;
-    let eligible = index.and_then(|index| index.filter(&request.spec.filter, &request.cancelled));
+    let mut eligible =
+        index.and_then(|index| index.filter(&request.spec.filter, &request.cancelled));
     let mut top = Top::new();
     let mut already_matched = RoaringBitmap::new();
-    let mut fuzzy_rows = None;
     if let Some(index) = index
         && (request.options.regex || request.options.whole_word)
         && !query.is_empty()
@@ -1628,10 +1598,11 @@ fn rank_indexed(
         }
     }
     if let Some(index) = index
-        && let MatchPlan::Fuzzy {
+        && let MatchPlan::Terms {
             query: comparable,
-            pattern,
+            terms,
             match_case,
+            ..
         } = work.plan
     {
         let folded = if *match_case {
@@ -1639,14 +1610,10 @@ fn rank_indexed(
         } else {
             Cow::Borrowed(comparable.as_str())
         };
-        let is_eligible = |row| eligible.as_ref().is_none_or(|rows| rows.contains(row));
-        // The compact exact table can return hash collisions. A substring
-        // may fill the heap only during the following ordered substring pass.
-        work.literal_rows(
+        work.exact_rows(
             index
                 .exact_candidates(&folded)
-                .filter(|&row| is_eligible(row)),
-            3,
+                .filter(|&row| eligible.as_ref().is_none_or(|rows| rows.contains(row))),
             &mut top,
         )?;
         if top.len() == RESULT_LIMIT {
@@ -1654,35 +1621,25 @@ fn rank_indexed(
         }
         already_matched.extend(top.best.iter().map(|Reverse(found)| found.value as u32));
 
-        if let Some(candidates) = index.contains(&folded, &request.cancelled) {
-            // Exact matches are already in the heap. Remaining literal matches
-            // have equal rank and are visited in their original row order.
-            work.literal_rows(
-                candidates
-                    .iter()
-                    .filter(|&row| is_eligible(row) && !already_matched.contains(row)),
-                2,
-                &mut top,
-            )?;
+        for term in terms {
+            let folded_term = if *match_case {
+                Cow::Owned(name_index::folded(term))
+            } else {
+                Cow::Borrowed(term.as_str())
+            };
+            if let Some(candidates) = index.contains(&folded_term, &request.cancelled) {
+                if let Some(rows) = &mut eligible {
+                    *rows.to_mut() &= candidates.as_ref();
+                } else {
+                    eligible = Some(candidates);
+                }
+                if eligible.as_ref().is_some_and(|rows| rows.is_empty()) {
+                    break;
+                }
+            }
         }
-        if top.len() == RESULT_LIMIT {
-            return work.finish(top);
-        }
-        already_matched.extend(top.best.iter().map(|Reverse(found)| found.value as u32));
-        fuzzy_rows = index.fuzzy_candidates(pattern, &request.cancelled);
     }
-    if let Some(mut rows) = fuzzy_rows {
-        if let Some(eligible) = eligible.as_deref() {
-            *rows.to_mut() &= eligible;
-        }
-        work.pass(
-            rows.iter()
-                .filter(|&row| !already_matched.contains(row))
-                .map(|row| row as usize),
-            &mut top,
-            Some(report),
-        )?;
-    } else if let Some(eligible) = eligible {
+    if let Some(eligible) = eligible {
         work.pass(
             eligible
                 .iter()
@@ -1924,26 +1881,26 @@ impl<T> Ord for Ranked<T> {
 
 enum MatchMode<'a> {
     FilterOnly,
-    Fuzzy {
-        query: String,
-        pattern: Arc<Pattern>,
+    Terms {
+        query: &'a str,
+        terms: &'a [String],
         match_case: bool,
-        matcher: &'a mut Matcher,
+        target: Target,
         folded_name: String,
-        utf32: Vec<char>,
     },
     Spans {
-        pattern: Regex,
+        pattern: &'a Regex,
         whole_word: bool,
     },
 }
 
 enum MatchPlan {
     FilterOnly,
-    Fuzzy {
+    Terms {
         query: String,
-        pattern: Arc<Pattern>,
+        terms: Vec<String>,
         match_case: bool,
+        target: Target,
     },
     Spans {
         pattern: Regex,
@@ -1952,7 +1909,7 @@ enum MatchPlan {
 }
 
 impl MatchPlan {
-    fn new(query: &str, options: Options) -> Result<Self, regex::Error> {
+    fn new(query: &str, options: Options, target: Target) -> Result<Self, regex::Error> {
         if query.is_empty() {
             return Ok(Self::FilterOnly);
         }
@@ -1971,65 +1928,61 @@ impl MatchPlan {
                 whole_word: options.whole_word,
             });
         }
-        Ok(Self::Fuzzy {
-            query: if options.match_case {
-                query.to_owned()
-            } else {
-                name_index::folded(query)
-            },
-            pattern: Arc::new(Pattern::new(
-                query,
-                if options.match_case {
-                    CaseMatching::Respect
-                } else {
-                    CaseMatching::Ignore
-                },
-                Normalization::Smart,
-                AtomKind::Fuzzy,
-            )),
+        let query = if options.match_case {
+            query.to_owned()
+        } else {
+            name_index::folded(query)
+        };
+        let mut terms = query
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        terms.sort_unstable_by(|left, right| {
+            right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+        });
+        terms.dedup();
+        Ok(Self::Terms {
+            query,
+            terms,
             match_case: options.match_case,
+            target,
         })
     }
 
-    fn matcher<'a>(&self, matcher: &'a mut Matcher) -> MatchMode<'a> {
+    fn matcher(&self) -> MatchMode<'_> {
         match self {
             Self::FilterOnly => MatchMode::FilterOnly,
-            Self::Fuzzy {
+            Self::Terms {
                 query,
-                pattern,
+                terms,
                 match_case,
-            } => MatchMode::Fuzzy {
-                query: query.clone(),
-                pattern: pattern.clone(),
+                target,
+            } => MatchMode::Terms {
+                query,
+                terms,
                 match_case: *match_case,
-                matcher,
+                target: *target,
                 folded_name: String::new(),
-                utf32: Vec::new(),
             },
             Self::Spans {
                 pattern,
                 whole_word,
             } => MatchMode::Spans {
-                pattern: pattern.clone(),
+                pattern,
                 whole_word: *whole_word,
             },
         }
     }
 }
 
-impl<'a> MatchMode<'a> {
-    #[cfg(test)]
-    fn new(query: &str, options: Options, matcher: &'a mut Matcher) -> Result<Self, regex::Error> {
-        Ok(MatchPlan::new(query, options)?.matcher(matcher))
-    }
-
+impl MatchMode<'_> {
     #[cfg(test)]
     fn score(&mut self, name: &str) -> Option<(u8, u32)> {
-        self.score_inner(name, false)
+        self.score_inner(name, true)
     }
 
-    fn rank_in_order(&mut self, index: RowOrder, name: &str, literal: bool) -> Option<Rank> {
-        let (tier, score) = self.score_inner(name, literal)?;
+    fn rank_in_order(&mut self, index: RowOrder, name: &str, is_file: bool) -> Option<Rank> {
+        let (tier, score) = self.score_inner(name, is_file)?;
         Some(Rank {
             tier,
             score,
@@ -2037,8 +1990,8 @@ impl<'a> MatchMode<'a> {
         })
     }
 
-    fn score_inner(&mut self, name: &str, literal: bool) -> Option<(u8, u32)> {
-        let (query, pattern, match_case, matcher, folded_name, utf32) = match self {
+    fn score_inner(&mut self, name: &str, is_file: bool) -> Option<(u8, u32)> {
+        let (query, terms, match_case, target, folded_name) = match self {
             Self::FilterOnly => return Some((0, 0)),
             Self::Spans {
                 pattern,
@@ -2054,14 +2007,13 @@ impl<'a> MatchMode<'a> {
                 };
                 return Some((tier, 0));
             }
-            Self::Fuzzy {
+            Self::Terms {
                 query,
-                pattern,
+                terms,
                 match_case,
-                matcher,
+                target,
                 folded_name,
-                utf32,
-            } => (query, pattern, match_case, matcher, folded_name, utf32),
+            } => (query, terms, match_case, target, folded_name),
         };
         let comparable = if *match_case
             || name
@@ -2074,16 +2026,51 @@ impl<'a> MatchMode<'a> {
             folded_name.extend(name.chars().flat_map(char::to_lowercase));
             folded_name
         };
-        if comparable == query.as_str() {
-            Some((3, 0))
-        } else if comparable.contains(query.as_str()) {
-            Some((2, 0))
-        } else if literal {
-            None
-        } else {
-            Some((1, pattern.score(Utf32Str::new(name, utf32), matcher)?))
+        if comparable == *query {
+            return Some((3, 0));
         }
+        let extension_dot = is_file
+            .then(|| Path::new(comparable).extension())
+            .flatten()
+            .and_then(|part| part.to_str())
+            .filter(|part| !part.is_empty())
+            .map(|part| comparable.len() - part.len() - 1);
+        terms
+            .iter()
+            .all(|term| contains_term(comparable, term, *target == Target::Path, extension_dot))
+            .then_some((2, 0))
     }
+}
+
+fn contains_term(text: &str, term: &str, path: bool, extension_dot: Option<usize>) -> bool {
+    let boundary = |character: char| {
+        character.is_whitespace()
+            || (path
+                && (character == std::path::MAIN_SEPARATOR || (cfg!(windows) && character == '/')))
+    };
+    let mut offset = 0;
+    while let Some(found) = text[offset..].find(term) {
+        let start = offset + found;
+        let end = start + term.len();
+        let starts_term = start == 0
+            || extension_dot.is_some_and(|dot| dot + 1 == start)
+            || text[..start].chars().next_back().is_some_and(boundary);
+        let ends_term = end == text.len()
+            || extension_dot == Some(end)
+            || text[end..].chars().next().is_some_and(boundary);
+        if starts_term && ends_term {
+            return true;
+        }
+        // A failed occurrence can overlap one beginning after a boundary
+        // inside the term itself, for example in a repeated path component.
+        offset = start
+            + term
+                .chars()
+                .next()
+                .expect("nonempty search term")
+                .len_utf8();
+    }
+    false
 }
 
 fn is_whole_word(name: &str, start: usize, end: usize) -> bool {
@@ -2167,12 +2154,12 @@ mod tests {
 
     #[test]
     fn filename_search_combines_word_boundaries_regex_and_case() {
-        let mut matcher = Matcher::new(Config::DEFAULT);
         let options = Options {
             whole_word: true,
             ..Options::default()
         };
-        let mut word = MatchMode::new("cat", options, &mut matcher).unwrap();
+        let plan = MatchPlan::new("cat", options, Target::Name).unwrap();
+        let mut word = plan.matcher();
         assert_eq!(word.score("cat"), Some((3, 0)));
         for hit in ["cat.txt", "CAT.txt", "a-cat.txt", "catalog-cat.txt"] {
             assert!(word.score(hit).is_some(), "{hit}");
@@ -2191,20 +2178,22 @@ mod tests {
             regex: true,
             ..options
         };
-        let mut regex = MatchMode::new("ca[tr]", regex_options, &mut matcher).unwrap();
+        let plan = MatchPlan::new("ca[tr]", regex_options, Target::Name).unwrap();
+        let mut regex = plan.matcher();
         assert!(regex.score("car.txt").is_some());
         assert!(regex.score("CAR.txt").is_none());
         assert!(regex.score("carts.txt").is_none());
 
-        let mut case = MatchMode::new(
+        let plan = MatchPlan::new(
             "AbC",
             Options {
                 match_case: true,
                 ..Options::default()
             },
-            &mut matcher,
+            Target::Name,
         )
         .unwrap();
+        let mut case = plan.matcher();
         assert_eq!(case.score("AbC"), Some((3, 0)));
         assert!(case.score("abc").is_none());
     }
@@ -2237,24 +2226,46 @@ mod tests {
     }
 
     #[test]
-    fn exact_precedes_substring_then_fuzzy_and_results_are_bounded() {
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut mode = MatchMode::new("ABC", Options::default(), &mut matcher).unwrap();
+    fn exact_precedes_term_matches_and_results_are_bounded() {
+        let plan = MatchPlan::new("ABC", Options::default(), Target::Name).unwrap();
+        let mut mode = plan.matcher();
         let mut ranking = Top::new();
-        add(&mut ranking, &mut mode, 1, "a-b-c");
+        assert!(mode.score("a-b-c").is_none());
+        assert!(mode.score("outside_abc").is_none());
         for id in 2..250 {
-            add(&mut ranking, &mut mode, id, "outside_abc");
+            add(&mut ranking, &mut mode, id, "outside abc");
         }
         add(&mut ranking, &mut mode, 1000, "abc");
         let ranks: Vec<_> = ranking.finish().collect();
         assert_eq!(ranks.len(), RESULT_LIMIT);
         assert_eq!(&ranks[..3], [1000, 2, 3]);
-        assert!(!ranks.contains(&1));
-        let mut ranking = Top::new();
-        add(&mut ranking, &mut mode, 1, "a-b-c");
-        add(&mut ranking, &mut mode, 2, "outside_abc");
-        add(&mut ranking, &mut mode, 3, "abc");
-        assert_eq!(ranking.finish().collect::<Vec<_>>(), [3, 2, 1]);
+    }
+
+    #[test]
+    fn normal_search_requires_each_whitespace_term_and_splits_file_extensions() {
+        let plan = MatchPlan::new(" q3\u{3000}報告  ", Options::default(), Target::Name).unwrap();
+        let mut matching = plan.matcher();
+        assert_eq!(matching.score("報告 Q3.txt"), Some((2, 0)));
+        assert_eq!(matching.score("Q3\t報告.txt"), Some((2, 0)));
+        for miss in ["月次報告 Q3.txt", "報告 Q30.txt", "報告-Q3.txt", "報告.txt"] {
+            assert_eq!(matching.score(miss), None, "{miss}");
+        }
+        let plan = MatchPlan::new("報告", Options::default(), Target::Name).unwrap();
+        let mut matching = plan.matcher();
+        assert!(
+            matching
+                .rank_in_order(RowOrder::base(0), "報告.txt", true)
+                .is_some()
+        );
+        assert!(
+            matching
+                .rank_in_order(RowOrder::base(0), "報告.txt", false)
+                .is_none()
+        );
+        let plan = MatchPlan::new("TXT", Options::default(), Target::Name).unwrap();
+        assert!(plan.matcher().score("報告.txt").is_some());
+        let plan = MatchPlan::new("報告.txt", Options::default(), Target::Name).unwrap();
+        assert_eq!(plan.matcher().score("報告.txt"), Some((3, 0)));
     }
 
     #[test]
@@ -2452,7 +2463,7 @@ mod tests {
             r"^Windows\\Tools\\.*\.exe$",
         ] {
             request.query = pattern.into();
-            let plan = MatchPlan::new(pattern, options).unwrap();
+            let plan = MatchPlan::new(pattern, options, request.spec.target).unwrap();
             let mut reporter = Reporter {
                 progress: &mut |_| {},
                 batch: &mut |_| {},
@@ -2506,7 +2517,7 @@ mod tests {
         entry.metadata.size = Some(1);
         let entries: Arc<[Entry]> = Arc::new([entry]);
         let request = listing_request("report", entries.clone());
-        let plan = MatchPlan::new("report", request.options).unwrap();
+        let plan = MatchPlan::new("report", request.options, request.spec.target).unwrap();
         let metadata = EntryMetadata {
             size: Some(2),
             ..entries[0].metadata.clone()
@@ -2564,7 +2575,7 @@ mod tests {
             ],
         };
         let request = listing_request("hit", entries.clone());
-        let plan = MatchPlan::new("hit", request.options).unwrap();
+        let plan = MatchPlan::new("hit", request.options, request.spec.target).unwrap();
         let work = NameSearch {
             request: &request,
             plan: &plan,
@@ -2611,12 +2622,12 @@ mod tests {
     }
 
     #[test]
-    fn parallel_and_indexed_name_ranking_match_serial_with_fuzzy_and_ties() {
+    fn parallel_and_indexed_name_ranking_match_serial_with_terms_and_ties() {
         let entries: Arc<[Entry]> = (0..PARALLEL_THRESHOLD + 1)
             .map(|row| {
                 let name = match row {
-                    0..=4 => "prefix_abc.txt",
-                    1_025..=1_050 => "a-b-c.txt",
+                    0..=4 => "prefix abc.txt",
+                    1_025..=1_050 => "prefix_abc.txt",
                     PARALLEL_THRESHOLD => "ABC",
                     _ => "unrelated.txt",
                 };
@@ -2629,7 +2640,7 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         let request = listing_request("abc", entries.clone());
-        let plan = MatchPlan::new("abc", request.options).unwrap();
+        let plan = MatchPlan::new("abc", request.options, request.spec.target).unwrap();
         let expected = NameSearch {
             request: &request,
             plan: &plan,
@@ -2659,7 +2670,12 @@ mod tests {
             .entries;
         assert_eq!(actual, serial);
         assert_eq!(actual[0].name, "ABC");
-        assert!(actual.iter().any(|entry| entry.name == "a-b-c.txt"));
+        assert_eq!(actual.len(), 6);
+        assert!(
+            actual[1..]
+                .iter()
+                .all(|entry| entry.name == "prefix abc.txt")
+        );
     }
 
     #[test]
@@ -2682,6 +2698,10 @@ mod tests {
         assert_eq!(perform(&request, |_| {}).unwrap().entries.len(), 1);
         request.query = "team/report".into();
         assert_eq!(perform(&request, |_| {}).unwrap().entries.len(), 1);
+        request.query = "report team".into();
+        assert_eq!(perform(&request, |_| {}).unwrap().entries.len(), 1);
+        request.query = "tea report".into();
+        assert!(perform(&request, |_| {}).unwrap().entries.is_empty());
 
         request.query.clear();
         request.spec.filter = Filter {
@@ -2699,7 +2719,7 @@ mod tests {
 
     #[test]
     fn indexed_literals_keep_late_exact_matches_and_first_hundred_eligible_rows() {
-        let names = std::iter::repeat_n("ab-partial", 125).chain(["AB", "ab"]);
+        let names = std::iter::repeat_n("ab partial", 125).chain(["AB", "ab"]);
         let entries: Arc<[Entry]> = names
             .enumerate()
             .map(|(row, name)| {
@@ -2727,9 +2747,9 @@ mod tests {
 
     #[test]
     fn indexed_exact_fingerprint_collisions_do_not_fill_literal_limit() {
-        let names = std::iter::repeat_n("needle-early", 125)
+        let names = std::iter::repeat_n("needle early", 125)
             .chain(["needle"])
-            .chain(std::iter::repeat_n("needle-late", 125));
+            .chain(std::iter::repeat_n("needle late", 125));
         let entries: Arc<[Entry]> = names
             .enumerate()
             .map(|(row, name)| {
@@ -2748,16 +2768,16 @@ mod tests {
     }
 
     #[test]
-    fn indexed_fuzzy_keeps_unicode_normalization_escaped_space_and_relative_paths() {
+    fn indexed_terms_match_serial_for_unicode_case_whitespace_and_relative_paths() {
         let entries: Arc<[Entry]> = [
-            ("reports", "café, 2.txt"),
-            ("reports", "c-a-f-e_2.txt"),
-            ("reports", "càf e.txt"),
-            ("reports", "C-A-F-E.txt"),
+            ("reports", "café 2.txt"),
+            ("reports", "cafe 2.txt"),
+            ("reports", "É.txt"),
+            ("reports", "CAFE.txt"),
             ("reports", "Cafe\u{301}.txt"),
             ("reports", "Kelvin.txt"),
             ("logs", "unrelated.txt"),
-            ("資料", "data-設計Doc文書.txt"),
+            ("資料", "data 設計Doc 文書.txt"),
             ("資料", "設-計-d-o-c.md"),
             ("logs", "文書 d oc.txt"),
             ("logs", "👩‍🔬d-o-c.md"),
@@ -2776,17 +2796,16 @@ mod tests {
         .into();
         let index = name_index::Index::for_test(entries.clone(), None);
         for query in [
-            "cafe",
-            r"caf\ e",
-            "ca",
+            "cafe 2",
+            "2　café",
             "café",
             "é",
             "Cafe\u{301}",
             "Kelvin",
             "設計doc",
-            r"文書 d\ oc",
+            "文書 d oc",
             "👩‍💻doc",
-            "#",
+            "hash#tag",
         ] {
             let request = listing_request(query, entries.clone());
             assert_index_matches_scan(&request, &entries, &index);
@@ -2794,18 +2813,8 @@ mod tests {
         let mut case_sensitive = listing_request("CAFE", entries.clone());
         case_sensitive.options.match_case = true;
         assert_index_matches_scan(&case_sensitive, &entries, &index);
-        let mixed = Pattern::new(
-            "設計doc",
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            AtomKind::Fuzzy,
-        );
-        let rows = index
-            .fuzzy_candidates(&mixed, &case_sensitive.cancelled)
-            .unwrap();
-        assert_eq!(rows.iter().collect::<Vec<_>>(), [7, 8]);
         let path = name_index::Index::for_test(entries.clone(), Some(Path::new("root")));
-        for query in ["reports", "資料", "料"] {
+        for query in ["reports", "資料", "文書 資料"] {
             let mut request = listing_request(query, entries.clone());
             request.spec.target = Target::Path;
             assert_index_matches_scan(&request, &entries, &path);
@@ -2841,7 +2850,7 @@ mod tests {
     }
 
     fn assert_index_matches_scan(request: &Request, entries: &[Entry], index: &name_index::Index) {
-        let plan = MatchPlan::new(&request.query, request.options).unwrap();
+        let plan = MatchPlan::new(&request.query, request.options, request.spec.target).unwrap();
         let work = NameSearch {
             request,
             plan: &plan,
@@ -2883,7 +2892,7 @@ mod tests {
         let index = name_index::Index::for_test(entries.clone(), None);
         let mut request = listing_request(r"search-[a-z]+\.json$", entries.clone());
         request.options.regex = true;
-        let plan = MatchPlan::new(&request.query, request.options).unwrap();
+        let plan = MatchPlan::new(&request.query, request.options, request.spec.target).unwrap();
         let work = NameSearch {
             request: &request,
             plan: &plan,
@@ -2931,7 +2940,7 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         let request = listing_request("searchtarget", entries.clone());
-        let plan = MatchPlan::new(&request.query, request.options).unwrap();
+        let plan = MatchPlan::new(&request.query, request.options, request.spec.target).unwrap();
         let serial = NameSearch {
             request: &request,
             plan: &plan,
@@ -2976,7 +2985,8 @@ mod tests {
             for query in ["search", "searchtarget", "missingzzz"] {
                 let mut request = listing_request(query, entries.clone());
                 request.spec.target = target;
-                let plan = MatchPlan::new(&request.query, request.options).unwrap();
+                let plan =
+                    MatchPlan::new(&request.query, request.options, request.spec.target).unwrap();
                 let work = NameSearch {
                     request: &request,
                     plan: &plan,

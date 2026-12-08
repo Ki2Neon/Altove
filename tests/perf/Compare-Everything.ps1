@@ -393,15 +393,15 @@ try {
     } elseif ($LiveCDrive) {
         @(Get-LiveDriveCases $sdk $scope)
     } else { @(
-        @{ id = 'name-1'; query = 'ZVPKX'; path = $false; expected = @([EverythingInstance]::RelativePath(0)) },
-        @{ id = 'name-100'; query = 'vzyqm'; path = $false; expected = @(10..109 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
-        @{ id = 'name-0'; query = 'zqxbj'; path = $false; expected = @() },
-        @{ id = 'path-10'; query = 'jqtwr-box\data'; path = $true; expected = @(0..9 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
-        @{ id = 'name-1-char'; query = 'P'; path = $false; expected = @([EverythingInstance]::RelativePath(0)) },
-        @{ id = 'name-2-char'; query = 'PK'; path = $false; expected = @([EverythingInstance]::RelativePath(0)) },
-        @{ id = 'name-japanese'; query = '設計doc'; path = $false; expected = @([EverythingInstance]::RelativePath(1)) },
+        @{ id = 'name-1'; query = 'ZVPKX'; path = $false; regex = $true; expected = @([EverythingInstance]::RelativePath(0)) },
+        @{ id = 'name-100'; query = 'vzyqm'; path = $false; regex = $true; expected = @(10..109 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
+        @{ id = 'name-0'; query = 'zqxbj'; path = $false; regex = $true; expected = @() },
+        @{ id = 'path-10'; query = 'jqtwr-box\\data'; path = $true; regex = $true; everything_term = 'path:"jqtwr-box\data"'; expected = @(0..9 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
+        @{ id = 'name-1-char'; query = 'P'; path = $false; regex = $true; expected = @([EverythingInstance]::RelativePath(0)) },
+        @{ id = 'name-2-char'; query = 'PK'; path = $false; regex = $true; expected = @([EverythingInstance]::RelativePath(0)) },
+        @{ id = 'name-japanese'; query = '設計doc'; path = $false; regex = $true; expected = @([EverythingInstance]::RelativePath(1)) },
         @{ id = 'name-exact'; query = 'DATA-ZVPKX.TXT'; path = $false; expected = @([EverythingInstance]::RelativePath(0)) },
-        @{ id = 'name-1-char-100'; query = 'Q'; path = $false; expected = @(10..109 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
+        @{ id = 'name-1-char-100'; query = 'Q'; path = $false; regex = $true; expected = @(10..109 | ForEach-Object { [EverythingInstance]::RelativePath($_) }) },
         @{ id = 'folder-exact'; query = 'JQTWR-BOX'; path = $false; directory = $true; expected = @('jqtwr-box') }
     ) }
     if ($restartMode) {

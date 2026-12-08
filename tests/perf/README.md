@@ -9,7 +9,7 @@ pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -Rows 100000 -Repetition
 
 合成データは件数ごとに再利用する。試行ごとに Altove の `LOCALAPPDATA` と Everything のフォルダー索引を `target/everything-bench` に分離する。Everything はコピーした実行ファイルを名前付きインスタンスとしてバックグラウンド起動し、対象フォルダーのファイル数を検証する。実行済みの既定インスタンスを比較に使う場合は `-InstalledIndex` を指定する。[名前付きインスタンス](https://www.voidtools.com/support/everything/multiple_instances/) · [Everything SDK](https://www.voidtools.com/support/everything/sdk/)
 
-名前と相対パスの部分一致を大文字小文字の区別なしで検索し、結果は最大 100 件。なし、1 件、100 件、1 文字、2 文字、日英混在、ファイル名・フォルダー名の完全一致と 10 件の相対パスを比較する。各試行で期待する相対パスの集合を検証する。合成データは Altove の曖昧一致でも同じ集合になるように構成している。
+名前と相対パスを大文字小文字の区別なしで検索し、結果は最大 100 件。なし、1 件、100 件、1 文字、2 文字、日英混在、ファイル名・フォルダー名の完全一致と 10 件の相対パスを比較する。部分一致の条件は Altove で明示的に正規表現を使う。各試行で期待する相対パスの集合を検証する。
 
 - `report.json` にウォームアップ後の p50・p95 と個々の Everything の計測値を記録する。Altove の個々の計測値は `altove.json` に記録する。
 - Altove は検索要求から最初の表示用バッチと確定結果を受信するまでを計る。Everything は IPC 要求から応答受信までと、結果パスを復元するまでを計る。
@@ -118,6 +118,7 @@ cargo build --locked --release --features search-perf --target-dir target/search
 - `clean` はディスク索引のない新規プロファイル、`restart` は監視プロセスを残した再起動、`warm` は同じアプリ内で入力を消して再検索。種索引を使う場合は `-Phases restart,warm -SeedDatabase <names-v2.redb>` を指定する。
 - 再起動とウォーム検索をまとめて測るには `-GroupedRestart -Phases restart,warm` を指定する。組と方式ごとに索引を一度準備し、同じ監視プロセスが生きた状態で検索条件ごとにアプリを起動し直す。検索条件の順序は組ごとに回し、各条件の再起動直後と直後の再検索を測る。画面、標準エラーログ、計測結果は条件別に記録する。報告には索引準備・検索・監視の各プロセス ID が残る。初期索引なしの計測は `-Phases clean` で別に実行する。
 - `-Modes` の既定は `baseline,catalogue,vectors`。両方の方式が基準を満たしたら `baseline,both` で併用を比較する。`-Cases` は `exact,partial,common,miss` から選ぶ。範囲を分ける場合は `-Pairs`、`-StartPair`、`-OutputRoot` を指定する。各呼び出しが指定場所の下に分離した結果とプロファイルを作る。
+- `common` は `-CommonCharacter` の1文字を正規表現のリテラルとして照合し、名前の部分一致が多い条件を測る。
 - `report.json` に入力送信開始から画像確認までの生測定値と最近順位法の p50・p95 を記録する。100件のケースは論理上の上位100件確定をアプリの通知で確認し、画像ではその時点に画面に入る行を確認する。0件のケースは空の確定画像と確定時間を記録する。
 - 確定した全結果のパスと順位を同一バイナリのダイジェストで組ごとに比較する。ダイジェストの差や試行失敗も残す。`render_budget_met` は順位が一致し、その条件で先行・確定描画の p50 と p95 の悪化が5%以内だったことを示す。担当区間の p50 が10%以上短縮したことも採用に必要となる。
 - リリース用ビルドでは `search-perf` を外す。OS のファイルキャッシュは親テストが共有する。`clean` は Altove のディスク索引の状態を指す。
