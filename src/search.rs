@@ -27,6 +27,8 @@ use std::os::windows::fs::MetadataExt;
 
 use crate::browser::{self, Entry, EntryKind, ListingOptions, RequestKey};
 
+#[cfg(all(test, windows))]
+mod benchmark;
 mod catalogue;
 mod content;
 mod name_index;
@@ -197,6 +199,10 @@ pub fn clear_content_cache() -> Result<(), String> {
 
 pub fn invalidate_scope(path: &Path) {
     catalogue::invalidate(path);
+}
+
+pub(crate) fn prepare_nested(root: PathBuf, options: ListingOptions) {
+    catalogue::prewarm(root, options);
 }
 
 enum Source {
@@ -723,7 +729,7 @@ fn rank_tree(request: &Request, plan: &MatchPlan, report: &mut Reporter<'_>) -> 
             pool: search_pool(wave.len()),
         };
         let mut local = Top::new();
-        work.pass(0..wave.len(), &mut local, false, None)?;
+        work.pass(0..wave.len(), &mut local, None)?;
         for Reverse(found) in local.best {
             let rank = Rank {
                 index: Reverse(start + found.value),
@@ -784,17 +790,21 @@ impl NameSearch<'_> {
         &self,
         mut rows: impl Iterator<Item = usize>,
         top: &mut Top<usize>,
-        literal: bool,
         mut report: Option<&mut Reporter<'_>>,
     ) -> Option<()> {
-        let Some(pool) = self.pool else {
+        let pool = self.pool.filter(|_| {
+            rows.size_hint()
+                .1
+                .is_none_or(|count| count >= PARALLEL_THRESHOLD)
+        });
+        let Some(pool) = pool else {
             return MATCHER.with_borrow_mut(|matcher| {
                 let mut mode = self.plan.matcher(matcher);
                 for row in rows {
                     if self.request.cancelled.load(Ordering::Relaxed) {
                         return None;
                     }
-                    self.score(&mut mode, top, row, literal);
+                    self.score(&mut mode, top, row, false);
                     if let Some(report) = report.as_deref_mut() {
                         (report.progress)(row + 1);
                         if (row + 1).is_multiple_of(RANK_CHUNK) && !top.is_empty() {
@@ -826,7 +836,7 @@ impl NameSearch<'_> {
                                 if self.request.cancelled.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                self.score(&mut mode, &mut local, row, literal);
+                                self.score(&mut mode, &mut local, row, false);
                             }
                             local
                         })
@@ -845,6 +855,22 @@ impl NameSearch<'_> {
                 }
             }
         }
+    }
+
+    fn literal_rows(&self, rows: impl Iterator<Item = u32>, top: &mut Top<usize>) -> Option<()> {
+        MATCHER.with_borrow_mut(|matcher| {
+            let mut mode = self.plan.matcher(matcher);
+            for row in rows {
+                if self.request.cancelled.load(Ordering::Relaxed) {
+                    return None;
+                }
+                self.score(&mut mode, top, row as usize, true);
+                if top.len() == RESULT_LIMIT {
+                    break;
+                }
+            }
+            Some(())
+        })
     }
 
     fn score(&self, mode: &mut MatchMode<'_>, top: &mut Top<usize>, row: usize, literal: bool) {
@@ -890,14 +916,12 @@ fn rank_indexed(
     report: &mut Reporter<'_>,
 ) -> Option<Outcome> {
     let NameSearch {
-        request,
-        plan,
-        entries,
-        ..
+        request, entries, ..
     } = *work;
     let eligible = index.and_then(|index| index.filter(&request.spec.filter, &request.cancelled));
     let mut top = Top::new();
     let mut already_matched = RoaringBitmap::new();
+    let mut fuzzy_rows = None;
     if let Some(index) = index
         && (request.options.regex || request.options.whole_word)
         && !query.is_empty()
@@ -910,90 +934,78 @@ fn rank_indexed(
         if let Some(mut rows) =
             index.regex_candidates(&pattern, !request.options.match_case, &request.cancelled)
         {
-            if let Some(eligible) = &eligible {
-                rows &= eligible;
+            if let Some(eligible) = eligible.as_deref() {
+                *rows.to_mut() &= eligible;
             }
-            work.pass(
-                rows.iter().map(|row| row as usize),
-                &mut top,
-                false,
-                Some(report),
-            )?;
+            work.pass(rows.iter().map(|row| row as usize), &mut top, Some(report))?;
             return Some(work.outcome(&top));
         }
     }
     if let Some(index) = index
-        && !request.options.regex
-        && !request.options.whole_word
-        && query.len() >= 3
+        && let MatchPlan::Fuzzy {
+            query: comparable,
+            pattern,
+            match_case,
+        } = work.plan
     {
-        let query = name_index::folded(query);
-        let mut exact = index.exact(&query);
-        if let Some(eligible) = &eligible {
-            exact &= eligible;
+        let folded = if *match_case {
+            Cow::Owned(name_index::folded(query))
+        } else {
+            Cow::Borrowed(comparable.as_str())
+        };
+        let is_eligible = |row| eligible.as_ref().is_none_or(|rows| rows.contains(row));
+        work.literal_rows(
+            index.exact(&folded).filter(|&row| is_eligible(row)),
+            &mut top,
+        )?;
+        if top.len() == RESULT_LIMIT {
+            return Some(work.outcome(&top));
         }
-        // Test the exact-name bucket first. A case-sensitive query can reject
-        // folded candidates, so only verified exact matches can end the search.
-        MATCHER.with_borrow_mut(|matcher| {
-            let mut mode = plan.matcher(matcher);
-            for row in exact.iter() {
-                if request.cancelled.load(Ordering::Relaxed) || top.len() == RESULT_LIMIT {
-                    break;
-                }
-                let idx = row as usize;
-                let entry = &entries[idx];
-                if request.spec.filter.matches(entry)
-                    && let Some(rank) = mode.rank(
-                        idx,
-                        &entry_text(entry, request.spec.target, request.root()),
-                        true,
-                    )
-                    && rank.tier == 3
-                {
-                    top.insert(rank, idx);
-                    already_matched.insert(row);
-                }
-            }
-        });
-        if request.cancelled.load(Ordering::Relaxed) {
-            return None;
-        }
-        if top.len() < RESULT_LIMIT
-            && let Some(mut candidates) = index.contains(&query, &request.cancelled)
-        {
-            candidates -= &already_matched;
-            if let Some(eligible) = &eligible {
-                candidates &= eligible;
-            }
-            work.pass(
-                candidates.iter().map(|row| row as usize),
+        already_matched.extend(top.best.iter().map(|Reverse(found)| found.value as u32));
+
+        if let Some(candidates) = index.contains(&folded, &request.cancelled) {
+            // Exact matches are already in the heap. Remaining literal matches
+            // have equal rank and are visited in their original row order.
+            work.literal_rows(
+                candidates
+                    .iter()
+                    .filter(|&row| is_eligible(row) && !already_matched.contains(row)),
                 &mut top,
-                true,
-                None,
             )?;
-            if top.len() < RESULT_LIMIT {
-                already_matched.extend(top.best.iter().map(|Reverse(found)| found.value as u32));
-            }
         }
         if top.len() == RESULT_LIMIT {
             return Some(work.outcome(&top));
         }
+        already_matched.extend(top.best.iter().map(|Reverse(found)| found.value as u32));
+        fuzzy_rows = index.fuzzy_candidates(pattern, &request.cancelled);
     }
-    if let Some(eligible) = eligible {
+    if let Some(mut rows) = fuzzy_rows {
+        if let Some(eligible) = eligible.as_deref() {
+            *rows.to_mut() &= eligible;
+        }
         work.pass(
-            (&eligible - &already_matched)
-                .iter()
+            rows.iter()
+                .filter(|&row| !already_matched.contains(row))
                 .map(|row| row as usize),
             &mut top,
-            false,
             Some(report),
         )?;
+    } else if let Some(eligible) = eligible {
+        work.pass(
+            eligible
+                .iter()
+                .filter(|&row| !already_matched.contains(row))
+                .map(|row| row as usize),
+            &mut top,
+            Some(report),
+        )?;
+    } else if already_matched.is_empty() {
+        work.pass(0..entries.len(), &mut top, Some(report))?;
     } else {
         work.pass(
             (0..entries.len())
                 .filter(|&row| !u32::try_from(row).is_ok_and(|row| already_matched.contains(row))),
             &mut top,
-            false,
             Some(report),
         )?;
     }
@@ -1680,7 +1692,7 @@ mod tests {
             pool: Some(&pool),
             ..expected
         };
-        let index = name_index::Index::for_test(entries.clone());
+        let index = name_index::Index::for_test(entries.clone(), None);
         let mut report = Reporter {
             progress: &mut |_| {},
             batch: &mut |_| {},
@@ -1733,6 +1745,154 @@ mod tests {
     }
 
     #[test]
+    fn indexed_literals_keep_late_exact_matches_and_first_hundred_eligible_rows() {
+        let names = std::iter::repeat_n("ab-partial", 125).chain(["AB", "ab"]);
+        let entries: Arc<[Entry]> = names
+            .enumerate()
+            .map(|(row, name)| {
+                let kind = if row % 4 == 0 {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::File
+                };
+                Entry::new(
+                    Path::new("root").join(row.to_string()).join(name),
+                    name.into(),
+                    kind,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let index = name_index::Index::for_test(entries.clone(), None);
+        for kind in [None, Some(EntryKind::File)] {
+            let mut request = listing_request("ab", entries.clone());
+            request.options.match_case = true;
+            request.spec.filter.kind = kind;
+            assert_index_matches_scan(&request, &entries, &index);
+        }
+    }
+
+    #[test]
+    fn indexed_fuzzy_keeps_unicode_normalization_escaped_space_and_relative_paths() {
+        let entries: Arc<[Entry]> = [
+            ("reports", "café, 2.txt"),
+            ("reports", "c-a-f-e_2.txt"),
+            ("reports", "càf e.txt"),
+            ("reports", "C-A-F-E.txt"),
+            ("reports", "Cafe\u{301}.txt"),
+            ("reports", "Kelvin.txt"),
+            ("logs", "unrelated.txt"),
+            ("資料", "data-設計Doc文書.txt"),
+            ("資料", "設-計-d-o-c.md"),
+            ("logs", "文書 d oc.txt"),
+            ("logs", "👩‍🔬d-o-c.md"),
+            ("logs", "👩‍💻doc.txt"),
+            ("logs", "hash#tag.txt"),
+        ]
+        .into_iter()
+        .map(|(directory, name)| {
+            Entry::new(
+                Path::new("root").join(directory).join(name),
+                name.into(),
+                EntryKind::File,
+            )
+        })
+        .collect::<Vec<_>>()
+        .into();
+        let index = name_index::Index::for_test(entries.clone(), None);
+        for query in [
+            "cafe",
+            r"caf\ e",
+            "ca",
+            "café",
+            "é",
+            "Cafe\u{301}",
+            "Kelvin",
+            "設計doc",
+            r"文書 d\ oc",
+            "👩‍💻doc",
+            "#",
+        ] {
+            let request = listing_request(query, entries.clone());
+            assert_index_matches_scan(&request, &entries, &index);
+        }
+        let mut case_sensitive = listing_request("CAFE", entries.clone());
+        case_sensitive.options.match_case = true;
+        assert_index_matches_scan(&case_sensitive, &entries, &index);
+        let mixed = Pattern::new(
+            "設計doc",
+            CaseMatching::Ignore,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+        );
+        let rows = index
+            .fuzzy_candidates(&mixed, &case_sensitive.cancelled)
+            .unwrap();
+        assert_eq!(rows.iter().collect::<Vec<_>>(), [7, 8]);
+        let path = name_index::Index::for_test(entries.clone(), Some(Path::new("root")));
+        for query in ["reports", "資料", "料"] {
+            let mut request = listing_request(query, entries.clone());
+            request.spec.target = Target::Path;
+            assert_index_matches_scan(&request, &entries, &path);
+        }
+    }
+
+    #[test]
+    fn indexed_shards_keep_duplicate_name_order_and_selected_metadata() {
+        let entries: Arc<[Entry]> = (0..17_001)
+            .map(|row| {
+                let name = if row % 47 == 0 {
+                    "dup.txt"
+                } else {
+                    "other.txt"
+                };
+                let mut entry = Entry::new(
+                    Path::new("root").join(row.to_string()).join(name),
+                    name.into(),
+                    EntryKind::File,
+                );
+                if row % 2 == 0 {
+                    entry.metadata.attributes = 0x20;
+                }
+                entry
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let index = name_index::Index::for_test(entries.clone(), None);
+        let mut request = listing_request("dup.txt", entries.clone());
+        request.spec.filter.extension = Some("txt".into());
+        request.spec.filter.required_attributes = 0x20;
+        assert_index_matches_scan(&request, &entries, &index);
+    }
+
+    fn assert_index_matches_scan(request: &Request, entries: &[Entry], index: &name_index::Index) {
+        let plan = MatchPlan::new(&request.query, request.options).unwrap();
+        let work = NameSearch {
+            request,
+            plan: &plan,
+            entries,
+            pool: None,
+        };
+        let mut report = Reporter {
+            progress: &mut |_| {},
+            batch: &mut |_| {},
+            last_batch: None,
+        };
+        let expected = rank_indexed(&work, &request.query, None, &mut report)
+            .unwrap()
+            .entries;
+        let actual = rank_indexed(&work, &request.query, Some(index), &mut report)
+            .unwrap()
+            .entries;
+        assert!(
+            !expected.is_empty(),
+            "fixture has no matches for {:?}",
+            request.query
+        );
+        assert_eq!(actual, expected, "{}", request.query);
+    }
+
+    #[test]
     fn regex_name_candidates_keep_unicode_and_skip_only_proven_nonmatches() {
         let entries: Arc<[Entry]> = [
             "Search-report.json",
@@ -1744,7 +1904,7 @@ mod tests {
         .map(|name| Entry::new(name.into(), name.into(), EntryKind::File))
         .collect::<Vec<_>>()
         .into();
-        let index = name_index::Index::for_test(entries.clone());
+        let index = name_index::Index::for_test(entries.clone(), None);
         let mut request = listing_request(r"search-[a-z]+\.json$", entries.clone());
         request.options.regex = true;
         let plan = MatchPlan::new(&request.query, request.options).unwrap();
@@ -1826,5 +1986,40 @@ mod tests {
             "name search {COUNT} entries, 1 vs {} workers; sample times {samples:?}",
             pool.current_num_threads()
         );
+        for target in [Target::Name, Target::Path] {
+            let path = (target == Target::Path).then(|| Path::new("root"));
+            let started = Instant::now();
+            let serial_index = name_index::Index::serial_for_test(&entries, path);
+            let serial_build = started.elapsed();
+            drop(serial_index);
+            let started = Instant::now();
+            let index = name_index::Index::for_test(entries.clone(), path);
+            let build = started.elapsed();
+            for query in ["search", "searchtarget", "missingzzz"] {
+                let mut request = listing_request(query, entries.clone());
+                request.spec.target = target;
+                let plan = MatchPlan::new(&request.query, request.options).unwrap();
+                let work = NameSearch {
+                    request: &request,
+                    plan: &plan,
+                    ..parallel
+                };
+                let expected = rank_indexed(&work, query, None, &mut report).unwrap();
+                let samples = std::array::from_fn::<_, 15, _>(|_| {
+                    let started = Instant::now();
+                    let actual = rank_indexed(&work, query, Some(&index), &mut report).unwrap();
+                    let elapsed = started.elapsed();
+                    assert_eq!(expected.entries, actual.entries);
+                    elapsed
+                });
+                let mut sorted = samples;
+                sorted.sort_unstable();
+                eprintln!(
+                    "{target:?} search {COUNT} rows, {query}: serial build {serial_build:?}, parallel build {build:?}, indexed median {:?}, max {:?}",
+                    sorted[sorted.len() / 2],
+                    sorted[sorted.len() - 1],
+                );
+            }
+        }
     }
 }

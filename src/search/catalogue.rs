@@ -1,7 +1,7 @@
 //! Shared, losslessly persisted directory snapshots for nested searches.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -13,8 +13,11 @@ use std::{
 };
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use redb::{CompactionMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
-use serde::{Deserialize, Serialize};
+use rayon::prelude::*;
+#[cfg(test)]
+use redb::ReadableDatabase;
+use redb::{CompactionMode, Database, ReadableTable, TableDefinition};
+use serde::Serialize;
 
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
 
@@ -41,9 +44,9 @@ struct Key {
 }
 
 impl Key {
-    fn new(root: &Path, options: ListingOptions) -> Self {
+    fn new(root: PathBuf, options: ListingOptions) -> Self {
         Self {
-            root: root.to_path_buf(),
+            root,
             hidden: options.show_hidden,
             system: options.show_system,
         }
@@ -103,7 +106,7 @@ impl Dirty {
 }
 
 struct Snapshot {
-    directories: Directories,
+    directories: Arc<Directories>,
     rows: Arc<[Entry]>,
     warning: Option<String>,
     memory: usize,
@@ -122,6 +125,7 @@ struct Scope {
     key: Key,
     state: Mutex<Status>,
     ready: Condvar,
+    waiters: AtomicUsize,
     processed: AtomicUsize,
     watcher: Mutex<Option<RecommendedWatcher>>,
 }
@@ -139,6 +143,7 @@ impl Scope {
                 last_used: Instant::now(),
             }),
             ready: Condvar::new(),
+            waiters: AtomicUsize::new(0),
             processed: AtomicUsize::new(0),
             watcher: Mutex::new(None),
         }
@@ -147,9 +152,20 @@ impl Scope {
 
 struct Catalogue {
     scopes: Mutex<HashMap<Key, Arc<Scope>>>,
-    jobs: flume::Sender<Arc<Scope>>,
+    jobs: flume::Sender<BuildJob>,
+    pending_prewarm: Mutex<Option<Key>>,
     listeners: Mutex<Vec<Listener>>,
     wake_listeners: flume::Sender<()>,
+}
+
+enum BuildJob {
+    Scope(Arc<Scope>),
+    Prewarm,
+}
+
+struct Persist {
+    key: Key,
+    directories: Arc<Directories>,
 }
 
 struct Listener {
@@ -174,11 +190,19 @@ fn catalogue() -> &'static Catalogue {
     static CATALOGUE: OnceLock<Catalogue> = OnceLock::new();
     CATALOGUE.get_or_init(|| {
         let (jobs, receiver) = flume::bounded(MAX_SCOPES);
+        let (writes, pending_writes) = flume::bounded(1);
+        let superseded = pending_writes.clone();
+        let _ = thread::Builder::new()
+            .name("altove-name-index-disk".into())
+            .spawn(move || {
+                super::lower_index_priority();
+                persist_scopes(pending_writes);
+            });
         let _ = thread::Builder::new()
             .name("altove-name-index".into())
             .spawn(move || {
                 super::lower_index_priority();
-                build_scopes(receiver);
+                build_scopes(receiver, writes, superseded);
             });
         let (wake_listeners, updates) = flume::bounded(1);
         let _ = thread::Builder::new()
@@ -187,6 +211,7 @@ fn catalogue() -> &'static Catalogue {
         Catalogue {
             scopes: Mutex::new(HashMap::new()),
             jobs,
+            pending_prewarm: Mutex::new(None),
             listeners: Mutex::new(Vec::new()),
             wake_listeners,
         }
@@ -217,26 +242,55 @@ pub(super) fn invalidate(path: &Path) {
     }
 }
 
+pub(super) fn prewarm(root: PathBuf, options: ListingOptions) {
+    // Updating the latest intent must not probe a drive on the UI thread.
+    let index = catalogue();
+    let mut pending = index.pending_prewarm.lock().unwrap();
+    let already_queued = pending.replace(Key::new(root, options)).is_some();
+    if !already_queued && index.jobs.try_send(BuildJob::Prewarm).is_err() {
+        *pending = None;
+    }
+}
+
+fn scope_for(key: Key) -> Option<Arc<Scope>> {
+    let index = catalogue();
+    // Cached scopes were already classified. Avoid calling into the filesystem per query.
+    if let Some(scope) = index.scopes.lock().unwrap().get(&key).cloned() {
+        return Some(scope);
+    }
+    if !fixed_drive(&key.root) || is_cache_path(&key.root) {
+        return None;
+    }
+    let mut scopes = index.scopes.lock().unwrap();
+    if !scopes.contains_key(&key) && scopes.len() >= MAX_SCOPES {
+        trim(&mut scopes, None, MAX_SCOPES - 1, MEMORY_LIMIT);
+    }
+    Some(
+        scopes
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Scope::new(key)))
+            .clone(),
+    )
+}
+
 pub(super) fn read(
     root: &Path,
     options: ListingOptions,
     cancelled: &AtomicBool,
     progress: &mut impl FnMut(usize),
 ) -> Option<Read> {
-    if !fixed_drive(root) || is_cache_path(root) {
+    let Some(scope) = scope_for(Key::new(root.to_owned(), options)) else {
         return Some(Read::Direct);
-    }
-    let key = Key::new(root, options);
-    let scope = {
-        let mut scopes = catalogue().scopes.lock().unwrap();
-        if !scopes.contains_key(&key) && scopes.len() >= MAX_SCOPES {
-            trim(&mut scopes, None, MAX_SCOPES - 1, MEMORY_LIMIT);
-        }
-        scopes
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Scope::new(key)))
-            .clone()
     };
+    read_scope(&scope, cancelled, progress)
+}
+
+fn read_scope(
+    scope: &Arc<Scope>,
+    cancelled: &AtomicBool,
+    progress: &mut impl FnMut(usize),
+) -> Option<Read> {
+    let mut demand = None;
     let mut state = scope.state.lock().unwrap();
     state.last_used = Instant::now();
     while !cancelled.load(Ordering::Relaxed) {
@@ -249,16 +303,36 @@ pub(super) fn read(
             }
             return Some(Read::Direct);
         }
-        enqueue(&scope, &mut state);
+        demand.get_or_insert_with(|| {
+            scope.waiters.fetch_add(1, Ordering::Relaxed);
+            scope.ready.notify_all();
+            Demand(&scope.waiters)
+        });
+        enqueue(scope, &mut state);
+        drop(state);
         progress(scope.processed.load(Ordering::Relaxed));
-        state = scope.ready.wait_timeout(state, POLL_INTERVAL).unwrap().0;
+        state = scope.state.lock().unwrap();
+        if !state.direct && (state.running || state.dirty.is_some()) {
+            state = scope.ready.wait_timeout(state, POLL_INTERVAL).unwrap().0;
+        }
     }
     None
 }
 
+struct Demand<'a>(&'a AtomicUsize);
+
+impl Drop for Demand<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn enqueue(scope: &Arc<Scope>, state: &mut Status) {
     if state.dirty.is_some() && !state.running && !state.queued && !state.direct {
-        state.queued = catalogue().jobs.try_send(scope.clone()).is_ok();
+        state.queued = catalogue()
+            .jobs
+            .try_send(BuildJob::Scope(scope.clone()))
+            .is_ok();
     }
 }
 
@@ -267,7 +341,9 @@ fn mark_dirty(scope: &Arc<Scope>, dirty: Dirty) {
         let mut state = scope.state.lock().unwrap();
         let notify = state.snapshot.is_some() && state.dirty.is_none() && !state.running;
         state.dirty.get_or_insert_with(Dirty::default).merge(dirty);
-        enqueue(scope, &mut state);
+        if state.snapshot.is_some() || scope.waiters.load(Ordering::Relaxed) > 0 {
+            enqueue(scope, &mut state);
+        }
         notify
     };
     if notify {
@@ -356,18 +432,73 @@ fn classify_change(root: &Path, event: notify::Result<notify::Event>) -> Option<
     (!dirty.dirs.is_empty()).then_some(dirty)
 }
 
-fn build_scopes(receiver: flume::Receiver<Arc<Scope>>) {
-    let mut disk = None;
-    while let Ok(scope) = receiver.recv() {
-        let has_snapshot = scope.state.lock().unwrap().snapshot.is_some();
-        if has_snapshot {
-            thread::sleep(DEBOUNCE);
+fn build_scopes(
+    receiver: flume::Receiver<BuildJob>,
+    writes: flume::Sender<Persist>,
+    superseded: flume::Receiver<Persist>,
+) {
+    while let Ok(job) = receiver.recv() {
+        let (scope, speculative) = match job {
+            BuildJob::Scope(scope) => (scope, false),
+            BuildJob::Prewarm => {
+                let key = catalogue().pending_prewarm.lock().unwrap().take();
+                if !receiver.is_empty() {
+                    continue;
+                }
+                let Some(scope) = key.and_then(scope_for) else {
+                    continue;
+                };
+                let state = scope.state.lock().unwrap();
+                if state.dirty.is_none() || state.direct || state.queued {
+                    continue;
+                }
+                drop(state);
+                (scope, true)
+            }
+        };
+        {
+            let state = scope.state.lock().unwrap();
+            if state.snapshot.is_some() {
+                // Coalesce background changes until an active search needs them.
+                drop(
+                    scope
+                        .ready
+                        .wait_timeout_while(state, DEBOUNCE, |_| {
+                            scope.waiters.load(Ordering::Relaxed) == 0 && receiver.is_empty()
+                        })
+                        .unwrap(),
+                );
+            }
         }
-        if !rebuild_scope(&scope, &mut disk) {
-            continue;
+        let preempt =
+            || speculative && scope.waiters.load(Ordering::Relaxed) == 0 && !receiver.is_empty();
+        if let Some(directories) = rebuild_scope(&scope, &preempt) {
+            let write = Persist {
+                key: scope.key.clone(),
+                directories,
+            };
+            // Keep persistence bounded and give the newest validated state the pending slot.
+            if let Err(flume::TrySendError::Full(write)) = writes.try_send(write) {
+                let _ = superseded.try_recv();
+                let _ = writes.try_send(write);
+            }
         }
         let mut scopes = catalogue().scopes.lock().unwrap();
         trim(&mut scopes, Some(&scope.key), MAX_SCOPES, MEMORY_LIMIT);
+    }
+}
+
+fn persist_scopes(receiver: flume::Receiver<Persist>) {
+    let mut disk = None;
+    while let Ok(write) = receiver.recv() {
+        if disk.is_none() {
+            disk = Disk::open();
+        }
+        if let Some(disk) = disk.as_mut()
+            && let Err(error) = disk.save(&write.key, &write.directories)
+        {
+            eprintln!("Altove name index: {error}");
+        }
     }
 }
 
@@ -400,13 +531,14 @@ fn trim(
     }
 }
 
-fn rebuild_scope(scope: &Arc<Scope>, disk: &mut Option<Disk>) -> bool {
+fn rebuild_scope(
+    scope: &Arc<Scope>,
+    preempt: &(dyn Fn() -> bool + Sync),
+) -> Option<Arc<Directories>> {
     let (dirty, previous) = {
         let mut state = scope.state.lock().unwrap();
         state.queued = false;
-        let Some(dirty) = state.dirty.take() else {
-            return false;
-        };
+        let dirty = state.dirty.take()?;
         state.running = true;
         (dirty, state.snapshot.take())
     };
@@ -418,30 +550,40 @@ fn rebuild_scope(scope: &Arc<Scope>, disk: &mut Option<Disk>) -> bool {
         }
         watcher.is_some()
     };
-    if watch_ready && disk.is_none() {
-        *disk = Disk::open();
-    }
-    let stored = if watch_ready && previous.is_none() {
-        disk.as_ref()
-            .and_then(|db| db.load(&scope.key).ok())
-            .unwrap_or_default()
-    } else {
-        Directories::new()
+    // A restart requires live enumeration even with a disk snapshot. Loading an
+    // old manifest before that enumeration adds work without establishing validity.
+    let preempted = AtomicBool::new(false);
+    let should_stop = || {
+        let stop = preempt();
+        if stop {
+            preempted.store(true, Ordering::Relaxed);
+        }
+        stop
     };
     let snapshot = watch_ready
         .then(|| {
             scan(
                 &scope.key,
                 previous.as_ref(),
-                &stored,
                 &dirty,
                 &scope.processed,
+                &should_stop,
             )
         })
         .flatten();
     let available = snapshot.is_some();
     let mut state = scope.state.lock().unwrap();
     state.running = false;
+    if !available && preempted.load(Ordering::Relaxed) {
+        state.snapshot = previous;
+        state.dirty.get_or_insert_with(Dirty::default).merge(dirty);
+        if scope.waiters.load(Ordering::Relaxed) > 0 {
+            enqueue(scope, &mut state);
+        }
+        drop(state);
+        scope.ready.notify_all();
+        return None;
+    }
     state.direct = !available;
     state.snapshot = snapshot;
     if !available {
@@ -450,7 +592,7 @@ fn rebuild_scope(scope: &Arc<Scope>, disk: &mut Option<Disk>) -> bool {
         drop(state);
         *scope.watcher.lock().unwrap() = None;
         scope.ready.notify_all();
-        return false;
+        return None;
     }
     let persist = state
         .snapshot
@@ -460,95 +602,164 @@ fn rebuild_scope(scope: &Arc<Scope>, disk: &mut Option<Disk>) -> bool {
     enqueue(scope, &mut state);
     drop(state);
     scope.ready.notify_all();
-    if let Some(directories) = persist {
-        // Readers have validated against the current filesystem and need not wait for disk I/O.
-        if let Some(disk) = disk.as_mut()
-            && let Err(error) = disk.save(&scope.key, &directories)
-        {
-            eprintln!("Altove name index: {error}");
-        }
-    }
-    true
+    persist
 }
 
 fn scan(
     key: &Key,
     previous: Option<&Snapshot>,
-    stored: &Directories,
     dirty: &Dirty,
     processed: &AtomicUsize,
+    should_stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Snapshot> {
-    let mut directories = Directories::new();
-    let mut rows = Vec::new();
-    let mut memory = 0usize;
+    processed.store(0, Ordering::Relaxed);
+    let progress = ScanProgress {
+        memory: AtomicUsize::new(0),
+        processed,
+        should_stop,
+    };
+    let mut opened = Directories::new();
+    let mut pending = VecDeque::from([key.root.clone()]);
     let mut failures = 0;
     let mut first_error = None;
-    let mut open_dir = |path: &Path| -> Option<(Arc<[Entry]>, bool)> {
+    let mut incomplete = HashSet::new();
+    let open_dir = |path: PathBuf| {
+        if should_stop() {
+            return None;
+        }
         if let Some(entries) = previous
-            .filter(|_| !dirty.contains(path))
-            .and_then(|snapshot| snapshot.directories.get(path))
+            .filter(|_| !dirty.contains(&path))
+            .and_then(|snapshot| snapshot.directories.get(&path))
         {
-            return Some((entries.clone(), true));
+            progress.record(entries.iter().map(entry_memory).sum(), entries.len())?;
+            return Some((path, entries.clone(), None));
         }
-        let (entries, error) = read_dir(path, key.options())?;
-        let complete = error.is_none();
-        if let Some(error) = error {
-            failures += 1;
-            first_error.get_or_insert(error);
-        }
-        // Disk entries are usable only after comparing every row with a current listing.
-        let entries = stored
-            .get(path)
-            .filter(|cached| cached.as_ref() == entries)
-            .cloned()
-            .unwrap_or_else(|| entries.into());
-        Some((entries, complete))
+        let (entries, error) = read_dir(&path, key.options(), &progress)?;
+        Some((path, entries.into(), error))
     };
-    let mut stack = Vec::new();
-    let (entries, complete) = open_dir(&key.root)?;
-    if complete {
-        directories.insert(key.root.clone(), entries.clone());
+    const DIRECTORY_WAVE: usize = 64;
+    while !pending.is_empty() {
+        let wave: Vec<_> = pending.drain(..pending.len().min(DIRECTORY_WAVE)).collect();
+        let folders: Vec<_> = if wave.len() >= 4
+            && let Some(pool) = directory_pool()
+        {
+            pool.install(|| wave.into_par_iter().map(open_dir).collect())
+        } else {
+            wave.into_iter().map(open_dir).collect()
+        };
+        for folder in folders {
+            let (path, entries, error) = folder?;
+            if let Some(error) = error {
+                failures += 1;
+                first_error.get_or_insert(error);
+                incomplete.insert(path.clone());
+            }
+            pending.extend(
+                entries
+                    .iter()
+                    .filter(|entry| can_descend(entry))
+                    .map(|entry| entry.path.clone()),
+            );
+            opened.insert(path, entries);
+        }
     }
-    stack.push((entries, 0));
-    while let Some((entries, position)) = stack.last_mut() {
-        let Some(entry) = entries.get(*position) else {
+    // Retain depth-first row order independently of directory I/O completion order.
+    let mut ordered = Vec::with_capacity(processed.load(Ordering::Relaxed));
+    let mut stack = vec![opened.get(&key.root)?.iter()];
+    while let Some(folder) = stack.last_mut() {
+        let Some(entry) = folder.next() else {
             stack.pop();
             continue;
         };
-        *position += 1;
-        memory = memory.saturating_add(entry_memory(entry));
-        if memory > MEMORY_LIMIT {
+        if ordered.len().is_multiple_of(1_024) && should_stop() {
             return None;
         }
-        let directory = entry.kind == EntryKind::Directory && !entry.metadata.is_reparse_point();
-        let child = if directory {
-            let (entries, complete) = open_dir(&entry.path)?;
-            Some((entry.path.clone(), entries, complete))
-        } else {
-            None
-        };
-        rows.push(entry.clone());
-        if rows.len().is_multiple_of(128) {
-            processed.store(rows.len(), Ordering::Relaxed);
-        }
-        if let Some((path, entries, complete)) = child {
-            if complete {
-                directories.insert(path, entries.clone());
-            }
-            stack.push((entries, 0));
+        ordered.push(entry);
+        if can_descend(entry)
+            && let Some(child) = opened.get(&entry.path)
+        {
+            stack.push(child.iter());
         }
     }
-    processed.store(rows.len(), Ordering::Relaxed);
+    let rows: Vec<_> = if ordered.len() >= super::PARALLEL_THRESHOLD
+        && let Some(pool) = directory_pool()
+    {
+        pool.install(|| {
+            ordered
+                .into_par_iter()
+                .with_min_len(1_024)
+                .cloned()
+                .collect()
+        })
+    } else {
+        ordered.into_iter().cloned().collect()
+    };
+    if should_stop() {
+        return None;
+    }
+    for path in incomplete {
+        opened.remove(&path);
+    }
     Some(Snapshot {
-        directories,
+        directories: Arc::new(opened),
         rows: rows.into(),
         warning: first_error
             .map(|error| format!("{failures} 件の範囲を検索できませんでした: {error}")),
-        memory,
+        memory: progress.memory.into_inner(),
     })
 }
 
-fn read_dir(path: &Path, options: ListingOptions) -> Option<(Vec<Entry>, Option<io::Error>)> {
+fn can_descend(entry: &Entry) -> bool {
+    entry.kind == EntryKind::Directory && !entry.metadata.is_reparse_point()
+}
+
+fn directory_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = thread::available_parallelism().ok()?.get();
+        let workers = cores.saturating_sub(2).clamp(1, 16);
+        #[cfg(test)]
+        let workers = std::env::var("ALTOVE_TEST_CATALOGUE_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&count| (1..=workers).contains(&count))
+            .unwrap_or(workers);
+        if workers < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|index| format!("altove-catalogue-read-{index}"))
+            .start_handler(|_| super::lower_index_priority())
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+struct ScanProgress<'a> {
+    memory: AtomicUsize,
+    processed: &'a AtomicUsize,
+    should_stop: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl ScanProgress<'_> {
+    fn record(&self, bytes: usize, count: usize) -> Option<()> {
+        if (self.should_stop)() {
+            return None;
+        }
+        let previous = self.memory.fetch_add(bytes, Ordering::Relaxed);
+        (previous.saturating_add(bytes) <= MEMORY_LIMIT).then(|| {
+            self.processed.fetch_add(count, Ordering::Relaxed);
+        })
+    }
+}
+
+fn read_dir(
+    path: &Path,
+    options: ListingOptions,
+    progress: &ScanProgress<'_>,
+) -> Option<(Vec<Entry>, Option<io::Error>)> {
     let directory = fs::symlink_metadata(path).and_then(|metadata| {
         if metadata.is_dir() && !is_reparse(&metadata) {
             fs::read_dir(path)
@@ -566,11 +777,12 @@ fn read_dir(path: &Path, options: ListingOptions) -> Option<(Vec<Entry>, Option<
     for item in directory {
         match item.and_then(|item| Entry::from_dir_entry(&item)) {
             Ok(entry) if options.is_visible(&entry) && !is_cache_path(&entry.path) => {
-                memory = memory.saturating_add(entry_memory(&entry));
-                if memory > MEMORY_LIMIT {
-                    return None;
-                }
+                memory += entry_memory(&entry);
                 entries.push(entry);
+                if entries.len().is_multiple_of(128) {
+                    progress.record(memory, 128)?;
+                    memory = 0;
+                }
             }
             Ok(_) => {}
             Err(error) => {
@@ -578,6 +790,7 @@ fn read_dir(path: &Path, options: ListingOptions) -> Option<(Vec<Entry>, Option<
             }
         }
     }
+    progress.record(memory, entries.len() % 128)?;
     Some((entries, first_error))
 }
 
@@ -653,6 +866,7 @@ impl Disk {
         Some(Self { db, path })
     }
 
+    #[cfg(test)]
     fn load(&self, key: &Key) -> Result<Directories, Box<dyn std::error::Error>> {
         let read = self.db.begin_read()?;
         let table = read.open_table(DIRECTORIES)?;
@@ -769,24 +983,26 @@ fn prefix_end(prefix: &[u8]) -> Vec<u8> {
     end
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn path_from_units(units: &[u16]) -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     PathBuf::from(std::ffi::OsString::from_wide(units))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 fn path_from_units(units: &[u16]) -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(units))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 struct StoredDirectory {
     parent: Vec<u16>,
     rows: Vec<StoredEntry>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 struct StoredEntry {
     name: Vec<u16>,
     kind: u8,
@@ -796,6 +1012,7 @@ struct StoredEntry {
     modified: Option<i128>,
 }
 
+#[cfg(test)]
 impl StoredEntry {
     fn into_entry(self, parent: &Path) -> Option<Entry> {
         let name = path_from_units(&self.name);
@@ -825,6 +1042,7 @@ impl StoredEntry {
     }
 }
 
+#[cfg(test)]
 fn from_nanos(value: i128) -> Option<SystemTime> {
     let nanos = value.unsigned_abs();
     let duration = Duration::new(
@@ -876,9 +1094,13 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
             let suffix = time_nanos(SystemTime::now());
-            let root = std::env::temp_dir()
-                .join(format!("altove-catalogue-{}-{suffix}", std::process::id()));
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "altove-catalogue-{}-{suffix}-{number}",
+                std::process::id()
+            ));
             fs::create_dir(&root).unwrap();
             Self(root)
         }
@@ -888,6 +1110,88 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn parallel_catalogue_preserves_depth_first_rows_and_resets_progress() {
+        let fixture = Fixture::new();
+        for number in 0..16 {
+            let branch = fixture.0.join(format!("branch-{number}"));
+            fs::create_dir_all(branch.join("empty")).unwrap();
+            fs::write(branch.join("result.txt"), b"fixture").unwrap();
+        }
+        let key = Key::new(fixture.0.clone(), ListingOptions::default());
+        let processed = AtomicUsize::new(1_000);
+        let snapshot = scan(&key, None, &Dirty::all(), &processed, &|| false).unwrap();
+        let mut depth_first = Vec::new();
+        let warning = super::super::scan_tree(
+            &fixture.0,
+            key.options(),
+            &AtomicBool::new(false),
+            |_, entry| depth_first.push(entry.path),
+        );
+        assert_eq!(warning, Some(None));
+        assert!(
+            snapshot
+                .rows
+                .iter()
+                .map(|entry| &entry.path)
+                .eq(&depth_first)
+        );
+        assert_eq!(processed.load(Ordering::Relaxed), 48);
+        assert_eq!(snapshot.directories.len(), 33);
+    }
+
+    #[test]
+    fn interrupted_prewarm_can_be_rebuilt_on_demand() {
+        let fixture = Fixture::new();
+        let result = fixture.0.join("result.txt");
+        fs::write(&result, b"fixture").unwrap();
+        let scope = Arc::new(Scope::new(Key::new(
+            fixture.0.clone(),
+            ListingOptions::default(),
+        )));
+        assert!(rebuild_scope(&scope, &|| true).is_none());
+        mark_dirty(&scope, Dirty::all());
+        {
+            let state = scope.state.lock().unwrap();
+            assert!(state.snapshot.is_none());
+            assert!(state.dirty.is_some());
+            assert!(!state.direct);
+            assert!(!state.queued);
+        }
+        assert!(rebuild_scope(&scope, &|| false).is_some());
+        let state = scope.state.lock().unwrap();
+        assert_eq!(state.snapshot.as_ref().unwrap().rows[0].path, result);
+    }
+
+    #[test]
+    fn catalogue_progress_runs_without_locking_out_the_index_publisher() {
+        let scope = Arc::new(Scope::new(Key::new(
+            PathBuf::new(),
+            ListingOptions::default(),
+        )));
+        scope.state.lock().unwrap().running = true;
+        let cancelled = AtomicBool::new(false);
+        let result = read_scope(&scope, &cancelled, &mut |processed| {
+            assert_eq!(processed, 0);
+            let mut state = scope.state.try_lock().unwrap();
+            state.running = false;
+            state.dirty = None;
+            state.snapshot = Some(Snapshot {
+                directories: Arc::new(Directories::new()),
+                rows: Arc::from([]),
+                warning: None,
+                memory: 0,
+            });
+        });
+        assert!(matches!(result, Some(Read::Ready(_, None))));
+        assert!(matches!(
+            read_scope(&scope, &cancelled, &mut |_| panic!(
+                "warm read reported progress"
+            )),
+            Some(Read::Ready(_, None))
+        ));
     }
 
     #[test]
@@ -906,22 +1210,15 @@ mod tests {
         let after = to.join("新しい名前.txt");
         fs::write(&before, b"fixture").unwrap();
         fs::hard_link(&before, from.join("alias.txt")).unwrap();
-        let key = Key::new(&root, ListingOptions::default());
+        let key = Key::new(root.clone(), ListingOptions::default());
         let processed = AtomicUsize::new(0);
-        let original = scan(&key, None, &Directories::new(), &Dirty::all(), &processed).unwrap();
+        let original = scan(&key, None, &Dirty::all(), &processed, &|| false).unwrap();
         fs::rename(&before, &after).unwrap();
         let event = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
             .add_path(before.clone())
             .add_path(after.clone());
         let changed = classify_change(&root, Ok(event)).unwrap();
-        let updated = scan(
-            &key,
-            Some(&original),
-            &Directories::new(),
-            &changed,
-            &processed,
-        )
-        .unwrap();
+        let updated = scan(&key, Some(&original), &changed, &processed, &|| false).unwrap();
         assert!(Arc::ptr_eq(
             &original.directories[&unchanged],
             &updated.directories[&unchanged]
@@ -937,15 +1234,15 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_persisted_rows_are_revalidated_before_reuse() {
+    fn catalogue_cold_snapshot_uses_a_live_listing_with_a_stale_disk_manifest() {
         let fixture = Fixture::new();
         let root = fixture.0.join("root");
         let missing = root.join("removed.txt");
         fs::create_dir(&root).unwrap();
         fs::write(&missing, b"fixture").unwrap();
-        let key = Key::new(&root, ListingOptions::default());
+        let key = Key::new(root.clone(), ListingOptions::default());
         let processed = AtomicUsize::new(0);
-        let original = scan(&key, None, &Directories::new(), &Dirty::all(), &processed).unwrap();
+        let original = scan(&key, None, &Dirty::all(), &processed, &|| false).unwrap();
         let path = fixture.0.join("test.redb");
         let mut disk = Disk {
             db: Database::create(&path).unwrap(),
@@ -955,7 +1252,7 @@ mod tests {
         let stored = disk.load(&key).unwrap();
         assert_eq!(stored[&root].as_ref(), original.rows.as_ref());
         fs::remove_file(&missing).unwrap();
-        let current = scan(&key, None, &stored, &Dirty::all(), &processed).unwrap();
+        let current = scan(&key, None, &Dirty::all(), &processed, &|| false).unwrap();
         assert!(current.rows.is_empty());
         assert!(current.warning.is_none());
         assert_eq!(stored[&root][0].path, missing);

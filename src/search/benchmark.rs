@@ -1,0 +1,196 @@
+use super::{Event, Filter, Options, Search, Spec, Target, start};
+use crate::browser::{EntryKind, ListingOptions, RequestKey};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+#[derive(Deserialize)]
+struct Run {
+    root: PathBuf,
+    repetitions: usize,
+    warmups: usize,
+    cases: Vec<Case>,
+}
+
+#[derive(Deserialize)]
+struct Case {
+    id: String,
+    query: String,
+    path: bool,
+    #[serde(default)]
+    directory: bool,
+    expected: Vec<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct Timing {
+    first_ms: f64,
+    finished_ms: f64,
+}
+
+#[derive(Serialize)]
+struct Results<'a> {
+    cold: Timing,
+    cold_cpu_ms: f64,
+    warm: Vec<CaseResults<'a>>,
+}
+
+#[derive(Serialize)]
+struct CaseResults<'a> {
+    id: &'a str,
+    timings: Vec<Timing>,
+}
+
+fn process_cpu_ms() -> f64 {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // The current process pseudo-handle and the four output pointers remain valid for the call.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .expect("read process CPU time");
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) as f64 / 10_000.0
+}
+
+fn search_case(
+    search: &Search,
+    events: &flume::Receiver<Event>,
+    root: &Path,
+    generation: u64,
+    case: &Case,
+) -> Timing {
+    let key = RequestKey {
+        view: 1,
+        generation,
+    };
+    let spec = Spec {
+        target: if case.path {
+            Target::Path
+        } else {
+            Target::Name
+        },
+        filter: Filter {
+            kind: Some(if case.directory {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            }),
+            ..Filter::default()
+        },
+        ..Spec::default()
+    };
+    let started = Instant::now();
+    search.request_with_spec(
+        key,
+        generation,
+        case.query.clone(),
+        Options::default(),
+        spec,
+        root.to_path_buf(),
+        true,
+        Arc::from([]),
+        ListingOptions::default(),
+    );
+    let deadline = started + Duration::from_secs(180);
+    let mut first = None;
+    loop {
+        match events
+            .recv_deadline(deadline)
+            .expect("Altove did not finish benchmark query")
+        {
+            Event::Batch(batch) if batch.key == key && batch.query_generation == generation => {
+                if !batch.entries.is_empty() {
+                    first.get_or_insert_with(|| started.elapsed());
+                }
+            }
+            Event::Finished(result)
+                if result.key == key && result.query_generation == generation =>
+            {
+                let finished = started.elapsed();
+                assert!(result.invalid_pattern.is_none(), "invalid benchmark query");
+                assert!(
+                    result.warning.is_none(),
+                    "{}: {:?}",
+                    case.id,
+                    result.warning
+                );
+                let mut actual: Vec<_> = result
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .path
+                            .strip_prefix(root)
+                            .expect("result escaped benchmark scope")
+                    })
+                    .collect();
+                actual.sort_unstable();
+                let mut expected: Vec<_> = case.expected.iter().map(PathBuf::as_path).collect();
+                expected.sort_unstable();
+                assert_eq!(actual, expected, "Altove result paths for {}", case.id);
+                return Timing {
+                    first_ms: first.unwrap_or(finished).as_secs_f64() * 1_000.0,
+                    finished_ms: finished.as_secs_f64() * 1_000.0,
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+#[ignore = "run through tests/perf/Compare-Everything.ps1"]
+fn everything_comparison() {
+    let input = std::env::var_os("ALTOVE_SEARCH_BENCH_INPUT").expect("benchmark input path");
+    let output = std::env::var_os("ALTOVE_SEARCH_BENCH_OUTPUT").expect("benchmark output path");
+    let run: Run = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    // Production warms the catalogue and prepared search data through ordinary requests.
+    let (search, events) = start();
+    let mut generation = 0;
+    let mut search_case = |case: &Case| {
+        generation += 1;
+        search_case(&search, &events, &run.root, generation, case)
+    };
+    let cpu_started = process_cpu_ms();
+    let cold = search_case(&run.cases[0]);
+    let cold_cpu_ms = process_cpu_ms() - cpu_started;
+    for _ in 0..run.warmups {
+        for case in &run.cases {
+            search_case(case);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut warm = run
+        .cases
+        .iter()
+        .map(|case| CaseResults {
+            id: &case.id,
+            timings: Vec::with_capacity(run.repetitions),
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..run.repetitions {
+        for (case, results) in run.cases.iter().zip(&mut warm) {
+            results.timings.push(search_case(case));
+        }
+    }
+    let bytes = serde_json::to_vec(&Results {
+        cold,
+        cold_cpu_ms,
+        warm,
+    })
+    .unwrap();
+    std::fs::write(output, bytes).unwrap();
+}

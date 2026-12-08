@@ -1,0 +1,31 @@
+# Everything 検索比較
+
+Windows x64、PowerShell 7.4 以降、Everything x64 1.4.1 以降で実行する。標準のインストール先を使わない場合は `-EverythingExe` で実行ファイルを指定する。
+
+```powershell
+pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -Rows 10000
+pwsh -NoProfile -File tests/perf/Compare-Everything.ps1 -Rows 100000 -Repetitions 40
+```
+
+合成データは件数ごとに再利用する。試行ごとに Altove の `LOCALAPPDATA` と Everything のフォルダー索引を `target/everything-bench` に分離する。Everything はコピーした実行ファイルを名前付きインスタンスとしてバックグラウンド起動し、対象フォルダーのファイル数を検証する。実行済みの既定インスタンスを比較に使う場合は `-InstalledIndex` を指定する。[名前付きインスタンス](https://www.voidtools.com/support/everything/multiple_instances/) · [Everything SDK](https://www.voidtools.com/support/everything/sdk/)
+
+名前と相対パスの部分一致を大文字小文字の区別なしで検索し、結果は最大 100 件。なし、1 件、100 件、1 文字、2 文字、日英混在、ファイル名・フォルダー名の完全一致と 10 件の相対パスを比較する。各試行で期待する相対パスの集合を検証する。合成データは Altove の曖昧一致でも同じ集合になるように構成している。
+
+- `report.json` にウォームアップ後の p50・p95 と個々の Everything の計測値を記録する。Altove の個々の計測値は `altove.json` に記録する。
+- Altove は検索要求から最初の表示用バッチと確定結果を受信するまでを計る。Everything は IPC 要求から応答受信までと、結果パスを復元するまでを計る。
+- Altove の初回は、空のプロファイルから最初の検索結果が確定するまでを計る。Everything の初回は、分離インスタンスの起動から対象件数を応答できるまでを計る。既存インスタンスを使う場合は、対象件数を確認できるまでの待ち時間を記録する。
+- `altove_cold_effective_cores` は初回の Altove プロセス CPU 時間を実時間で割った値。検索・索引ワーカー全体を含み、短い試行では Windows の CPU 時間の計測粒度の影響を受ける。
+- 同一ビルドを再利用する場合は `-AltoveTestExe` に Release のテスト実行ファイルを渡す。各試行は実行ファイルを複製してから起動する。
+- `ALTOVE_TEST_CATALOGUE_THREADS` に `1` などを設定すると、テスト実行ファイルのディレクトリ索引ワーカー数を指定できる。同じ実行ファイルとデータで、各ワーカー数の計測順を入れ替えて比較する。
+
+## Windows での測定例
+
+Ryzen 7 7800X3D（8 コア・16 論理プロセッサ）、NTFS、Altove Release と Everything 1.4.1.1028 の分離フォルダー索引。1 条件につき 60 回測定し、全試行で結果パスの集合が一致した。表の各範囲は 10 条件それぞれの p95 の最小値と最大値。
+
+| ファイル数 | Altove p95 (ms) | Everything p95 (ms) |
+|---:|---:|---:|
+| 10,000 | 0.017–0.036 | 0.155–1.017 |
+| 100,000 | 0.018–0.046 | 0.183–2.479 |
+| 200,000 | 0.021–0.054 | 0.272–6.910 |
+
+同一の 100,000 件で OS のファイルキャッシュが温まった状態から Altove の初回検索を測定した。ワーカー数ごとに 3 回測った中央値は、1 ワーカーで 139.49 ms、4 で 43.35 ms、8 で 30.48 ms、14 で 27.62 ms。

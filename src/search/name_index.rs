@@ -1,14 +1,19 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
+    hash::Hash,
     mem::size_of,
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
+    time::Duration,
 };
 
+use nucleo_matcher::{Utf32Str, chars, pattern::Pattern};
+use rayon::prelude::*;
 use regex_syntax::hir::{Class, Hir, HirKind};
 use roaring::RoaringBitmap;
 
@@ -17,6 +22,27 @@ use crate::browser::{Entry, EntryKind};
 
 const CACHE_BYTES: usize = 80 * 1024 * 1024;
 const BUILD_BYTES: usize = 48 * 1024 * 1024;
+const PARALLEL_BUILD_ROWS: usize = 16_384;
+const BUDGET_CHECK_ROWS: usize = 4_096;
+const BUDGET_CHECK_WORK: usize = 512 * 1024;
+const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+const ASCII_CHARACTERS: usize = 128;
+const UNICODE_BUCKETS: usize = 256;
+const CHARACTER_SLOTS: usize = ASCII_CHARACTERS + UNICODE_BUCKETS;
+
+static BUILD_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
+    let workers = cores.saturating_sub(2).min(4);
+    if workers < 2 {
+        return None;
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|index| format!("altove-name-index-{index}"))
+        .start_handler(|_| super::lower_index_priority())
+        .build()
+        .ok()
+});
 
 struct Scope {
     entries: Arc<[Entry]>,
@@ -37,8 +63,12 @@ struct Cache {
 }
 
 impl Cache {
-    fn reserve(&mut self, extra: usize) {
+    fn prune(&mut self) {
         self.scopes.retain(|scope| scope.source.strong_count() != 0);
+    }
+
+    fn reserve(&mut self, extra: usize) {
+        self.prune();
         let mut used: usize = self.scopes.iter().map(|scope| scope.bytes).sum();
         while used + extra > CACHE_BYTES {
             let Some(scope) = self.scopes.pop_front() else {
@@ -49,31 +79,63 @@ impl Cache {
     }
 }
 
+#[derive(Default)]
+struct BuildBudget<'a> {
+    used: AtomicUsize,
+    cache: Option<&'a Mutex<Cache>>,
+}
+
+impl BuildBudget<'_> {
+    fn account(&self, previous: usize, current: usize) -> Option<()> {
+        let used = self
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                let total = used - previous + current;
+                (total <= BUILD_BYTES).then_some(total)
+            })
+            .ok()?;
+        if let Some(cache) = self.cache {
+            cache.lock().unwrap().reserve(used - previous + current);
+        }
+        Some(())
+    }
+}
+
 static CACHE: LazyLock<Option<Mutex<Cache>>> = LazyLock::new(|| {
     let (updates, receive) = flume::bounded::<Scope>(1);
     thread::Builder::new()
         .name("altove-name-index".into())
         .spawn(move || {
             super::lower_index_priority();
-            while let Ok(scope) = receive.recv() {
-                let index = Index::build(&scope).map(Arc::new);
-                let Some(cache) = CACHE.as_ref() else { return };
+            let Some(cache) = CACHE.as_ref() else { return };
+            loop {
+                let scope = match receive.recv_timeout(CACHE_PRUNE_INTERVAL) {
+                    Ok(scope) => scope,
+                    Err(flume::RecvTimeoutError::Timeout) => {
+                        // A dead Weak retains its allocation even though the
+                        // catalogue no longer owns the snapshot's entries.
+                        cache.lock().unwrap().prune();
+                        continue;
+                    }
+                    Err(flume::RecvTimeoutError::Disconnected) => return,
+                };
+                let budget = BuildBudget {
+                    cache: Some(cache),
+                    ..BuildBudget::default()
+                };
+                let index = Index::build(&scope, &budget).map(Arc::new);
                 let mut cache = cache.lock().unwrap();
                 cache.pending = false;
-                let bytes = index
-                    .as_ref()
-                    .map_or(scope.entries.len() * size_of::<Entry>(), |index| {
-                        index.bytes
-                    });
-                if bytes <= CACHE_BYTES {
-                    cache.reserve(bytes);
-                    cache.scopes.push_back(Cached {
-                        source: Arc::downgrade(&scope.entries),
-                        path_root: scope.path_root,
-                        index,
-                        bytes,
-                    });
-                }
+                let bytes = size_of::<Cached>()
+                    + scope.path_root.as_ref().map_or(0, PathBuf::capacity)
+                    + index.as_ref().map_or(0, |index| index.bytes);
+                cache.reserve(bytes);
+                cache.scopes.push_back(Cached {
+                    source: Arc::downgrade(&scope.entries),
+                    path_root: scope.path_root,
+                    index,
+                    bytes,
+                });
             }
         })
         .ok()?;
@@ -85,7 +147,7 @@ static CACHE: LazyLock<Option<Mutex<Cache>>> = LazyLock::new(|| {
 });
 
 pub(super) fn lookup(entries: &Arc<[Entry]>, path_root: Option<&Path>) -> Option<Arc<Index>> {
-    if entries.len().saturating_mul(size_of::<Entry>() + 96) > BUILD_BYTES {
+    if u32::try_from(entries.len()).is_err() {
         return None;
     }
     let mut cache = CACHE.as_ref()?.lock().unwrap();
@@ -99,7 +161,7 @@ pub(super) fn lookup(entries: &Arc<[Entry]>, path_root: Option<&Path>) -> Option
         return result;
     }
     if !cache.pending {
-        cache.reserve(BUILD_BYTES);
+        cache.prune();
         cache.pending = cache
             .updates
             .try_send(Scope {
@@ -113,70 +175,303 @@ pub(super) fn lookup(entries: &Arc<[Entry]>, path_root: Option<&Path>) -> Option
 
 #[derive(Default)]
 pub(super) struct Index {
-    exact: HashMap<String, RoaringBitmap>,
+    exact: Vec<HashMap<String, ExactRows>>,
+    exact_payload_bytes: usize,
     grams: HashMap<u32, RoaringBitmap>,
     extensions: HashMap<String, RoaringBitmap>,
     kinds: [RoaringBitmap; 3],
     attrs: HashMap<u32, RoaringBitmap>,
+    characters: CharacterPostings,
     bytes: usize,
+}
+
+enum ExactRows {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl ExactRows {
+    fn allocation_bytes(&self) -> usize {
+        match self {
+            Self::One(_) => 0,
+            Self::Many(rows) => rows.capacity() * size_of::<u32>(),
+        }
+    }
+
+    fn push(&mut self, row: u32) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, row]),
+            Self::Many(rows) => rows.push(row),
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(row) => std::slice::from_ref(row),
+            Self::Many(rows) => rows,
+        }
+    }
+}
+
+struct CharacterPostings {
+    rows: [RoaringBitmap; CHARACTER_SLOTS],
+}
+
+impl Default for CharacterPostings {
+    fn default() -> Self {
+        Self {
+            rows: std::array::from_fn(|_| RoaringBitmap::new()),
+        }
+    }
+}
+
+impl CharacterPostings {
+    fn insert(&mut self, text: &str, folded: &str, row: u32, utf32: &mut Vec<char>) {
+        if text.is_ascii() {
+            let mut mask = 0_u128;
+            for byte in text.bytes() {
+                mask |= 1 << byte.to_ascii_lowercase();
+            }
+            while mask != 0 {
+                self.rows[mask.trailing_zeros() as usize].insert(row);
+                mask &= mask - 1;
+            }
+            return;
+        }
+        // Literal matching uses Unicode lowercase while nucleo scores the
+        // grapheme heads produced by Utf32Str with per-atom normalization.
+        let mut mask = [0_u64; CHARACTER_SLOTS / u64::BITS as usize];
+        let mut include = |character| {
+            let slot = character_slot(character);
+            mask[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
+        };
+        for character in folded.chars() {
+            include(character);
+        }
+        for character in Utf32Str::new(text, utf32).chars() {
+            include(character);
+            if character.is_ascii() {
+                continue;
+            }
+            include(chars::to_lower_case(character));
+            let normalized = chars::normalize(character);
+            if normalized != character {
+                include(normalized);
+                if !normalized.is_ascii() {
+                    include(chars::to_lower_case(normalized));
+                }
+            }
+        }
+        for (base, mut bits) in self.rows.chunks_exact_mut(u64::BITS as usize).zip(mask) {
+            while bits != 0 {
+                base[bits.trailing_zeros() as usize].insert(row);
+                bits &= bits - 1;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (base, added) in self.rows.iter_mut().zip(other.rows) {
+            *base |= added;
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.rows.iter().map(posting_bytes).sum()
+    }
+
+    fn candidates(
+        &self,
+        characters: impl Iterator<Item = char>,
+        cancelled: &AtomicBool,
+    ) -> Option<Cow<'_, RoaringBitmap>> {
+        let mut slots: Vec<_> = characters.map(character_slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        intersect(
+            slots.into_iter().map(|slot| &self.rows[slot]).collect(),
+            cancelled,
+        )
+    }
 }
 
 impl Index {
     #[cfg(test)]
-    pub(super) fn for_test(entries: Arc<[Entry]>) -> Self {
-        Self::build(&Scope {
-            entries,
-            path_root: None,
-        })
+    pub(super) fn for_test(entries: Arc<[Entry]>, path_root: Option<&Path>) -> Self {
+        Self::build(
+            &Scope {
+                entries,
+                path_root: path_root.map(Path::to_path_buf),
+            },
+            &BuildBudget::default(),
+        )
         .unwrap()
     }
 
-    fn build(scope: &Scope) -> Option<Self> {
+    #[cfg(test)]
+    pub(super) fn serial_for_test(entries: &[Entry], path_root: Option<&Path>) -> Self {
+        Self::build_chunk(entries, 0, path_root, &BuildBudget::default()).unwrap()
+    }
+
+    fn build(scope: &Scope, budget: &BuildBudget<'_>) -> Option<Self> {
+        let root = scope.path_root.as_deref();
+        let pool = (scope.entries.len() >= PARALLEL_BUILD_ROWS)
+            .then(|| BUILD_POOL.as_ref())
+            .flatten();
+        let Some(pool) = pool else {
+            return Self::build_chunk(&scope.entries, 0, root, budget);
+        };
+        let chunk_rows = scope.entries.len().div_ceil(pool.current_num_threads());
+        let indexes: Vec<_> = pool.install(|| {
+            scope
+                .entries
+                .par_chunks(chunk_rows)
+                .enumerate()
+                .map(|(chunk, entries)| {
+                    Self::build_chunk(entries, chunk * chunk_rows, root, budget)
+                })
+                .collect()
+        });
+        // The shards hold consecutive row ranges. Merge in that order to
+        // preserve the listing order for ties, including exact duplicate names.
+        let mut indexes = indexes.into_iter();
+        let mut index = indexes.next()??;
+        for shard in indexes {
+            let shard = shard?;
+            let previous = index.bytes + shard.bytes;
+            index.merge(shard);
+            index.bytes = index.estimated_bytes();
+            budget.account(previous, index.bytes)?;
+        }
+        Some(index)
+    }
+
+    fn build_chunk(
+        entries: &[Entry],
+        start: usize,
+        root: Option<&Path>,
+        budget: &BuildBudget<'_>,
+    ) -> Option<Self> {
         let mut index = Self {
-            bytes: scope.entries.len() * size_of::<Entry>(),
+            exact: vec![HashMap::new()],
             ..Self::default()
         };
-        for (offset, entry) in scope.entries.iter().enumerate() {
-            let row = u32::try_from(offset).ok()?;
-            let target = if scope.path_root.is_some() {
-                Target::Path
-            } else {
-                Target::Name
-            };
-            let text = folded(&entry_text(entry, target, scope.path_root.as_deref()));
-            index.bytes += text.len() + 80;
-            index.exact.entry(text.clone()).or_default().insert(row);
+        let mut work = 0;
+        let mut utf32 = Vec::new();
+        let target = if root.is_some() {
+            Target::Path
+        } else {
+            Target::Name
+        };
+        for (offset, entry) in entries.iter().enumerate() {
+            let row = u32::try_from(start + offset).ok()?;
+            let original = entry_text(entry, target, root);
+            let text = folded(&original);
+            index.characters.insert(&original, &text, row, &mut utf32);
+            let gram_count = index.grams.len();
             for gram in grams(text.as_bytes()) {
-                if index.grams.entry(gram).or_default().insert(row) {
-                    index.bytes += size_of::<u32>();
+                index.grams.entry(gram).or_default().insert(row);
+            }
+            work += text.len() * 4 + (index.grams.len() - gram_count) * 256;
+            match index.exact[0].entry(text) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    index.exact_payload_bytes += entry.key().capacity();
+                    entry.insert(ExactRows::One(row));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let rows = entry.get_mut();
+                    let allocated = rows.allocation_bytes();
+                    rows.push(row);
+                    index.exact_payload_bytes += rows.allocation_bytes() - allocated;
                 }
             }
-            let additions = entry.metadata.attributes.count_ones() as usize + 1;
-            index.bytes += additions * size_of::<u32>();
             index.kinds[kind_index(entry.kind)].insert(row);
             for bit in set_bits(entry.metadata.attributes) {
                 index.attrs.entry(bit).or_default().insert(row);
             }
             if let Some(extension) = extension(entry) {
-                index.bytes += size_of::<u32>();
                 index.extensions.entry(extension).or_default().insert(row);
             }
-            if index.bytes > BUILD_BYTES {
-                return None;
+            if (offset + 1).is_multiple_of(BUDGET_CHECK_ROWS) || work >= BUDGET_CHECK_WORK {
+                let bytes = index.estimated_bytes();
+                budget.account(index.bytes, bytes)?;
+                index.bytes = bytes;
+                work = 0;
             }
         }
+        let bytes = index.estimated_bytes();
+        budget.account(index.bytes, bytes)?;
+        index.bytes = bytes;
         Some(index)
     }
 
-    pub(super) fn exact(&self, query: &str) -> RoaringBitmap {
-        self.exact.get(query).cloned().unwrap_or_default()
+    fn estimated_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.exact.capacity() * size_of::<HashMap<String, ExactRows>>()
+            + self.exact.iter().map(map_bytes).sum::<usize>()
+            + self.exact_payload_bytes
+            + map_bytes(&self.grams)
+            + map_bytes(&self.extensions)
+            + self.extensions.keys().map(String::capacity).sum::<usize>()
+            + map_bytes(&self.attrs)
+            + self
+                .grams
+                .values()
+                .chain(self.extensions.values())
+                .chain(self.attrs.values())
+                .chain(&self.kinds)
+                .map(posting_bytes)
+                .sum::<usize>()
+            + self.characters.bytes()
     }
 
-    pub(super) fn contains(&self, query: &str, cancelled: &AtomicBool) -> Option<RoaringBitmap> {
+    fn merge(&mut self, other: Self) {
+        self.exact.extend(other.exact);
+        self.exact_payload_bytes += other.exact_payload_bytes;
+        merge_postings(&mut self.grams, other.grams);
+        merge_postings(&mut self.extensions, other.extensions);
+        merge_postings(&mut self.attrs, other.attrs);
+        for (base, added) in self.kinds.iter_mut().zip(other.kinds) {
+            *base |= added;
+        }
+        self.characters.merge(other.characters);
+    }
+
+    pub(super) fn exact<'a>(&'a self, query: &'a str) -> impl Iterator<Item = u32> + 'a {
+        self.exact
+            .iter()
+            .filter_map(|shard| shard.get(query))
+            .flat_map(ExactRows::as_slice)
+            .copied()
+    }
+
+    pub(super) fn contains(
+        &self,
+        query: &str,
+        cancelled: &AtomicBool,
+    ) -> Option<Cow<'_, RoaringBitmap>> {
+        if query.len() < 3 {
+            return self.characters.candidates(query.chars(), cancelled);
+        }
         let mut grams: Vec<_> = grams(query.as_bytes()).collect();
         grams.sort_unstable();
         grams.dedup();
         self.candidate_rows(grams, cancelled)
+    }
+
+    pub(super) fn fuzzy_candidates(
+        &self,
+        pattern: &Pattern,
+        cancelled: &AtomicBool,
+    ) -> Option<Cow<'_, RoaringBitmap>> {
+        self.characters.candidates(
+            pattern
+                .atoms
+                .iter()
+                .filter(|atom| !atom.negative)
+                .flat_map(|atom| atom.needle_text().chars()),
+            cancelled,
+        )
     }
 
     pub(super) fn regex_candidates(
@@ -184,7 +479,7 @@ impl Index {
         pattern: &str,
         case_insensitive: bool,
         cancelled: &AtomicBool,
-    ) -> Option<RoaringBitmap> {
+    ) -> Option<Cow<'_, RoaringBitmap>> {
         let hir = regex_syntax::ParserBuilder::new()
             .case_insensitive(case_insensitive)
             .build()
@@ -198,35 +493,74 @@ impl Index {
         &self,
         grams: impl IntoIterator<Item = u32>,
         cancelled: &AtomicBool,
-    ) -> Option<RoaringBitmap> {
+    ) -> Option<Cow<'_, RoaringBitmap>> {
         let mut postings = Vec::new();
         for gram in grams {
             let Some(rows) = self.grams.get(&gram) else {
-                return Some(RoaringBitmap::new());
+                return Some(Cow::Owned(RoaringBitmap::new()));
             };
             postings.push(rows);
         }
         intersect(postings, cancelled)
     }
 
-    pub(super) fn filter(&self, filter: &Filter, cancelled: &AtomicBool) -> Option<RoaringBitmap> {
+    pub(super) fn filter(
+        &self,
+        filter: &Filter,
+        cancelled: &AtomicBool,
+    ) -> Option<Cow<'_, RoaringBitmap>> {
         let mut postings = Vec::new();
         if let Some(kind) = filter.kind {
             postings.push(&self.kinds[kind_index(kind)]);
         }
         if let Some(extension) = &filter.extension {
             let Some(rows) = self.extensions.get(extension) else {
-                return Some(RoaringBitmap::new());
+                return Some(Cow::Owned(RoaringBitmap::new()));
             };
             postings.push(rows);
         }
         for bit in set_bits(filter.required_attributes) {
             let Some(rows) = self.attrs.get(&bit) else {
-                return Some(RoaringBitmap::new());
+                return Some(Cow::Owned(RoaringBitmap::new()));
             };
             postings.push(rows);
         }
         intersect(postings, cancelled)
+    }
+}
+
+fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+    let capacity = map.capacity();
+    if capacity == 0 {
+        return 0;
+    }
+    // These maps only insert. Estimate allocated buckets, including each
+    // control byte and padding for a group of controls.
+    (capacity + 1).next_power_of_two() * (size_of::<(K, V)>() + 1) + 16
+}
+
+fn posting_bytes(rows: &RoaringBitmap) -> usize {
+    let stats = rows.statistics();
+    if stats.n_containers == 0 {
+        return 0;
+    }
+    // In roaring 0.11.3, array statistics count four bytes per u16 slot,
+    // bitset statistics report capacity in bits, and run statistics are
+    // serialized sizes. Allow for spare run and container vector capacity.
+    let containers = (stats.n_containers as usize).next_power_of_two().max(4) * 40;
+    let payload = stats.n_bytes_array_containers / 2
+        + stats.n_bytes_bitset_containers / u64::from(u8::BITS)
+        + stats.n_bytes_run_containers * 2
+        + u64::from(stats.n_run_containers) * 16;
+    containers + payload as usize
+}
+
+fn merge_postings<K: Eq + Hash>(
+    index: &mut HashMap<K, RoaringBitmap>,
+    added: HashMap<K, RoaringBitmap>,
+) {
+    for (key, rows) in added {
+        *index.entry(key).or_default() |= rows;
     }
 }
 
@@ -287,19 +621,35 @@ fn required_grams(hir: &Hir) -> HashSet<u32> {
     }
 }
 
-fn intersect(mut postings: Vec<&RoaringBitmap>, cancelled: &AtomicBool) -> Option<RoaringBitmap> {
+fn intersect<'a>(
+    mut postings: Vec<&'a RoaringBitmap>,
+    cancelled: &AtomicBool,
+) -> Option<Cow<'a, RoaringBitmap>> {
     postings.sort_unstable_by_key(|rows| rows.len());
-    let mut rows: RoaringBitmap = (*postings.first()?).clone();
+    let mut rows = Cow::Borrowed(*postings.first()?);
+    if rows.is_empty() {
+        return Some(rows);
+    }
     for posting in postings.into_iter().skip(1) {
         if cancelled.load(Ordering::Relaxed) {
             return None;
         }
-        rows &= posting;
+        *rows.to_mut() &= posting;
         if rows.is_empty() {
             break;
         }
     }
     Some(rows)
+}
+
+fn character_slot(character: char) -> usize {
+    if character.is_ascii() {
+        return character.to_ascii_lowercase() as usize;
+    }
+    // A fixed number of Unicode buckets bounds dictionary overhead. Collisions
+    // only add candidates, which are always checked by the original matcher.
+    let value = character as u32;
+    ASCII_CHARACTERS + ((value ^ (value >> 8)) as usize % UNICODE_BUCKETS)
 }
 
 pub(super) fn folded(text: &str) -> String {
@@ -341,4 +691,20 @@ fn set_bits(mut mask: u32) -> impl Iterator<Item = u32> {
         mask &= !bit;
         Some(bit)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_budget_admits_exact_limit_and_reclaims_shard_memory() {
+        let budget = BuildBudget::default();
+        assert_eq!(budget.account(0, BUILD_BYTES - 1), Some(()));
+        assert_eq!(budget.account(0, 1), Some(()));
+        assert_eq!(budget.account(0, 1), None);
+        assert_eq!(budget.account(BUILD_BYTES - 1, BUILD_BYTES - 2), Some(()));
+        assert_eq!(budget.account(0, 1), Some(()));
+        assert_eq!(budget.account(0, 1), None);
+    }
 }

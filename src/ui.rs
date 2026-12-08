@@ -757,6 +757,10 @@ impl Explorer {
         })
         .detach();
         cx.subscribe_in(&query, window, Self::query_event).detach();
+        cx.on_focus(&query.read(cx).focus.clone(), window, |this, _, _| {
+            this.prepare_current_nested_search();
+        })
+        .detach();
         cx.subscribe_in(&name, window, Self::name_event).detach();
         Self::receive(browse_events, Self::browse_event, window, cx);
         Self::receive(search_events, Self::search_event, window, cx);
@@ -2062,7 +2066,20 @@ impl Explorer {
         let tab = self.current_mut();
         if tab.recursive != recursive {
             tab.recursive = recursive;
+            if recursive {
+                self.prepare_current_nested_search();
+            }
             self.restart_search(cx);
+        }
+    }
+
+    fn prepare_current_nested_search(&self) {
+        let tab = self.current();
+        if tab.recursive
+            && tab.pending.is_none()
+            && let Some(path) = tab.path()
+        {
+            search::prepare_nested(path.to_path_buf(), self.listing_options(path));
         }
     }
 
