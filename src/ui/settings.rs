@@ -351,6 +351,7 @@ fn index_memory_label(mib: u32) -> String {
 }
 
 const DISK_INDEX_TITLE: &str = "名前・パス索引の保存上限";
+const RESIDENT_SEARCH_WATCH_TITLE: &str = "Altove終了後も検索索引を監視";
 const DISK_INDEX_PRESETS_GIB: [u32; 7] =
     [0, 1, 2, DEFAULT_DISK_INDEX_GIB, 8, 16, MAX_DISK_INDEX_GIB];
 
@@ -1005,6 +1006,55 @@ impl Explorer {
                     "検索キャッシュ ディスク 容量 永続化 filename path disk storage cache gib",
                 ]) {
                     rows.push(disk_index_budget(prefs.search_index_disk_gib, cx));
+                }
+                if includes(&[
+                    RESIDENT_SEARCH_WATCH_TITLE,
+                    "常駐 バックグラウンド 再起動 終了後 cache resident background watcher restart",
+                ]) {
+                    let available = prefs.search_index_disk_gib > 0;
+                    let on = prefs.watch_search_after_exit;
+                    rows.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(setting_row(
+                                RESIDENT_SEARCH_WATCH_TITLE,
+                                button_frame(
+                                    "resident-search-watch",
+                                    if available {
+                                        ButtonState::toggle(on)
+                                    } else {
+                                        ButtonState::Disabled
+                                    },
+                                    false,
+                                )
+                                .child(toggle_value(on))
+                                .when(available, |button| {
+                                    button.tab_index(0).on_click(cx.listener(|this, _, _, cx| {
+                                        this.change_preferences(
+                                            |prefs| {
+                                                if prefs.search_index_disk_gib > 0 {
+                                                    prefs.watch_search_after_exit =
+                                                        !prefs.watch_search_after_exit;
+                                                }
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            ))
+                            .child(
+                                div().text_color(color(Role::Muted)).text_xs().child(
+                                    if available {
+                                        "Altoveで利用した検索範囲を同じWindowsログオン中に監視し続けます。"
+                                    } else {
+                                        "名前・パス索引の保存上限を1 GiB以上にすると利用できます。"
+                                    },
+                                ),
+                            )
+                            .into_any_element(),
+                    );
                 }
                 if includes(&["名前・パス索引を消去", "disk clear delete cache"]) {
                     rows.push(clear_index_setting(

@@ -27,7 +27,7 @@ public enum WindowHit
     Close = 20,
 }
 
-// One disposable fixture per PowerShell worker. The job also owns Altove's native menu helper.
+// One disposable fixture per PowerShell worker. The job also owns Altove's helpers.
 public sealed class PrivateDesktop : IDisposable
 {
     private const uint DesktopReadObjects = 0x0001;
@@ -49,20 +49,22 @@ public sealed class PrivateDesktop : IDisposable
     private SafeFileHandle job;
     private SafeFileHandle process;
     private bool disposed;
+    private readonly string artifactDirectory;
 
     public string DesktopName { get; }
     public string InputDesktopBefore { get; }
     public string PreferencesPath { get; }
-    public string StandardOutputPath { get; }
-    public string StandardErrorPath { get; }
+    public string StandardOutputPath { get; private set; }
+    public string StandardErrorPath { get; private set; }
     public IntPtr DesktopHandle => desktop;
-    public uint ProcessId { get; }
+    public uint ProcessId { get; private set; }
 
     public PrivateDesktop(string executable, string folder, string caseDirectory, string settingsJson,
         bool allowExplorerMigration = false, IReadOnlyDictionary<string, string> extraEnvironment = null,
         bool selectItem = false, string isolatedProfile = null, bool searchBenchmark = false)
     {
         string directory = Path.GetFullPath(caseDirectory);
+        artifactDirectory = directory;
         Directory.CreateDirectory(directory);
         string copy = Path.Combine(directory, "altove.exe");
         File.Copy(Path.GetFullPath(executable), copy);
@@ -152,6 +154,24 @@ public sealed class PrivateDesktop : IDisposable
             throw new InvalidOperationException("The additional launch failed. See " + Path.Combine(directory, logName + ".stderr.log"));
     }
 
+    public void RestartAfterExit(string folder)
+    {
+        ThrowIfDisposed();
+        if (WaitForSingleObject(process, 0) != ObjectSignaled)
+            throw new InvalidOperationException("Altove must exit before restarting the private fixture.");
+        string profile = Path.GetDirectoryName(Path.GetDirectoryName(PreferencesPath));
+        string logDirectory = Path.GetDirectoryName(StandardOutputPath);
+        string logName = "restart-" + Guid.NewGuid().ToString("N");
+        StandardOutputPath = Path.Combine(logDirectory, logName + ".stdout.log");
+        StandardErrorPath = Path.Combine(logDirectory, logName + ".stderr.log");
+        var launch = Launch(Path.Combine(artifactDirectory, "altove.exe"), folder, artifactDirectory,
+            profile, Path.Combine(artifactDirectory, "tmp"));
+        using var thread = new SafeFileHandle(launch.Thread, true);
+        process.Dispose();
+        process = new SafeFileHandle(launch.Process, true);
+        ProcessId = launch.ProcessId;
+    }
+
     public IntPtr WaitForWindow(string expectedTitle = null, int timeoutMs = 10000)
     {
         var timer = Stopwatch.StartNew();
@@ -218,7 +238,31 @@ public sealed class PrivateDesktop : IDisposable
         return Windows().Where(window => HasClass(window, "Zed::Window") && BelongsTo(window)).ToArray();
     }
 
-    public void StopMenuHelpers()
+    public (int[] Pids, long WorkingSetBytes) BackgroundHelpers()
+    {
+        ThrowIfDisposed();
+        var pids = new List<int>();
+        long workingSet = 0;
+        foreach (var candidate in Process.GetProcessesByName("altove"))
+        {
+            using var helper = candidate;
+            if (helper.Id == ProcessId || !InJob((uint)helper.Id) || helper.HasExited)
+                continue;
+            try
+            {
+                long bytes = helper.WorkingSet64;
+                pids.Add(helper.Id);
+                workingSet += bytes;
+            }
+            catch (InvalidOperationException) when (helper.HasExited)
+            {
+                // Ignore a helper that terminated while sampling it.
+            }
+        }
+        return (pids.ToArray(), workingSet);
+    }
+
+    public void StopBackgroundHelpers()
     {
         ThrowIfDisposed();
         foreach (var candidate in Process.GetProcessesByName("altove"))
@@ -230,7 +274,7 @@ public sealed class PrivateDesktop : IDisposable
             {
                 helper.Kill();
                 if (!helper.WaitForExit(1000))
-                    throw new TimeoutException("The private idle menu helper did not stop.");
+                    throw new TimeoutException("The private Altove helper did not stop.");
             }
             catch (InvalidOperationException) when (helper.HasExited)
             {

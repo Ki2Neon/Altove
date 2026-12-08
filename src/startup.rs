@@ -188,11 +188,11 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
 }
 
-fn raw(handle: &OwnedHandle) -> HANDLE {
+pub(crate) fn raw(handle: &OwnedHandle) -> HANDLE {
     HANDLE(handle.as_raw_handle())
 }
 
-fn server_identity(pipe: HANDLE) -> io::Result<(u32, String)> {
+pub(crate) fn server_identity(pipe: HANDLE) -> io::Result<(u32, String)> {
     let mut pid = 0;
     unsafe { GetNamedPipeServerProcessId(pipe, &mut pid)? };
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? };
@@ -200,7 +200,7 @@ fn server_identity(pipe: HANDLE) -> io::Result<(u32, String)> {
     Ok((pid, logon_sid(raw(&process))?))
 }
 
-fn logon_sid(process: HANDLE) -> io::Result<String> {
+pub(crate) fn logon_sid(process: HANDLE) -> io::Result<String> {
     let mut token = HANDLE::default();
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token)? };
     let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
@@ -274,7 +274,7 @@ fn pipe_name(sid: &str) -> io::Result<Vec<u16>> {
     )))
 }
 
-fn create_server(name: &[u16], sid: &str) -> windows::core::Result<OwnedHandle> {
+pub(crate) fn create_server(name: &[u16], sid: &str) -> windows::core::Result<OwnedHandle> {
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     let sddl = wide(format!("D:P(A;;GA;;;{sid})"));
     unsafe {
@@ -309,7 +309,7 @@ fn create_server(name: &[u16], sid: &str) -> windows::core::Result<OwnedHandle> 
     }
 }
 
-fn open_client(name: &[u16]) -> windows::core::Result<OwnedHandle> {
+pub(crate) fn open_client(name: &[u16]) -> windows::core::Result<OwnedHandle> {
     unsafe {
         let handle = CreateFileW(
             PCWSTR(name.as_ptr()),
@@ -354,7 +354,7 @@ fn serve(pipe: OwnedHandle, sender: flume::Sender<Request>) {
     }
 }
 
-fn overlapped(
+pub(crate) fn overlapped(
     pipe: HANDLE,
     timeout: Option<u32>,
     begin: impl FnOnce(&mut OVERLAPPED) -> windows::core::Result<()>,
@@ -390,13 +390,13 @@ fn overlapped(
     Ok(transferred as usize)
 }
 
-fn read(pipe: HANDLE, buffer: &mut [u8]) -> windows::core::Result<usize> {
+pub(crate) fn read(pipe: HANDLE, buffer: &mut [u8]) -> windows::core::Result<usize> {
     overlapped(pipe, Some(IO_TIMEOUT_MS), |state| unsafe {
         ReadFile(pipe, Some(buffer), None, Some(state))
     })
 }
 
-fn write(pipe: HANDLE, buffer: &[u8]) -> io::Result<()> {
+pub(crate) fn write(pipe: HANDLE, buffer: &[u8]) -> io::Result<()> {
     let length = overlapped(pipe, Some(IO_TIMEOUT_MS), |state| unsafe {
         WriteFile(pipe, Some(buffer), None, Some(state))
     })?;

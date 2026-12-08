@@ -3,19 +3,21 @@
 use std::{
     collections::HashMap,
     fs,
+    io::Cursor,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use redb::{
-    CompactionMode, Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError,
-    TableDefinition, TableError, WriteTransaction,
+    CompactionMode, Database, DatabaseError, ReadOnlyTable, ReadableDatabase, ReadableTable,
+    StorageError, TableDefinition, TableError, WriteTransaction,
 };
+use roaring::RoaringBitmap;
 
 use super::{Target, catalogue, name_index};
 use crate::browser::{Entry, ListingOptions};
@@ -27,20 +29,34 @@ const BLOCK_ROWS: usize = 128;
 const BLOCK_BYTES: usize = 256 * 1024;
 const MAX_PATH_UNITS: usize = 32_767;
 const FILTER_BYTES: usize = 1_024;
+const FILTER_LANES: usize = 2 * FILTER_BYTES * 8;
+const VECTOR_BLOCKS: usize = 4_096;
+const VECTOR_WORDS: usize = VECTOR_BLOCKS / u64::BITS as usize;
+const MIN_VECTOR_BLOCKS: u64 = 256;
+const CHECKPOINT_LIMIT: usize = 256 * 1_024;
+const CATALOGUE_PAGE_LIMIT: usize = 4 * 1_024 * 1_024;
 const MIB: u64 = 1_024 * 1_024;
 const REFRESH_SECONDS: u64 = 12 * 60 * 60;
 
-// Last use, logical bytes, rows, blocks, coverage (1 = partial), written at.
+// Last use, logical bytes, rows, blocks, flags, written at. Old writers only
+// emit 0 or 1, so their replacement manifests invalidate both auxiliary tables.
 type Manifest = (u64, u64, u64, u64, u8, u64);
+const FILTER_VECTORS_VALID: u8 = 1 << 1;
+const CATALOGUE_VALID: u8 = 1 << 2;
+const UPDATED_FORMAT: u8 = 1 << 3;
 const SCOPES: TableDefinition<&[u8], Manifest> = TableDefinition::new("scopes_v2");
 const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rows_v2");
 const FILTERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("filters_v2");
+const FILTER_VECTORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("filter_vectors_v1");
+const CATALOGUE_PAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("catalogue_pages_v2");
+const AUXILIARY_SCOPES: TableDefinition<&[u8], u8> = TableDefinition::new("auxiliary_scopes_v1");
 
 static DATABASE: Mutex<Option<Arc<Database>>> = Mutex::new(None);
 static POLICY: Mutex<()> = Mutex::new(());
 static BUDGET_MIB: AtomicU32 = AtomicU32::new(DEFAULT_MIB);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 static CLEARING: AtomicBool = AtomicBool::new(false);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static RECENT: LazyLock<Mutex<HashMap<Vec<u8>, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -101,7 +117,7 @@ fn prune() -> Result<()> {
         return Ok(());
     }
     trim(&transaction, &[], limit)?;
-    transaction.commit().map_err(message)?;
+    commit(transaction)?;
     drop(db);
     compact_if_idle();
     Ok(())
@@ -111,15 +127,27 @@ fn database_path() -> Option<PathBuf> {
     Some(catalogue::cache_dir()?.join("names-v2.redb"))
 }
 
+pub(super) fn close() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    // Statics have no destructor. Drop the application's idle database on
+    // normal exit so redb can close it without requiring recovery next time.
+    let idle = DATABASE.try_lock().ok().and_then(|mut db| db.take());
+    drop(idle);
+}
+
 fn database(create: bool) -> std::result::Result<Option<Arc<Database>>, DatabaseError> {
     let Some(path) = database_path() else {
         return Ok(None);
     };
     let mut stored = DATABASE.lock().unwrap();
+    if SHUTTING_DOWN.load(Ordering::Acquire) {
+        return Ok(None);
+    }
     if let Some(db) = stored.as_ref() {
         return Ok(Some(db.clone()));
     }
 
+    let started = Instant::now();
     let mut builder = Database::builder();
     builder.set_cache_size(CACHE_MIB * MIB as usize);
     let db = if create {
@@ -133,9 +161,22 @@ fn database(create: bool) -> std::result::Result<Option<Arc<Database>>, Database
         }
         builder.open(&path)
     }?;
+    if std::env::var_os("ALTOVE_PERF").is_some() {
+        eprintln!(
+            "altove_perf search_disk_open {:.3}",
+            started.elapsed().as_secs_f64() * 1_000.0
+        );
+    }
     let db = Arc::new(db);
     *stored = Some(db.clone());
     Ok(Some(db))
+}
+
+fn commit(mut transaction: WriteTransaction) -> Result<()> {
+    // If an active worker outlives the UI or the process is killed, persist
+    // redb's allocator with the commit to avoid a full scan to reopen it.
+    transaction.set_quick_repair(true);
+    transaction.commit().map_err(message)
 }
 
 fn message(error: impl std::fmt::Display) -> String {
@@ -289,6 +330,7 @@ pub(super) fn has_scope(root: &Path, options: ListingOptions) -> bool {
         let now = unix_time();
         let found = manifest(&transaction, &scope)?.is_some_and(|record| {
             record.1 <= budget()
+                && record.4 & UPDATED_FORMAT != 0
                 && now
                     .checked_sub(record.5)
                     .is_some_and(|age| age < REFRESH_SECONDS)
@@ -301,6 +343,141 @@ pub(super) fn has_scope(root: &Path, options: ListingOptions) -> bool {
     result.unwrap_or(false)
 }
 
+pub(super) struct SavedCatalogue {
+    pub(super) checkpoint: Vec<u8>,
+    pub(super) pages: Vec<Vec<u8>>,
+}
+
+pub(super) fn load_catalogue(
+    root: &Path,
+    options: ListingOptions,
+    max_bytes: usize,
+    should_stop: impl Fn() -> bool,
+    validate: impl FnOnce(&[u8]) -> bool,
+) -> Result<Option<SavedCatalogue>> {
+    if !enabled() || should_stop() {
+        return Ok(None);
+    }
+    let epoch = revision();
+    let Some(db) = database(false).map_err(message)? else {
+        return Ok(None);
+    };
+    let scope = key(root, options)?;
+    if scope.get(2) != Some(&1) {
+        return Ok(None);
+    }
+    let stop = || should_stop() || !enabled() || revision() != epoch;
+    let saved = read_catalogue(&db, &scope, max_bytes, stop, validate)?;
+    if saved.is_some() {
+        touch(&scope);
+    }
+    Ok(saved)
+}
+
+fn read_catalogue(
+    db: &Database,
+    scope: &[u8],
+    max_bytes: usize,
+    should_stop: impl Fn() -> bool,
+    validate: impl FnOnce(&[u8]) -> bool,
+) -> Result<Option<SavedCatalogue>> {
+    let transaction = db.begin_read().map_err(message)?;
+    let Some(saved) = manifest(&transaction, scope)? else {
+        return Ok(None);
+    };
+    if saved.4 & CATALOGUE_VALID == 0 || saved.1 > budget() || should_stop() {
+        return Ok(None);
+    }
+    let table = transaction.open_table(CATALOGUE_PAGES).map_err(message)?;
+    let mut key = block_key(scope, 0);
+    let header = table
+        .get(key.as_slice())
+        .map_err(message)?
+        .ok_or_else(invalid)?;
+    let (page_count, checkpoint) = checked_record(key.as_slice(), header.value())?
+        .split_first_chunk::<8>()
+        .ok_or_else(invalid)?;
+    let page_count = usize::try_from(u64::from_le_bytes(*page_count)).map_err(message)?;
+    if page_count == 0 || checkpoint.is_empty() || checkpoint.len() > CHECKPOINT_LIMIT {
+        return Err(invalid());
+    }
+    let Some(mut remaining) = max_bytes
+        .checked_sub(checkpoint.len())
+        .and_then(|bytes| bytes.checked_sub(page_count.checked_mul(size_of::<Vec<u8>>())?))
+    else {
+        return Ok(None);
+    };
+    if page_count as u64 > saved.1 / (key.len() + size_of::<u32>() + 1) as u64 {
+        return Err(invalid());
+    }
+    if !validate(checkpoint) || should_stop() {
+        return Ok(None);
+    }
+    let mut pages = Vec::new();
+    let end = prefix_end(scope)?;
+    let start = block_key(scope, 1);
+    let mut records = table
+        .range(start.as_slice()..end.as_slice())
+        .map_err(message)?;
+    for index in 1..=page_count {
+        if should_stop() {
+            return Ok(None);
+        }
+        set_block_key(&mut key, scope.len(), index as u64);
+        let (record, page) = records.next().ok_or_else(invalid)?.map_err(message)?;
+        let page = checked_record(key.as_slice(), page.value())?;
+        if record.value() != key.as_slice() || page.is_empty() || page.len() > CATALOGUE_PAGE_LIMIT
+        {
+            return Err(invalid());
+        }
+        let Some(available) = remaining.checked_sub(page.len()) else {
+            return Ok(None);
+        };
+        remaining = available;
+        if pages.len() == pages.capacity() {
+            let reserve = pages.len().max(256).min(page_count - pages.len());
+            pages.try_reserve_exact(reserve).map_err(message)?;
+        }
+        pages.push(page.to_vec());
+    }
+    if records.next().is_some() {
+        return Err(invalid());
+    }
+    Ok((!should_stop()).then(|| SavedCatalogue {
+        checkpoint: checkpoint.to_vec(),
+        pages,
+    }))
+}
+
+fn block_key(scope: &[u8], block: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(scope.len() + size_of::<u64>());
+    key.extend_from_slice(scope);
+    key.extend_from_slice(&block.to_be_bytes());
+    key
+}
+
+fn set_block_key(key: &mut [u8], scope_len: usize, block: u64) {
+    key[scope_len..scope_len + size_of::<u64>()].copy_from_slice(&block.to_be_bytes());
+}
+
+fn record_checksum(key: &[u8], data: &[u8]) -> u32 {
+    let mut checksum = crc32fast::Hasher::new();
+    checksum.update(key);
+    checksum.update(data);
+    checksum.finalize()
+}
+
+fn seal_record(key: &[u8], data: &mut Vec<u8>) {
+    data.extend_from_slice(&record_checksum(key, data).to_le_bytes());
+}
+
+fn checked_record<'a>(key: &[u8], record: &'a [u8]) -> Result<&'a [u8]> {
+    let (data, checksum) = record.split_last_chunk::<4>().ok_or_else(invalid)?;
+    (u32::from_le_bytes(*checksum) == record_checksum(key, data))
+        .then_some(data)
+        .ok_or_else(invalid)
+}
+
 pub(super) struct Build {
     transaction: WriteTransaction,
     root: PathBuf,
@@ -308,8 +485,11 @@ pub(super) struct Build {
     epoch: u64,
     block: Block,
     bytes: u64,
+    catalogue_bytes: u64,
     rows: u64,
     blocks: u64,
+    had_preview: bool,
+    started: Option<Instant>,
 }
 
 impl Build {
@@ -329,6 +509,11 @@ impl Build {
         if !enabled() || EPOCH.load(Ordering::Acquire) != epoch {
             return Ok(None);
         }
+        let had_preview = {
+            let scopes = transaction.open_table(SCOPES).map_err(message)?;
+            let saved = scopes.get(scope.as_slice()).map_err(message)?;
+            saved.is_some_and(|saved| saved.value().1 <= budget() && saved.value().3 != 0)
+        };
         // This write transaction is a draft: active readers continue to see
         // the previous generation until its replacement commits as one unit.
         remove_scope_blocks(&transaction, &scope)?;
@@ -339,8 +524,11 @@ impl Build {
             epoch,
             block: Block::new(),
             bytes: 0,
+            catalogue_bytes: 0,
             rows: 0,
             blocks: 0,
+            had_preview,
+            started: std::env::var_os("ALTOVE_PERF").map(|_| Instant::now()),
         }))
     }
 
@@ -374,16 +562,137 @@ impl Build {
         Ok(())
     }
 
+    pub(super) fn ensure_preview(self, partial: bool) -> Result<Option<Self>> {
+        if self.had_preview {
+            return Ok(Some(self));
+        }
+        let Some(db) = database(false).map_err(message)? else {
+            return Ok(None);
+        };
+        self.publish_preview(&db, partial)
+    }
+
+    fn publish_preview(mut self, db: &Database, partial: bool) -> Result<Option<Self>> {
+        self.flush()?;
+        if self.blocks == 0 || self.catalogue_bytes != 0 {
+            return Ok(Some(self));
+        }
+        // Seed an empty cache before writing the larger optional checkpoint.
+        // This generation can only supply hints, even if the app exits now.
+        let preview = self.write_manifest(u8::from(partial))?;
+        trim(&self.transaction, &self.scope, budget())?;
+        self.check()?;
+        commit(self.transaction)?;
+        if let Some(started) = self.started {
+            eprintln!(
+                "altove_perf search_disk_preview_commit {:.3} {}",
+                started.elapsed().as_secs_f64() * 1_000.0,
+                self.bytes,
+            );
+        }
+        self.transaction = db.begin_write().map_err(message)?;
+        self.check()?;
+        let same_preview = {
+            let scopes = self.transaction.open_table(SCOPES).map_err(message)?;
+            let saved = scopes.get(self.scope.as_slice()).map_err(message)?;
+            saved.is_some_and(|saved| {
+                let current = saved.value();
+                // The eviction worker can touch only the last-use timestamp.
+                (current.1, current.2, current.3, current.4, current.5)
+                    == (preview.1, preview.2, preview.3, preview.4, preview.5)
+            })
+        };
+        self.had_preview = same_preview;
+        Ok(same_preview.then_some(self))
+    }
+
+    fn write_manifest(&self, flags: u8) -> Result<Manifest> {
+        let mut scopes = self.transaction.open_table(SCOPES).map_err(message)?;
+        let now = unix_time();
+        let saved = (now, self.bytes, self.rows, self.blocks, flags, now);
+        scopes
+            .insert(self.scope.as_slice(), saved)
+            .map_err(message)?;
+        Ok(saved)
+    }
+
+    pub(super) fn save_catalogue(
+        &mut self,
+        checkpoint: &[u8],
+        pages: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<bool> {
+        self.flush()?;
+        self.discard_catalogue()?;
+        let started = self.started.map(|_| Instant::now());
+        if self.scope.get(2) != Some(&1)
+            || checkpoint.is_empty()
+            || checkpoint.len() > CHECKPOINT_LIMIT
+        {
+            return Ok(false);
+        }
+        let mut key = block_key(&self.scope, 0);
+        let mut bytes = (key.len() + size_of::<u64>() + checkpoint.len() + size_of::<u32>()) as u64;
+        let mut pages_written = 0_u64;
+        let mut table = self
+            .transaction
+            .open_table(CATALOGUE_PAGES)
+            .map_err(message)?;
+        for mut page in pages {
+            self.check()?;
+            bytes = bytes.saturating_add((key.len() + page.len() + size_of::<u32>()) as u64);
+            if page.is_empty()
+                || page.len() > CATALOGUE_PAGE_LIMIT
+                || self.bytes.saturating_add(bytes) > budget()
+            {
+                drop(table);
+                self.discard_catalogue()?;
+                return Ok(false);
+            }
+            pages_written += 1;
+            set_block_key(&mut key, self.scope.len(), pages_written);
+            seal_record(key.as_slice(), &mut page);
+            table
+                .insert(key.as_slice(), page.as_slice())
+                .map_err(message)?;
+        }
+        if pages_written == 0 {
+            return Ok(false);
+        }
+        let mut header = Vec::with_capacity(size_of::<u64>() + checkpoint.len() + size_of::<u32>());
+        header.extend_from_slice(&pages_written.to_le_bytes());
+        header.extend_from_slice(checkpoint);
+        set_block_key(&mut key, self.scope.len(), 0);
+        seal_record(key.as_slice(), &mut header);
+        table
+            .insert(key.as_slice(), header.as_slice())
+            .map_err(message)?;
+        self.catalogue_bytes = bytes;
+        if let Some(started) = started {
+            eprintln!(
+                "altove_perf search_checkpoint_write {:.3} {bytes}",
+                started.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+        Ok(true)
+    }
+
+    fn discard_catalogue(&mut self) -> Result<()> {
+        self.catalogue_bytes = 0;
+        remove_auxiliary_scope(&self.transaction, &self.scope, CATALOGUE_PAGES)
+    }
+
     fn flush(&mut self) -> Result<()> {
         self.check()?;
         if self.block.rows == 0 {
             return Ok(());
         }
-        let mut key = self.scope.clone();
-        key.extend(self.blocks.to_be_bytes());
+        let key = block_key(&self.scope, self.blocks);
         let bytes = self.bytes + (2 * key.len() + self.block.data.len() + FILTER_BYTES * 2) as u64;
         if bytes > budget() {
             return Err("永続検索索引の容量上限に達しました".into());
+        }
+        if bytes.saturating_add(self.catalogue_bytes) > budget() {
+            self.discard_catalogue()?;
         }
         self.transaction
             .open_table(ROWS)
@@ -402,29 +711,112 @@ impl Build {
         Ok(())
     }
 
+    fn build_vectors(&self) -> Result<u64> {
+        if self.blocks == 0 {
+            return Ok(0);
+        }
+        let limit = budget().saturating_sub(self.bytes + self.catalogue_bytes);
+        let minimum = self
+            .blocks
+            .div_ceil(VECTOR_BLOCKS as u64)
+            .saturating_mul(FILTER_LANES as u64)
+            .saturating_mul((self.scope.len() + size_of::<u64>() + size_of::<u16>() + 5) as u64);
+        if minimum > limit {
+            return Ok(0);
+        }
+        let filters = self.transaction.open_table(FILTERS).map_err(message)?;
+        let end = prefix_end(&self.scope)?;
+        let mut records = filters
+            .range(self.scope.as_slice()..end.as_slice())
+            .map_err(message)?;
+        let mut vectors = self
+            .transaction
+            .open_table(FILTER_VECTORS)
+            .map_err(message)?;
+        let mut filter_key = block_key(&self.scope, 0);
+        let mut lane_key = filter_key.clone();
+        lane_key.extend_from_slice(&[0, 0]);
+        let lane_offset = self.scope.len() + size_of::<u64>();
+        let mut lanes = vec![[0; VECTOR_WORDS]; FILTER_LANES];
+        let mut data = Vec::new();
+        let mut bytes = 0_u64;
+        for start in (0..self.blocks).step_by(VECTOR_BLOCKS) {
+            self.check()?;
+            let count = (self.blocks - start).min(VECTOR_BLOCKS as u64) as usize;
+            for offset in 0..count {
+                set_block_key(&mut filter_key, self.scope.len(), start + offset as u64);
+                let (key, value) = records.next().ok_or_else(invalid)?.map_err(message)?;
+                if key.value() != filter_key.as_slice() {
+                    return Err(invalid());
+                }
+                transpose_filter(&mut lanes, offset, value.value())?;
+            }
+            set_block_key(&mut lane_key, self.scope.len(), start);
+            for (lane, words) in lanes.iter_mut().enumerate() {
+                if lane.is_multiple_of(512) {
+                    self.check()?;
+                }
+                encode_vector(words, count, &mut data)?;
+                bytes = bytes.saturating_add((lane_key.len() + data.len()) as u64);
+                if bytes > limit {
+                    drop(vectors);
+                    remove_auxiliary_scope(&self.transaction, &self.scope, FILTER_VECTORS)?;
+                    return Ok(0);
+                }
+                lane_key[lane_offset..].copy_from_slice(&(lane as u16).to_be_bytes());
+                vectors
+                    .insert(lane_key.as_slice(), data.as_slice())
+                    .map_err(message)?;
+                words.fill(0);
+            }
+        }
+        Ok(bytes)
+    }
+
     pub(super) fn finish(mut self, partial: bool) -> Result<()> {
         self.flush()?;
+        if self.protect_preview_before_vectors() {
+            let Some(preview) = self.ensure_preview(partial)? else {
+                return Ok(());
+            };
+            self = preview;
+        }
         self.check()?;
-        {
-            let mut scopes = self.transaction.open_table(SCOPES).map_err(message)?;
-            let now = unix_time();
-            scopes
-                .insert(
-                    self.scope.as_slice(),
-                    (
-                        now,
-                        self.bytes,
-                        self.rows,
-                        self.blocks,
-                        u8::from(partial),
-                        now,
-                    ),
-                )
+        let vector_started = self.started.map(|_| Instant::now());
+        let vector_bytes = if self.blocks >= MIN_VECTOR_BLOCKS {
+            self.build_vectors()?
+        } else {
+            0
+        };
+        if let Some(vector_started) = vector_started {
+            eprintln!(
+                "altove_perf search_filter_vectors_write {:.3} {vector_bytes}",
+                vector_started.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+        let flags = u8::from(partial)
+            | (u8::from(vector_bytes != 0) * FILTER_VECTORS_VALID)
+            | (u8::from(self.catalogue_bytes != 0) * CATALOGUE_VALID)
+            | UPDATED_FORMAT;
+        self.bytes += self.catalogue_bytes + vector_bytes;
+        self.write_manifest(flags)?;
+        if vector_bytes != 0 || self.catalogue_bytes != 0 {
+            self.transaction
+                .open_table(AUXILIARY_SCOPES)
+                .map_err(message)?
+                .insert(self.scope.as_slice(), flags)
                 .map_err(message)?;
         }
         trim(&self.transaction, &self.scope, budget())?;
         self.check()?;
-        self.transaction.commit().map_err(message)?;
+        commit(self.transaction)?;
+        if let Some(started) = self.started {
+            eprintln!(
+                "altove_perf search_disk_index_commit {:.3} {}",
+                started.elapsed().as_secs_f64() * 1_000.0,
+                self.bytes
+            );
+        }
         touch(&self.scope);
         if database_path()
             .and_then(|path| fs::metadata(path).ok())
@@ -435,12 +827,126 @@ impl Build {
         #[cfg(test)]
         if std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX").is_some() {
             eprintln!(
-                "disk name index committed {} rows, {} blocks, {} bytes, partial {}",
-                self.rows, self.blocks, self.bytes, partial
+                "disk name index committed {} rows, {} blocks, {} bytes, partial {}, vector bytes {}, checkpoint bytes {}",
+                self.rows, self.blocks, self.bytes, partial, vector_bytes, self.catalogue_bytes,
             );
         }
         Ok(())
     }
+
+    fn protect_preview_before_vectors(&self) -> bool {
+        self.blocks >= MIN_VECTOR_BLOCKS && !self.had_preview && self.catalogue_bytes == 0
+    }
+}
+
+fn transpose_filter(lanes: &mut [[u64; VECTOR_WORDS]], block: usize, filter: &[u8]) -> Result<()> {
+    if filter.len() != FILTER_BYTES * 2 {
+        return Err(invalid());
+    }
+    let word = block / u64::BITS as usize;
+    let mask = 1_u64 << (block % u64::BITS as usize);
+    for (index, &byte) in filter.iter().enumerate() {
+        let mut bits = byte;
+        while bits != 0 {
+            let lane = index * 8 + bits.trailing_zeros() as usize;
+            lanes[lane][word] |= mask;
+            bits &= bits - 1;
+        }
+    }
+    Ok(())
+}
+
+fn vector_checksum(data: &[u8]) -> u32 {
+    data.iter().fold(0x811c_9dc5, |hash, &byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
+}
+
+fn vector_word_count(blocks: usize) -> usize {
+    blocks.div_ceil(u64::BITS as usize)
+}
+
+fn vector_tail_mask(blocks: usize) -> u64 {
+    u64::MAX >> ((u64::BITS as usize - blocks % u64::BITS as usize) % u64::BITS as usize)
+}
+
+fn vector_members(words: &[u64]) -> impl Iterator<Item = u32> + '_ {
+    words.iter().enumerate().flat_map(|(index, &word)| {
+        let mut remaining = word;
+        std::iter::from_fn(move || {
+            if remaining == 0 {
+                return None;
+            }
+            let block = index as u32 * u64::BITS + remaining.trailing_zeros();
+            remaining &= remaining - 1;
+            Some(block)
+        })
+    })
+}
+
+fn encode_vector(words: &[u64; VECTOR_WORDS], blocks: usize, output: &mut Vec<u8>) -> Result<()> {
+    let words = &words[..vector_word_count(blocks)];
+    let count = words
+        .iter()
+        .map(|word| word.count_ones() as usize)
+        .sum::<usize>();
+    let dense_bytes = size_of_val(words);
+    output.clear();
+    if count == 0 {
+        output.push(0);
+    } else if count == blocks {
+        output.push(1);
+    } else if count * size_of::<u16>() + 16 < dense_bytes {
+        let bitmap = RoaringBitmap::from_sorted_iter(vector_members(words)).map_err(message)?;
+        output.push(2);
+        bitmap.serialize_into(&mut *output).map_err(message)?;
+    } else {
+        // Dense roaring arrays can be several times larger than this bitmap.
+        output.push(3);
+        output.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+    }
+    output.extend_from_slice(&vector_checksum(output).to_le_bytes());
+    Ok(())
+}
+
+fn decode_vector(data: &[u8], blocks: usize) -> Result<[u64; VECTOR_WORDS]> {
+    let (data, checksum) = data.split_last_chunk::<4>().ok_or_else(invalid)?;
+    if vector_checksum(data) != u32::from_le_bytes(*checksum) {
+        return Err(invalid());
+    }
+    let (&kind, payload) = data.split_first().ok_or_else(invalid)?;
+    let mut vector = [0; VECTOR_WORDS];
+    let used = &mut vector[..vector_word_count(blocks)];
+    let tail = vector_tail_mask(blocks);
+    match kind {
+        0 if payload.is_empty() => {}
+        1 if payload.is_empty() => {
+            used.fill(u64::MAX);
+            *used.last_mut().ok_or_else(invalid)? = tail;
+        }
+        2 if payload.len() < size_of_val(used) => {
+            let mut reader = Cursor::new(payload);
+            let bitmap = RoaringBitmap::deserialize_from(&mut reader).map_err(message)?;
+            if bitmap.max().is_some_and(|block| block as usize >= blocks)
+                || reader.position() as usize != payload.len()
+            {
+                return Err(invalid());
+            }
+            for block in bitmap {
+                used[block as usize / u64::BITS as usize] |= 1 << (block % u64::BITS);
+            }
+        }
+        3 if payload.len() == size_of_val(used) => {
+            for (word, bytes) in used.iter_mut().zip(payload.chunks_exact(size_of::<u64>())) {
+                *word = u64::from_le_bytes(bytes.try_into().map_err(message)?);
+            }
+            if *used.last().ok_or_else(invalid)? & !tail != 0 {
+                return Err(invalid());
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(vector)
 }
 
 fn remove_scope_blocks(transaction: &WriteTransaction, scope: &[u8]) -> Result<()> {
@@ -455,11 +961,60 @@ fn remove_scope_blocks(transaction: &WriteTransaction, scope: &[u8]) -> Result<(
         .map_err(message)?
         .retain_in(scope..end.as_slice(), |_, _| false)
         .map_err(message)?;
+    for table in [FILTER_VECTORS, CATALOGUE_PAGES] {
+        remove_auxiliary_scope(transaction, scope, table)?;
+    }
+    transaction
+        .open_table(AUXILIARY_SCOPES)
+        .map_err(message)?
+        .remove(scope)
+        .map_err(message)?;
+    Ok(())
+}
+
+fn remove_auxiliary_scope(
+    transaction: &WriteTransaction,
+    scope: &[u8],
+    table: TableDefinition<'_, &'static [u8], &'static [u8]>,
+) -> Result<()> {
+    let end = prefix_end(scope)?;
+    transaction
+        .open_table(table)
+        .map_err(message)?
+        .retain_in(scope..end.as_slice(), |_, _| false)
+        .map_err(message)?;
     Ok(())
 }
 
 fn trim(transaction: &WriteTransaction, preserve: &[u8], limit: u64) -> Result<()> {
     let mut scopes = transaction.open_table(SCOPES).map_err(message)?;
+    // Downgraded writers can replace or remove a v2 manifest without knowing
+    // about its auxiliary records. Reclaim those records on the next write.
+    let orphaned = {
+        let auxiliary = transaction.open_table(AUXILIARY_SCOPES).map_err(message)?;
+        let mut orphaned = Vec::new();
+        for row in auxiliary.iter().map_err(message)? {
+            let (key, flags) = row.map_err(message)?;
+            if scopes
+                .get(key.value())
+                .map_err(message)?
+                .is_none_or(|saved| saved.value().4 != flags.value())
+            {
+                orphaned.push(key.value().to_vec());
+            }
+        }
+        orphaned
+    };
+    for scope in orphaned {
+        for table in [FILTER_VECTORS, CATALOGUE_PAGES] {
+            remove_auxiliary_scope(transaction, &scope, table)?;
+        }
+        transaction
+            .open_table(AUXILIARY_SCOPES)
+            .map_err(message)?
+            .remove(scope.as_slice())
+            .map_err(message)?;
+    }
     let mut age_order = Vec::new();
     let mut bytes = 0u64;
     for row in scopes.iter().map_err(message)? {
@@ -538,7 +1093,12 @@ fn clear_current() -> Result<()> {
         transaction.delete_table(SCOPES).map_err(message)?;
         transaction.delete_table(ROWS).map_err(message)?;
         transaction.delete_table(FILTERS).map_err(message)?;
-        transaction.commit().map_err(message)?;
+        transaction.delete_table(FILTER_VECTORS).map_err(message)?;
+        transaction.delete_table(CATALOGUE_PAGES).map_err(message)?;
+        transaction
+            .delete_table(AUXILIARY_SCOPES)
+            .map_err(message)?;
+        commit(transaction)?;
         drop(db);
         compact_if_idle();
     }
@@ -599,8 +1159,6 @@ fn query(
         return Ok(true);
     }
     let rows = transaction.open_table(ROWS).map_err(message)?;
-    let filters = transaction.open_table(FILTERS).map_err(message)?;
-    let end = prefix_end(scope)?;
     let literal = if cfg!(windows) && target == Target::Path {
         name_index::folded(&literal.replace('/', "\\"))
     } else {
@@ -608,7 +1166,7 @@ fn query(
     };
     let width = literal.len().clamp(1, 3);
     let filter_start = if target == Target::Path {
-        FILTER_BYTES
+        FILTER_BYTES * 8
     } else {
         0
     };
@@ -616,12 +1174,77 @@ fn query(
         .as_bytes()
         .windows(width)
         .flat_map(|window| bit_positions(gram(window)))
-        .map(|bit| (filter_start + bit / 8, 1_u8 << (bit % 8)))
+        .map(|bit| filter_start + bit)
         .collect();
     filter_bits.sort_unstable();
     filter_bits.dedup();
-    let mut visited_blocks = 0;
-    for record in filters.range(scope..end.as_slice()).map_err(message)? {
+    let mut visit_block = |data: &[u8]| -> Result<bool> {
+        let mut decoder = Decoder::new(data);
+        while let Some(path) = decoder.next()? {
+            if stop() {
+                return Ok(false);
+            }
+            if (literal.is_empty() || folded_path_text(&path, target).contains(&literal))
+                && !visit(path)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let mut visited_blocks = 0_u64;
+    if saved.4 & FILTER_VECTORS_VALID != 0
+        && !filter_bits.is_empty()
+        && let Ok(vectors) = transaction.open_table(FILTER_VECTORS)
+    {
+        let mut row_key = block_key(scope, 0);
+        let mut lane_key = row_key.clone();
+        lane_key.extend_from_slice(&[0, 0]);
+        while visited_blocks < saved.3 {
+            if stop() {
+                return Ok(true);
+            }
+            let count = (saved.3 - visited_blocks).min(VECTOR_BLOCKS as u64) as usize;
+            set_block_key(&mut lane_key, scope.len(), visited_blocks);
+            let Ok(matching) = matching_blocks(&vectors, &mut lane_key, count, &filter_bits, &stop)
+            else {
+                // Resume with the v2 filters at this chunk's first block. No
+                // result from the invalid chunk has been delivered yet.
+                break;
+            };
+            for offset in vector_members(&matching) {
+                if stop() {
+                    return Ok(true);
+                }
+                set_block_key(
+                    &mut row_key,
+                    scope.len(),
+                    visited_blocks + u64::from(offset),
+                );
+                let value = rows
+                    .get(row_key.as_slice())
+                    .map_err(message)?
+                    .ok_or_else(invalid)?;
+                if !visit_block(value.value())? {
+                    return Ok(true);
+                }
+            }
+            visited_blocks += count as u64;
+        }
+        if visited_blocks == saved.3 {
+            return Ok(true);
+        }
+    }
+
+    let filters = transaction.open_table(FILTERS).map_err(message)?;
+    let end = prefix_end(scope)?;
+    let resume = block_key(scope, visited_blocks);
+    let start = if visited_blocks == 0 {
+        scope
+    } else {
+        resume.as_slice()
+    };
+    for record in filters.range(start..end.as_slice()).map_err(message)? {
         if stop() {
             return Ok(true);
         }
@@ -631,29 +1254,50 @@ fn query(
         if bits.len() != 2 * FILTER_BYTES {
             return Err(invalid());
         }
-        if !filter_bits.iter().all(|&(byte, bit)| bits[byte] & bit != 0) {
+        if !filter_bits
+            .iter()
+            .all(|&bit| bits[bit / 8] & (1 << (bit % 8)) != 0)
+        {
             continue;
         }
         let value = rows
             .get(key.value())
             .map_err(message)?
             .ok_or_else(invalid)?;
-        let mut decoder = Decoder::new(value.value());
-        while let Some(path) = decoder.next()? {
-            if stop() {
-                return Ok(true);
-            }
-            if (literal.is_empty() || folded_path_text(&path, target).contains(&literal))
-                && !visit(path)
-            {
-                return Ok(true);
-            }
+        if !visit_block(value.value())? {
+            return Ok(true);
         }
     }
     if visited_blocks != saved.3 {
         return Err(invalid());
     }
     Ok(true)
+}
+
+fn matching_blocks(
+    vectors: &ReadOnlyTable<&'static [u8], &'static [u8]>,
+    key: &mut [u8],
+    blocks: usize,
+    bits: &[usize],
+    stop: &impl Fn() -> bool,
+) -> Result<[u64; VECTOR_WORDS]> {
+    let mut matching = [u64::MAX; VECTOR_WORDS];
+    let lane_offset = key.len() - size_of::<u16>();
+    for &lane in bits {
+        if stop() {
+            return Ok([0; VECTOR_WORDS]);
+        }
+        key[lane_offset..].copy_from_slice(&(lane as u16).to_be_bytes());
+        let value = vectors.get(&*key).map_err(message)?.ok_or_else(invalid)?;
+        let posting = decode_vector(value.value(), blocks)?;
+        for (intersection, rows) in matching.iter_mut().zip(posting) {
+            *intersection &= rows;
+        }
+        if matching.iter().all(|&word| word == 0) {
+            break;
+        }
+    }
+    Ok(matching)
 }
 
 fn folded_path_text(path: &Path, target: Target) -> String {
@@ -855,6 +1499,30 @@ mod tests {
     }
 
     #[test]
+    fn transposed_vectors_preserve_empty_sparse_dense_and_full_lanes() {
+        let blocks = 1_025_usize;
+        let mut lanes = vec![[0; VECTOR_WORDS]; FILTER_LANES];
+        let mut filter = [0; FILTER_BYTES * 2];
+        for block in 0..blocks {
+            filter[0] = 1 | (u8::from(block.is_multiple_of(2)) * 2);
+            filter[2 * FILTER_BYTES - 1] = u8::from(matches!(block, 0 | 64 | 1_024)) * 128;
+            transpose_filter(&mut lanes, block, &filter).unwrap();
+        }
+        let mut encoded = Vec::new();
+        for (lane, kind) in [(0, 1), (1, 3), (2, 0), (FILTER_LANES - 1, 2)] {
+            encode_vector(&lanes[lane], blocks, &mut encoded).unwrap();
+            assert_eq!(encoded[0], kind);
+            assert_eq!(decode_vector(&encoded, blocks).unwrap(), lanes[lane]);
+            encoded[0] ^= 1;
+            assert!(decode_vector(&encoded, blocks).is_err());
+        }
+        assert_eq!(
+            vector_members(&lanes[FILTER_LANES - 1]).collect::<Vec<_>>(),
+            [0, 64, 1_024]
+        );
+    }
+
+    #[test]
     fn disk_budget_keeps_an_exact_fit_and_evicts_the_oldest_scope_on_overflow() {
         let file =
             std::env::temp_dir().join(format!("altove-disk-budget-{}.redb", std::process::id()));
@@ -917,8 +1585,11 @@ mod tests {
                 epoch: EPOCH.load(Ordering::Acquire),
                 block: Block::new(),
                 bytes: 0,
+                catalogue_bytes: 0,
                 rows: 0,
                 blocks: 0,
+                had_preview: false,
+                started: None,
             }
         };
         let entry = |parent: &str, name: &str| {
@@ -991,6 +1662,243 @@ mod tests {
             )
             .unwrap()
         );
+        drop(db);
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn indexed_vectors_and_corrupt_vector_fallback_keep_block_order() {
+        let folder =
+            std::env::temp_dir().join(format!("altove-vector-query-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("names-v2.redb");
+        let db = Database::create(&file).unwrap();
+        let scope = key(&folder, ListingOptions::default()).unwrap();
+        let transaction = db.begin_write().unwrap();
+        let mut build = Build {
+            transaction,
+            root: folder.clone(),
+            scope: scope.clone(),
+            epoch: revision(),
+            block: Block::new(),
+            bytes: 0,
+            catalogue_bytes: 0,
+            rows: 0,
+            blocks: 0,
+            had_preview: false,
+            started: None,
+        };
+        let paths = ["東京-a.txt", "unrelated", "東京-b.txt"];
+        for name in paths {
+            build
+                .push(&[Entry::new(folder.join(name), name.into(), EntryKind::File)])
+                .unwrap();
+            build.flush().unwrap();
+        }
+        assert!(build.build_vectors().unwrap() > 0);
+        build.finish(false).unwrap();
+        let transaction = db.begin_write().unwrap();
+        {
+            let mut scopes = transaction.open_table(SCOPES).unwrap();
+            let mut snapshot = scopes.get(scope.as_slice()).unwrap().unwrap().value();
+            snapshot.4 |= FILTER_VECTORS_VALID;
+            scopes.insert(scope.as_slice(), snapshot).unwrap();
+        }
+        transaction.commit().unwrap();
+
+        let read = |target: Target, literal: &str| {
+            let mut found = Vec::new();
+            assert!(
+                query(
+                    &db,
+                    &scope,
+                    target,
+                    literal,
+                    || false,
+                    |path| {
+                        found.push(path);
+                        true
+                    }
+                )
+                .unwrap()
+            );
+            found
+        };
+        let expected = [PathBuf::from(paths[0]), PathBuf::from(paths[2])];
+        assert_eq!(read(Target::Name, "東京"), expected);
+        assert_eq!(read(Target::Path, "東京"), expected);
+        assert_eq!(
+            read(Target::Name, "a"),
+            [PathBuf::from(paths[0]), PathBuf::from(paths[1])]
+        );
+        assert_eq!(read(Target::Name, ""), paths.map(PathBuf::from));
+
+        let first = "東京"
+            .as_bytes()
+            .windows(3)
+            .flat_map(|window| bit_positions(gram(window)))
+            .min()
+            .unwrap();
+        let mut key = block_key(&scope, 0);
+        key.extend_from_slice(&(first as u16).to_be_bytes());
+        let transaction = db.begin_write().unwrap();
+        {
+            transaction
+                .open_table(FILTER_VECTORS)
+                .unwrap()
+                .insert(key.as_slice(), [0_u8].as_slice())
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        assert_eq!(read(Target::Name, "東京"), expected);
+        drop(db);
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&folder).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_pages_are_atomic_and_bounded_and_old_manifest_disables_them() {
+        let folder =
+            std::env::temp_dir().join(format!("altove-catalogue-pages-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("names-v2.redb");
+        let db = Database::create(&file).unwrap();
+        let scope = key(&folder, ListingOptions::default()).unwrap();
+        let new_build = || {
+            let transaction = db.begin_write().unwrap();
+            remove_scope_blocks(&transaction, &scope).unwrap();
+            Build {
+                transaction,
+                root: folder.clone(),
+                scope: scope.clone(),
+                epoch: revision(),
+                block: Block::new(),
+                bytes: 0,
+                catalogue_bytes: 0,
+                rows: 0,
+                blocks: 0,
+                had_preview: false,
+                started: None,
+            }
+        };
+        let checkpoint = b"first";
+        let accept = |header: &[u8]| header == checkpoint;
+        let pages = [vec![1, 2], vec![3, 4, 5]];
+        let bytes = checkpoint.len()
+            + pages.iter().map(Vec::len).sum::<usize>()
+            + pages.len() * size_of::<Vec<u8>>();
+        let mut build = new_build();
+        build.blocks = MIN_VECTOR_BLOCKS - 1;
+        assert!(!build.protect_preview_before_vectors());
+        build.blocks = MIN_VECTOR_BLOCKS;
+        assert!(build.protect_preview_before_vectors());
+        build.blocks = 0;
+        build
+            .push(&[Entry::new(
+                folder.join("earliest.txt"),
+                "earliest.txt".into(),
+                EntryKind::File,
+            )])
+            .unwrap();
+        let mut build = build.publish_preview(&db, false).unwrap().unwrap();
+        assert!(build.had_preview);
+        let mut hits = Vec::new();
+        query(
+            &db,
+            &scope,
+            Target::Name,
+            "earliest",
+            || false,
+            |path| {
+                hits.push(path);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(hits, [PathBuf::from("earliest.txt")]);
+        assert!(build.save_catalogue(checkpoint, pages.clone()).unwrap());
+        assert!(
+            read_catalogue(&db, &scope, bytes, || false, accept)
+                .unwrap()
+                .is_none()
+        );
+        build.finish(false).unwrap();
+
+        assert!(
+            read_catalogue(&db, &scope, bytes - 1, || false, accept)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_catalogue(
+                &db,
+                &scope,
+                bytes,
+                || true,
+                |_| panic!("cancelled checkpoint read")
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            read_catalogue(&db, &scope, bytes, || false, |_| false)
+                .unwrap()
+                .is_none()
+        );
+        let saved = read_catalogue(&db, &scope, bytes, || false, accept)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.checkpoint, checkpoint);
+        assert_eq!(saved.pages, pages);
+
+        let mut replacement = new_build();
+        replacement.save_catalogue(b"cancelled", [vec![8]]).unwrap();
+        drop(replacement);
+        assert_eq!(
+            read_catalogue(&db, &scope, bytes, || false, accept)
+                .unwrap()
+                .unwrap()
+                .checkpoint,
+            checkpoint
+        );
+
+        let transaction = db.begin_write().unwrap();
+        {
+            let mut table = transaction.open_table(CATALOGUE_PAGES).unwrap();
+            let key = block_key(&scope, 1);
+            let mut record = table.get(key.as_slice()).unwrap().unwrap().value().to_vec();
+            record[0] ^= 1;
+            table.insert(key.as_slice(), record.as_slice()).unwrap();
+        }
+        transaction.commit().unwrap();
+        assert!(read_catalogue(&db, &scope, bytes, || false, accept).is_err());
+
+        let transaction = db.begin_write().unwrap();
+        {
+            let mut scopes = transaction.open_table(SCOPES).unwrap();
+            let mut snapshot = scopes.get(scope.as_slice()).unwrap().unwrap().value();
+            snapshot.4 = 0;
+            scopes.insert(scope.as_slice(), snapshot).unwrap();
+        }
+        transaction.commit().unwrap();
+        assert!(
+            read_catalogue(&db, &scope, bytes, || false, accept)
+                .unwrap()
+                .is_none()
+        );
+        let transaction = db.begin_write().unwrap();
+        trim(&transaction, &[], budget()).unwrap();
+        assert!(
+            transaction
+                .open_table(CATALOGUE_PAGES)
+                .unwrap()
+                .get(block_key(&scope, 0).as_slice())
+                .unwrap()
+                .is_none()
+        );
+        transaction.commit().unwrap();
         drop(db);
         fs::remove_file(&file).unwrap();
         fs::remove_dir(&folder).unwrap();

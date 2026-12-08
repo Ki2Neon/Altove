@@ -210,15 +210,23 @@ namespace Altove.UiTests
             ExpectToggle("nested-search-off", DraculaPanel);
 
             int Results(int count) => Regex.Matches(desktop.ReadStandardError(), $@"altove_perf search_results [\d.]+ {count}\b").Count;
+            int Listings() => Regex.Matches(desktop.ReadStandardError(), @"altove_perf browse_sorted ").Count;
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46); // Ctrl+F
             desktop.TypeText(owner, "z");
             WaitForState(() => Results(0) > 0, "The initial search included a descendant.");
             desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
             WaitForState(() => Results(1) > 0, "Nested search did not find the descendant.");
             ExpectToggle("nested-search-on", DraculaSelected);
+            int listings = Listings();
+            File.WriteAllText(Path.Combine(root, "root-note.txt"), "Triggers a direct listing notification");
+            File.WriteAllText(Path.Combine(child, "z-after.txt"), "Changed while nested search was active");
+            WaitForState(() => Results(2) > 0, "Nested search did not refresh for an external change.");
+            if (Listings() != listings)
+                throw new InvalidOperationException("A change notification reloaded the hidden folder listing.");
             int directSearches = Results(0);
             desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
-            WaitForState(() => Results(0) > directSearches, "Turning off nested search did not restore the original scope.");
+            WaitForState(() => Results(0) > directSearches && Listings() > listings,
+                "Turning off nested search did not reload the listing and restore the original scope.");
             ExpectToggle("nested-search-off-again", DraculaPanel);
             RequireCleanExit(desktop);
         }
@@ -2162,7 +2170,7 @@ namespace Altove.UiTests
                 Thread.Sleep(350); // Let the replacement helper park before the next sample.
                 bool warm = sample % 2 == 0;
                 if (!warm)
-                    desktop.StopMenuHelpers();
+                    desktop.StopBackgroundHelpers();
                 string previousLog = desktop.ReadStandardError();
                 int before = Regex.Matches(previousLog, rowMarker).Count;
                 int painted = Regex.Matches(previousLog, paintMarker).Count;

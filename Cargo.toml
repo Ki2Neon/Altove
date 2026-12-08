@@ -8,6 +8,7 @@ ui-test-visuals = []
 
 [dependencies]
 calamine = "0.40"
+crc32fast = "=1.5.6"
 encoding_rs = "0.8"
 flume = "0.11.1"
 gpui = "0.2.2"
@@ -54,6 +55,7 @@ windows = { version = "0.61.3", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

@@ -1,6 +1,6 @@
 use super::{
     Event, Filter, Finished, Options, Search, Spec, Target, catalogue, flush_disk_index,
-    index_memory_limits, name_index, set_disk_index_gib, start,
+    index_memory_limits, name_index, set_disk_index_gib, set_resident_watch, start,
 };
 use crate::browser::{EntryKind, ListingOptions, RequestKey};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,8 @@ struct Run {
     live: bool,
     #[serde(default)]
     index_settle_seconds: u64,
+    #[serde(default)]
+    resident_watch: bool,
     controlled_updates: Option<ControlledUpdates>,
     restart: Option<RestartRun>,
     cases: Vec<Case>,
@@ -419,6 +421,19 @@ fn everything_comparison() {
             "restart phase has no warm requests"
         );
         set_disk_index_gib(restart.disk_index_gib);
+    }
+    if run.resident_watch {
+        assert!(
+            run.restart
+                .as_ref()
+                .is_some_and(|restart| restart.disk_index_gib > 0),
+            "resident benchmark must use a restart phase with the disk index enabled"
+        );
+        assert!(
+            std::env::var_os("ALTOVE_TEST_RESIDENT_WATCH").is_some(),
+            "resident benchmark must point to the app executable that runs the watcher"
+        );
+        set_resident_watch(true);
     }
     // Production warms the catalogue and prepared search data through ordinary requests.
     let (search, events) = start();

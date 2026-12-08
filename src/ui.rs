@@ -106,6 +106,7 @@ pub fn start(target: Target, home: PathBuf, app: &mut App) -> gpui::Result<()> {
     let (prefs, store) = PrefsStore::open();
     search::set_index_memory_mib(prefs.search_index_memory_mib);
     search::set_disk_index_gib(prefs.search_index_disk_gib);
+    search::set_resident_watch(prefs.watch_search_after_exit);
     bind_shortcuts(&prefs.keyboard_shortcuts, app);
     intercept_shortcuts(app);
     let settings = Settings(Rc::new((RefCell::new(prefs), store)));
@@ -364,6 +365,8 @@ struct Tab {
     search_viewport: Option<SearchViewport>,
     query_generation: u64,
     search_run: Option<loading::Work>,
+    search_refresh_pending: bool,
+    listing_refresh_pending: bool,
     search_batch_seen: bool,
     search_disk_preview: bool,
     search_order: Option<(Column, bool)>,
@@ -401,6 +404,8 @@ impl Tab {
             search_viewport: None,
             query_generation: 0,
             search_run: None,
+            search_refresh_pending: false,
+            listing_refresh_pending: false,
             search_batch_seen: false,
             search_disk_preview: false,
             search_order: None,
@@ -426,6 +431,12 @@ impl Tab {
             view: self.id,
             generation: self.generation,
         }
+    }
+
+    fn request_search_refresh(&mut self) -> bool {
+        let queue = !self.search_refresh_pending && self.search_run.is_none();
+        self.search_refresh_pending = true;
+        queue
     }
 
     fn snapshot(&self) -> Self {
@@ -1030,6 +1041,7 @@ impl Explorer {
         };
         tab.generation += 1;
         tab.search_run = None;
+        tab.listing_refresh_pending = false;
         tab.warning = None;
         tab.pending = Some(Pending {
             location: location.clone(),
@@ -1134,7 +1146,22 @@ impl Explorer {
     fn browse_event(&mut self, event: browser::Event, window: &mut Window, cx: &mut Context<Self>) {
         if let browser::Event::Changed { view, path } = event {
             if let Some(index) = self.find_tab(view) {
-                self.refresh(index, path, cx);
+                let tab = &mut self.tabs[index];
+                if index == self.active
+                    && tab.pending.is_none()
+                    && tab.path() == Some(path.as_path())
+                    && tab.recursive
+                    && tab.is_searching()
+                {
+                    // A recursive watch also reports changes below the hidden
+                    // folder listing. Keep its reload from cancelling search.
+                    tab.listing_refresh_pending = true;
+                    if tab.request_search_refresh() {
+                        self.refresh_search_after_changes(window, cx);
+                    }
+                } else {
+                    self.refresh(index, path, cx);
+                }
             }
             return;
         }
@@ -1405,8 +1432,16 @@ impl Explorer {
         let listing_options = self.current().path().map(|path| self.listing_options(path));
         let cache_content = self.settings.0.0.borrow().cache_search_content;
         let tab = &mut self.tabs[self.active];
+        if tab.listing_refresh_pending
+            && (!tab.recursive || !tab.is_searching())
+            && let Some(path) = tab.path().map(Path::to_path_buf)
+        {
+            self.refresh(self.active, path, cx);
+            return;
+        }
         tab.query_generation += 1;
         tab.search_run = None;
+        tab.search_refresh_pending = false;
         tab.search_batch_seen = false;
         tab.search_disk_preview = false;
         if tab.pending.is_none()
@@ -1459,7 +1494,7 @@ impl Explorer {
                 return;
             }
             search::Event::ScopeChanged(root) => {
-                self.search_scope_changed(&root, cx);
+                self.search_scope_changed(&root, window, cx);
                 return;
             }
             search::Event::Batch(event) => (event, false, false),
@@ -1500,6 +1535,7 @@ impl Explorer {
         } else {
             tab.search_run
         };
+        let refresh = finished && tab.search_refresh_pending;
         if self.perf
             && let Some(run) = run
         {
@@ -1533,11 +1569,14 @@ impl Explorer {
         }
         if index == self.active {
             self.reset_selection_panes(cx);
+            if refresh {
+                self.refresh_search_after_changes(window, cx);
+            }
         }
         cx.notify();
     }
 
-    fn search_scope_changed(&mut self, root: &Path, cx: &mut Context<Self>) {
+    fn search_scope_changed(&mut self, root: &Path, window: &Window, cx: &mut Context<Self>) {
         let overlaps = |path: &Path| path.starts_with(root) || root.starts_with(path);
         let mut restart = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
@@ -1558,7 +1597,7 @@ impl Explorer {
                     previous.invalidate_results();
                 }
                 if index == self.active && tab.pending.is_none() {
-                    restart = true;
+                    restart = tab.request_search_refresh();
                 } else {
                     tab.query_generation += 1;
                     tab.search_run = None;
@@ -1569,8 +1608,27 @@ impl Explorer {
             }
         }
         if restart {
-            self.restart_search(cx);
+            self.refresh_search_after_changes(window, cx);
         }
+    }
+
+    fn refresh_search_after_changes(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let key = self.current().key();
+        let generation = self.current().query_generation;
+        // Let the active query paint its confirmed results, then apply the
+        // changes that arrived while it was running in a single refresh.
+        cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = view.update_in(cx, |this, _, cx| {
+                let tab = this.current();
+                if tab.accepts_search(key, generation) && tab.search_refresh_pending {
+                    this.schedule_search(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn presentation_event(
@@ -2543,9 +2601,15 @@ impl Explorer {
     fn change_preferences(&mut self, patch: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
         let before = self.settings.0.0.borrow().clone();
         self.settings.change(patch);
-        let memory_mib = self.settings.0.0.borrow().search_index_memory_mib;
+        let (memory_mib, watch_after_exit) = {
+            let after = self.settings.0.0.borrow();
+            (after.search_index_memory_mib, after.watch_search_after_exit)
+        };
         if before.search_index_memory_mib != memory_mib {
             search::set_index_memory_mib(memory_mib);
+        }
+        if before.watch_search_after_exit != watch_after_exit {
+            search::set_resident_watch(watch_after_exit);
         }
         self.reload_settings_views(&before, cx);
         let current = cx.entity_id();
@@ -2924,9 +2988,14 @@ impl Explorer {
         cx.notify();
         // GPUI stops the Windows event loop when the last native window closes.
         // Keep that window alive until the queued transaction can finish.
+        let timeout = if self.settings.0.0.borrow().watch_search_after_exit {
+            Duration::from_secs(35)
+        } else {
+            Duration::from_secs(8)
+        };
         let saved = cx
             .background_executor()
-            .spawn(async { search::flush_disk_index(Duration::from_secs(8)) });
+            .spawn(async move { search::flush_disk_index(timeout) });
         cx.spawn_in(window, async move |view, cx| {
             let _ = saved.await;
             let _ = view.update_in(cx, |this, window, cx| {

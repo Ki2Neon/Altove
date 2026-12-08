@@ -19,6 +19,7 @@ use roaring::RoaringBitmap;
 
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
 
+mod checkpoint;
 mod delta;
 
 const MAX_SCOPES: usize = 8;
@@ -36,6 +37,7 @@ pub(super) enum Read {
         Option<String>,
         Arc<MetadataOverrides>,
         Arc<RowDelta>,
+        bool,
     ),
     Direct,
 }
@@ -175,6 +177,8 @@ struct Snapshot {
     delta_memory: usize,
     warning: Option<String>,
     memory: usize,
+    file_identities: Option<Arc<checkpoint::FileIdentities>>,
+    restored: bool,
 }
 
 struct Status {
@@ -262,6 +266,7 @@ enum Persist {
         key: Key,
         directories: Arc<Directories>,
         partial: bool,
+        checkpoint: Option<(checkpoint::Stamp, Arc<checkpoint::FileIdentities>)>,
         revision: u64,
         _pending: PendingSave,
     },
@@ -549,6 +554,7 @@ fn read_scope(
                     snapshot.warning.clone(),
                     snapshot.metadata.clone(),
                     snapshot.delta.clone(),
+                    snapshot.restored,
                 ));
             }
             return Some(Read::Direct);
@@ -773,19 +779,40 @@ fn persist(write: Persist) -> Result<(), String> {
             key,
             directories,
             partial,
+            checkpoint,
             revision,
             _pending,
         } => {
-            if super::disk_index::has_scope(&key.root, key.options()) {
+            if checkpoint.is_none() && super::disk_index::has_scope(&key.root, key.options()) {
                 return Ok(());
             }
             if let Some(mut build) =
                 super::disk_index::Build::begin_at(&key.root, key.options(), revision)?
             {
+                let started = Instant::now();
                 for entries in directories.values() {
                     build.push(entries)?;
                 }
-                build.finish(partial)?;
+                if let Some((stamp, ids)) = checkpoint {
+                    let Some(mut build) = build.ensure_preview(partial)? else {
+                        return Ok(());
+                    };
+                    let header = serde_json::to_vec(&stamp).map_err(|error| error.to_string())?;
+                    let saved = build.save_catalogue(
+                        &header,
+                        checkpoint::pages(&key.root, &directories, &ids),
+                    )?;
+                    build.finish(partial)?;
+                    if saved && std::env::var_os("ALTOVE_PERF").is_some() {
+                        eprintln!(
+                            "altove_perf search_checkpoint_saved {:.3} {}",
+                            started.elapsed().as_secs_f64() * 1_000.0,
+                            directories.len()
+                        );
+                    }
+                } else {
+                    build.finish(partial)?;
+                }
             }
         }
         Persist::Stream {
@@ -862,13 +889,48 @@ fn rebuild_scope(
         }
         watcher.is_some()
     };
-    // The disk index supplies hints to the separate preview worker. Only live rows
-    // and the current watch determine the catalogue snapshot.
+    // Both watchers are armed before the first live listing. The saved worker
+    // cursor predates the listings, so replay may recheck work but never skips it.
+    let resident =
+        (watch_ready && (previous.is_none() || dirty.all) && super::disk_index::enabled())
+            .then(|| super::resident_watch::register(&scope.key.root))
+            .flatten()
+            .map(|watch| (watch, super::journal::position(&scope.key.root)));
     let mut coverage = ScanCoverage {
         scope,
         verified: HashMap::new(),
+        capture_ids: resident.is_some()
+            || previous
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.file_identities.is_some()),
+        relisted: AtomicUsize::new(0),
+        relist_limit: None,
     };
+    let mut resumed = false;
     let snapshot = watch_ready.then(|| {
+        if resident.is_some() && previous.is_none() {
+            let elapsed = Instant::now();
+            let restored = restore_catalogue(scope, preempt, limit, &mut coverage);
+            if std::env::var_os("ALTOVE_PERF").is_some() {
+                let event = if restored.is_some() {
+                    "search_checkpoint_restored"
+                } else {
+                    "search_checkpoint_fallback"
+                };
+                eprintln!(
+                    "altove_perf {event} {:.3} {}",
+                    elapsed.elapsed().as_secs_f64() * 1_000.0,
+                    coverage.relisted.load(Ordering::Relaxed)
+                );
+            }
+            if let Some(restored) = restored {
+                resumed = true;
+                return Ok(restored);
+            }
+            coverage.verified.clear();
+            coverage.relist_limit = None;
+            coverage.relisted.store(0, Ordering::Relaxed);
+        }
         if let Some(previous) = previous.as_ref()
             && !dirty.all
             && previous.memory <= limit()
@@ -962,11 +1024,20 @@ fn rebuild_scope(
             super::disk_index::enabled()
                 && snapshot.directories.contains_key(&scope.key.root)
                 && (previous.is_none() || dirty.all)
+                // A retained checkpoint can be reused for quiet restarts. Save
+                // a new generation after substantial replay to bound future work.
+                && (!resumed || coverage.relisted.load(Ordering::Relaxed) >= 256)
         })
         .map(|snapshot| Persist::Snapshot {
             key: scope.key.clone(),
             directories: snapshot.directories.clone(),
             partial: snapshot.warning.is_some(),
+            checkpoint: resident.and_then(|(watch, journal)| {
+                Some((
+                    checkpoint::Stamp::new(snapshot, watch, journal),
+                    snapshot.file_identities.clone()?,
+                ))
+            }),
             revision: disk_revision,
             _pending: PendingSave::new(),
         });
@@ -974,6 +1045,312 @@ fn rebuild_scope(
     drop(state);
     scope.ready.notify_all();
     persist
+}
+
+fn restore_catalogue(
+    scope: &Arc<Scope>,
+    preempt: &(dyn Fn() -> bool + Sync),
+    limit: &(dyn Fn() -> usize + Sync),
+    coverage: &mut ScanCoverage<'_>,
+) -> Option<Snapshot> {
+    let trace = std::env::var_os("ALTOVE_PERF").is_some();
+    let started = Instant::now();
+    let root = &scope.key.root;
+    let mut replay = None;
+    let mut gate = "database";
+    let saved =
+        super::disk_index::load_catalogue(root, scope.key.options(), limit(), preempt, |header| {
+            gate = "header";
+            replay = checkpoint::Stamp::parse(header, limit()).and_then(|stamp| {
+                gate = "watch";
+                super::resident_watch::changes(root, &stamp.watch)
+            });
+            if replay.is_some() {
+                gate = "pages";
+            }
+            replay.is_some()
+        });
+    let Some(saved) = saved.ok().flatten() else {
+        if trace {
+            eprintln!("altove_perf search_checkpoint_unavailable {gate}");
+        }
+        return None;
+    };
+    let stamp = checkpoint::Stamp::parse(&saved.checkpoint, limit())?;
+    let (mut cursor, mut paths) = replay?;
+    let Some(mut snapshot) = checkpoint::restore(root, &stamp, saved.pages, preempt, limit) else {
+        if trace {
+            eprintln!("altove_perf search_checkpoint_unavailable decode");
+        }
+        return None;
+    };
+    coverage.relist_limit = Some((snapshot.directories.len() / 8).max(MAX_DIRTY_PATHS));
+    if trace {
+        eprintln!(
+            "altove_perf search_checkpoint_decoded {:.3} {}",
+            started.elapsed().as_secs_f64() * 1_000.0,
+            snapshot.directories.len()
+        );
+    }
+    let mut journal = stamp
+        .journal
+        .and_then(|position| super::journal::read(root, position, preempt));
+    for attempt in 0..2 {
+        let probe_count = AtomicUsize::new(if attempt == 0 {
+            stamp.rows
+        } else {
+            snapshot.rows.len()
+        });
+        let probe = ScanProgress {
+            memory: AtomicUsize::new(0),
+            processed: &probe_count,
+            should_stop: preempt,
+            limit,
+        };
+        let notifications = paths.len();
+        let mut dirty = restored_dirty(&scope.key, &snapshot, paths, journal.take(), &probe)?;
+        if attempt == 0 {
+            // A formerly denied folder can become listable without a visible
+            // child notification. Always attempt these frontier opens again.
+            for path in snapshot.file_identities.as_ref()?.denied.keys() {
+                coverage.relisted.fetch_add(1, Ordering::Relaxed);
+                let (rows, error) = read_dir(path, scope.key.options(), &probe).ok()?;
+                if !rows.is_empty()
+                    || error.is_none_or(|error| error.kind() != io::ErrorKind::PermissionDenied)
+                {
+                    dirty.subtrees.insert(path.clone());
+                } else {
+                    dirty.subtrees.remove(path);
+                }
+            }
+            if dirty.dirs.len() + dirty.subtrees.len() > MAX_DIRTY_PATHS {
+                return None;
+            }
+        } else if dirty.dirs.is_empty() && dirty.subtrees.is_empty() {
+            return Some(snapshot);
+        } else if let Some(updated) =
+            reconcile_listings(&scope.key, &snapshot, &mut dirty, preempt, limit).ok()?
+        {
+            snapshot = updated;
+            let (_, remaining) = super::resident_watch::changes(root, &cursor)?;
+            if !remaining.is_empty() {
+                let late = restored_dirty(&scope.key, &snapshot, remaining, None, &probe)?;
+                if !late.dirs.is_empty() || !late.subtrees.is_empty() {
+                    mark_dirty(scope, late);
+                }
+            }
+            return Some(snapshot);
+        }
+        if trace {
+            eprintln!(
+                "altove_perf search_checkpoint_dirty {attempt} {notifications} {} {}",
+                dirty.dirs.len(),
+                dirty.subtrees.len()
+            );
+            if attempt == 0 && std::env::var_os("ALTOVE_CHECKPOINT_PROFILE_BRANCHES").is_some() {
+                for path in dirty
+                    .subtrees
+                    .iter()
+                    .filter(|path| snapshot.directories.contains_key(*path))
+                    .take(16)
+                {
+                    let count = snapshot
+                        .directories
+                        .keys()
+                        .filter(|child| child.starts_with(path))
+                        .count();
+                    eprintln!(
+                        "altove_perf search_checkpoint_branch {count} {}",
+                        path.strip_prefix(root).unwrap_or(path).display()
+                    );
+                }
+            }
+        }
+        let mut updated = None;
+        if attempt == 0 && dirty.subtrees.is_empty() {
+            let inaccessible = snapshot
+                .file_identities
+                .as_ref()?
+                .denied
+                .iter()
+                .map(|(path, &error)| (path.clone(), io::Error::from_raw_os_error(error)))
+                .collect();
+            let layout =
+                directory_layout(root, &snapshot.directories, &inaccessible, &probe).ok()?;
+            if layout.rows.len() != stamp.rows {
+                return None;
+            }
+            snapshot.ranges = layout.ranges;
+            snapshot.rows = layout.rows;
+            snapshot.warning = layout.warning;
+            coverage
+                .relisted
+                .fetch_add(dirty.dirs.len(), Ordering::Relaxed);
+            updated = reconcile_listings(&scope.key, &snapshot, &mut dirty, preempt, limit).ok()?;
+            if updated.is_none() {
+                snapshot.ranges = Arc::default();
+                snapshot.rows = Arc::default();
+            }
+        }
+        snapshot = if let Some(updated) = updated {
+            updated
+        } else {
+            scan_with_coverage(
+                &scope.key,
+                Some(&snapshot),
+                &dirty,
+                &scope.processed,
+                preempt,
+                limit,
+                Some(coverage),
+            )
+            .ok()?
+        };
+        // Keep the app's watcher active too: notifications arriving after
+        // this read continue through normal scope invalidation and refresh.
+        let (next, remaining) = super::resident_watch::changes(root, &cursor)?;
+        if remaining.is_empty() {
+            return Some(snapshot);
+        }
+        if attempt == 1 {
+            let late = restored_dirty(&scope.key, &snapshot, remaining, None, &probe)?;
+            if !late.dirs.is_empty() || !late.subtrees.is_empty() {
+                mark_dirty(scope, late);
+            }
+            return Some(snapshot);
+        }
+        cursor = next;
+        paths = remaining;
+    }
+    None
+}
+
+fn restored_dirty(
+    key: &Key,
+    base: &Snapshot,
+    paths: Vec<super::resident_watch::WatchChange>,
+    journal: Option<Vec<super::journal::Change>>,
+    progress: &ScanProgress<'_>,
+) -> Option<Dirty> {
+    let root = &key.root;
+    let identities = base.file_identities.as_ref()?;
+    let mut dirty = Dirty::default();
+    let mut changed_ids = HashSet::new();
+    let mut verified_ancestors = HashMap::new();
+    for change in paths {
+        let path = change.path;
+        if is_cache_path(&path) {
+            continue;
+        }
+        if &path == root || !path.starts_with(root) {
+            return None;
+        }
+        if let Some(frontier) = path
+            .ancestors()
+            .find(|parent| identities.denied.contains_key(*parent))
+        {
+            // This branch already needs a live permission check. Descendant
+            // events do not require re-walking its accessible siblings.
+            dirty.subtrees.insert(frontier.to_owned());
+            continue;
+        }
+        let parent = path.parent()?;
+        if let Some(entries) = base.directories.get(parent) {
+            dirty.dirs.insert(parent.to_owned());
+            if let Some(index) = entries.iter().position(|entry| entry.path == path) {
+                changed_ids.insert(identities.files.get(parent)?.get(index).copied()?);
+                if change.subtree && can_descend(&entries[index]) {
+                    dirty.subtrees.insert(path);
+                }
+                continue;
+            }
+            if let Ok(metadata) = fs::symlink_metadata(&path) {
+                let id = super::local_directory::file_id(&path)?;
+                changed_ids.insert(id);
+                if change.subtree && metadata.is_dir() {
+                    // Resolve aliases using the old directory IDs. A genuinely
+                    // new path is discovered by re-opening its parent and has
+                    // no saved listing that could be reused under that name.
+                    for (entry, old_id) in entries.iter().zip(identities.files.get(parent)?.iter())
+                    {
+                        if *old_id == id && can_descend(entry) {
+                            dirty.subtrees.insert(entry.path.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(known) = parent
+            .ancestors()
+            .find(|dir| base.directories.contains_key(*dir))
+            && let Ok(relative) = path.strip_prefix(known)
+            && let Some(std::path::Component::Normal(name)) = relative.components().next()
+        {
+            let first_unknown = known.join(name);
+            if let Some(id) = super::local_directory::file_id(&first_unknown) {
+                let matching = base
+                    .directories
+                    .get(known)?
+                    .iter()
+                    .zip(identities.files.get(known)?.iter())
+                    .find(|(entry, old_id)| **old_id == id && can_descend(entry));
+                if let Some((entry, _)) = matching {
+                    dirty.subtrees.insert(entry.path.clone());
+                }
+                dirty.dirs.insert(known.to_owned());
+                continue;
+            }
+        }
+        // Short/case aliases can leave a stale subtree, while paths below
+        // an unchanged hidden or denied boundary need not expand the walk.
+        if let Some(ancestor) =
+            revalidate_exclusion(key, base, &path, progress, &mut verified_ancestors).ok()?
+        {
+            dirty.subtrees.insert(ancestor);
+        }
+    }
+    let (mut changed_parents, mut changed_branches, mut link_changes) =
+        (HashSet::new(), HashSet::new(), HashSet::new());
+    for change in journal.into_iter().flatten() {
+        // The volume journal includes unrelated changes during the initial
+        // walk. Use it to find further parents of items the watcher marked dirty.
+        if !changed_ids.contains(&change.file) {
+            continue;
+        }
+        changed_parents.insert(change.parent);
+        if change.subtree {
+            changed_branches.insert(change.file);
+        }
+        if change.hard_links {
+            link_changes.insert(change.file);
+        }
+    }
+    if !changed_ids.is_empty() {
+        for (parent, ids) in &identities.files {
+            for (index, id) in ids.iter().enumerate() {
+                if changed_ids.contains(id) {
+                    // A hard-link topology change may involve paths absent
+                    // from the old generation. Use the normal walk in that case.
+                    if link_changes.contains(id) {
+                        return None;
+                    }
+                    dirty.dirs.insert(parent.clone());
+                }
+                if changed_parents.contains(id) || changed_branches.contains(id) {
+                    let entry = &base.directories.get(parent)?.get(index)?;
+                    if can_descend(entry) {
+                        if changed_branches.contains(id) {
+                            dirty.subtrees.insert(entry.path.clone());
+                        } else {
+                            dirty.dirs.insert(entry.path.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (dirty.dirs.len() + dirty.subtrees.len() <= MAX_DIRTY_PATHS).then_some(dirty)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1516,6 +1893,9 @@ fn scan(
 struct ScanCoverage<'a> {
     scope: &'a Scope,
     verified: HashMap<PathBuf, u64>,
+    capture_ids: bool,
+    relisted: AtomicUsize,
+    relist_limit: Option<usize>,
 }
 
 struct PendingScanNotification {
@@ -1542,6 +1922,9 @@ fn scan_with_coverage(
         should_stop,
         limit,
     };
+    let capture_ids = coverage
+        .as_ref()
+        .is_some_and(|coverage| coverage.capture_ids);
     // Fold live overrides into the new base through normal directory enumeration.
     let mut overlay_parents = HashSet::new();
     if let Some(previous) = previous.filter(|_| !dirty.all) {
@@ -1555,15 +1938,34 @@ fn scan_with_coverage(
             .and_then(|snapshot| snapshot.directories.get(&path))
         {
             progress.record(entries.iter().map(entry_memory).sum(), entries.len())?;
-            return Ok((path, entries.clone(), None, 0));
+            let ids = previous
+                .and_then(|base| base.file_identities.as_ref())
+                .and_then(|file_identities| file_identities.files.get(&path))
+                .cloned();
+            if let Some(ids) = &ids {
+                progress.record(identity_memory(&path, ids.len()), 0)?;
+            }
+            return Ok((path, entries.clone(), None, 0, ids));
         }
         // Read the sequence before opening the directory. Descendants are
         // scheduled only after this listing is complete.
-        let sequence = coverage.as_ref().map_or(0, |coverage| {
+        let sequence = if let Some(coverage) = &coverage {
+            let relisted = coverage.relisted.fetch_add(1, Ordering::Relaxed);
+            if coverage.relist_limit.is_some_and(|limit| relisted >= limit) {
+                return Err(ScanAbort::Preempted);
+            }
             coverage.scope.notification_sequence.load(Ordering::Acquire)
-        });
-        let (entries, error) = read_dir(&path, key.options(), &progress)?;
-        Ok((path, entries.into(), error, sequence))
+        } else {
+            0
+        };
+        let (entries, error, ids) = if capture_ids {
+            read_listing(&path, key.options(), &progress, true)?
+        } else {
+            let (entries, error) = read_dir(&path, key.options(), &progress)?;
+            (entries, error, None)
+        };
+        let ids = ids.map(Arc::<[u64]>::from);
+        Ok((path, entries.into(), error, sequence, ids))
     };
     let folders = open_directories(key.root.clone(), directory_pool(), &open_dir)?;
     #[cfg(test)]
@@ -1607,7 +2009,8 @@ fn scan_with_coverage(
                 notifications
             })
     });
-    for (path, entries, error, sequence) in folders.into_iter().flatten() {
+    let mut identities = checkpoint::Identities::new();
+    for (path, entries, error, sequence, ids) in folders.into_iter().flatten() {
         if let Some(error) = error {
             incomplete.insert(path.clone(), error);
         } else if let Some(coverage) = &mut coverage
@@ -1629,6 +2032,9 @@ fn scan_with_coverage(
         {
             coverage.verified.insert(path.clone(), sequence);
         }
+        if let Some(ids) = ids {
+            identities.insert(path.clone(), ids);
+        }
         opened.insert(path, entries);
     }
     if let Some(coverage) = &mut coverage {
@@ -1636,14 +2042,66 @@ fn scan_with_coverage(
             .verified
             .retain(|path, _| !incomplete.keys().any(|failed| failed.starts_with(path)));
     }
+    let layout = directory_layout(&key.root, &opened, &incomplete, &progress)?;
+    let mut denied = HashMap::new();
+    for (path, error) in &incomplete {
+        if capture_ids
+            && opened[path].is_empty()
+            && error.kind() == io::ErrorKind::PermissionDenied
+            && let Some(code) = error.raw_os_error()
+        {
+            denied.insert(path.clone(), code);
+        }
+        opened.remove(path);
+    }
+    let file_identities = (capture_ids
+        && denied.len() == incomplete.len()
+        && identities.len() == opened.len())
+    .then(|| {
+        Arc::new(checkpoint::FileIdentities {
+            files: identities,
+            denied,
+        })
+    });
+    Ok(Snapshot {
+        directories: Arc::new(opened),
+        ranges: layout.ranges,
+        rows: layout.rows,
+        metadata: Arc::default(),
+        metadata_memory: 0,
+        folder_deltas: Arc::default(),
+        delta: Arc::default(),
+        delta_memory: 0,
+        warning: layout.warning,
+        memory: progress.memory.into_inner(),
+        file_identities,
+        restored: !dirty.all && previous.is_some_and(|snapshot| snapshot.restored),
+    })
+}
+
+struct DirectoryLayout {
+    ranges: Arc<HashMap<PathBuf, Range<usize>>>,
+    rows: Arc<[Entry]>,
+    warning: Option<String>,
+}
+
+fn directory_layout(
+    root: &Path,
+    opened: &Directories,
+    incomplete: &HashMap<PathBuf, io::Error>,
+    progress: &ScanProgress<'_>,
+) -> Result<DirectoryLayout, ScanAbort> {
+    #[cfg(test)]
+    let mut timing = std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX")
+        .map(|_| super::benchmark::PhaseTiming::start());
     // Retain depth-first row order independently of directory I/O completion order.
-    let mut ordered = Vec::with_capacity(processed.load(Ordering::Relaxed));
-    let mut ranges = HashMap::with_capacity(opened.len());
-    let mut first_error = incomplete.get(&key.root);
-    let mut stack = vec![(&key.root, opened[&key.root].iter(), 0)];
+    let mut ordered = Vec::with_capacity(progress.processed.load(Ordering::Relaxed));
+    let mut ranges = HashMap::with_capacity(opened.len() + incomplete.len());
+    let mut first_error = incomplete.get(root);
+    let mut stack = vec![(root, opened[root].iter(), 0)];
     while let Some((path, folder, start)) = stack.last_mut() {
         let Some(entry) = folder.next() else {
-            ranges.insert((*path).clone(), *start..ordered.len());
+            ranges.insert((*path).to_owned(), *start..ordered.len());
             stack.pop();
             continue;
         };
@@ -1651,13 +2109,16 @@ fn scan_with_coverage(
             progress.check()?;
         }
         ordered.push(entry);
-        if can_descend(entry)
-            && let Some(child) = opened.get(&entry.path)
-        {
+        if can_descend(entry) {
+            let error = incomplete.get(&entry.path);
             if first_error.is_none() {
-                first_error = incomplete.get(&entry.path);
+                first_error = error;
             }
-            stack.push((&entry.path, child.iter(), ordered.len()));
+            if let Some(child) = opened.get(&entry.path) {
+                stack.push((&entry.path, child.iter(), ordered.len()));
+            } else if error.is_some() {
+                ranges.insert(entry.path.clone(), ordered.len()..ordered.len());
+            }
         }
     }
     #[cfg(test)]
@@ -1682,30 +2143,25 @@ fn scan_with_coverage(
         timing.report("catalogue row cloning");
     }
     progress.check()?;
-    let warning = first_error.map(|error| {
-        format!(
-            "{} 件の範囲を検索できませんでした: {error}",
-            incomplete.len()
-        )
-    });
-    for path in incomplete.keys() {
-        opened.remove(path);
-    }
-    Ok(Snapshot {
-        directories: Arc::new(opened),
-        ranges: Arc::new(ranges),
+    Ok(DirectoryLayout {
         rows: rows.into(),
-        metadata: Arc::default(),
-        metadata_memory: 0,
-        folder_deltas: Arc::default(),
-        delta: Arc::default(),
-        delta_memory: 0,
-        warning,
-        memory: progress.memory.into_inner(),
+        ranges: Arc::new(ranges),
+        warning: first_error.map(|error| {
+            format!(
+                "{} 件の範囲を検索できませんでした: {error}",
+                incomplete.len()
+            )
+        }),
     })
 }
 
-type OpenedDirectory = (PathBuf, Arc<[Entry]>, Option<io::Error>, u64);
+type OpenedDirectory = (
+    PathBuf,
+    Arc<[Entry]>,
+    Option<io::Error>,
+    u64,
+    Option<Arc<[u64]>>,
+);
 
 fn open_directories(
     root: PathBuf,
@@ -1914,24 +2370,53 @@ fn read_dir(
     options: ListingOptions,
     progress: &ScanProgress<'_>,
 ) -> Result<(Vec<Entry>, Option<io::Error>), ScanAbort> {
-    let directory = match super::local_directory::read(path) {
+    read_listing(path, options, progress, false).map(|(entries, error, _)| (entries, error))
+}
+
+type Listing = (Vec<Entry>, Option<io::Error>, Option<Vec<u64>>);
+
+fn read_listing(
+    path: &Path,
+    options: ListingOptions,
+    progress: &ScanProgress<'_>,
+    capture_ids: bool,
+) -> Result<Listing, ScanAbort> {
+    let result = if capture_ids {
+        super::local_directory::read_identified(path)
+    } else {
+        super::local_directory::read(path)
+    };
+    let mut directory = match result {
         Ok(directory) => directory,
-        Err(error) => return Ok((Vec::new(), Some(error))),
+        Err(error) => return Ok((Vec::new(), Some(error), None)),
     };
     let mut entries = Vec::new();
     let mut first_error = None;
-    let mut memory = 0usize;
+    let mut ids = capture_ids.then(Vec::new);
+    let mut memory = if capture_ids {
+        identity_memory(path, 0)
+    } else {
+        0
+    };
     let cache = cache_dir().filter(|cache| listing_can_contain_cache(path, cache));
-    for (index, item) in directory.enumerate() {
+    for (index, item) in std::iter::from_fn(|| directory.next_identified()).enumerate() {
         if index.is_multiple_of(256) {
             progress.check()?;
         }
         match item {
-            Ok(entry)
+            Ok((entry, id))
                 if options.is_visible(&entry)
                     && cache.is_none_or(|cache| !entry.path.starts_with(cache)) =>
             {
                 memory += entry_memory(&entry);
+                if let Some(identities) = &mut ids {
+                    if let Some(id) = id {
+                        identities.push(id);
+                        memory += size_of::<u64>();
+                    } else {
+                        ids = None;
+                    }
+                }
                 entries.push(entry);
                 if entries.len().is_multiple_of(128) {
                     progress.record(memory, 128)?;
@@ -1945,7 +2430,14 @@ fn read_dir(
         }
     }
     progress.record(memory, entries.len() % 128)?;
-    Ok((entries, first_error))
+    if first_error.is_some() {
+        ids = None;
+    }
+    Ok((entries, first_error, ids))
+}
+
+fn identity_memory(path: &Path, count: usize) -> usize {
+    size_of::<(PathBuf, Arc<[u64]>)>() + path.as_os_str().len() + count * size_of::<u64>()
 }
 
 fn listing_can_contain_cache(path: &Path, cache: &Path) -> bool {
@@ -2629,7 +3121,7 @@ mod tests {
                 .map(|entry| Entry::from_dir_entry(&entry.unwrap()).unwrap())
                 .collect::<Vec<_>>();
             entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-            Ok((path, entries.into(), None, 0))
+            Ok((path, entries.into(), None, 0, None))
         })
         .unwrap();
         assert_eq!(folders.iter().map(Vec::len).sum::<usize>(), 4);
@@ -2671,6 +3163,9 @@ mod tests {
         let mut coverage = ScanCoverage {
             scope: &scope,
             verified: HashMap::new(),
+            capture_ids: false,
+            relisted: AtomicUsize::new(0),
+            relist_limit: None,
         };
         let snapshot = scan_with_coverage(
             &scope.key,
@@ -2751,6 +3246,9 @@ mod tests {
             let mut coverage = ScanCoverage {
                 scope: &scope,
                 verified: HashMap::new(),
+                capture_ids: false,
+                relisted: AtomicUsize::new(0),
+                relist_limit: None,
             };
             let snapshot = scan_with_coverage(
                 &scope.key,
@@ -2877,14 +3375,16 @@ mod tests {
                 delta_memory: 0,
                 warning: None,
                 memory: 0,
+                file_identities: None,
+                restored: false,
             });
         });
-        assert!(matches!(result, Some(Read::Ready(_, None, _, _))));
+        assert!(matches!(result, Some(Read::Ready(_, None, _, _, false))));
         assert!(matches!(
             read_scope(&scope, &cancelled, &mut |_| panic!(
                 "warm read reported progress"
             )),
-            Some(Read::Ready(_, None, _, _))
+            Some(Read::Ready(_, None, _, _, false))
         ));
     }
 

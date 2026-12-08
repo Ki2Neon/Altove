@@ -11,14 +11,37 @@ enum Directory {
 }
 
 pub(super) fn read(path: &Path) -> io::Result<LocalDirectory> {
+    open(path, false)
+}
+
+pub(super) fn read_identified(path: &Path) -> io::Result<LocalDirectory> {
+    open(path, true)
+}
+
+#[cfg(windows)]
+pub(super) use windows_directory::file_id;
+
+#[cfg(not(windows))]
+pub(super) fn file_id(_: &Path) -> Option<u64> {
+    None
+}
+
+fn open(path: &Path, with_ids: bool) -> io::Result<LocalDirectory> {
     #[cfg(windows)]
     if !windows_directory::standard_only() {
+        if with_ids
+            && let Ok(directory) = windows_directory::NativeDirectory::open_with_ids(path, true)
+        {
+            return Ok(LocalDirectory(Directory::Native(directory)));
+        }
         match windows_directory::NativeDirectory::open(path) {
             Ok(directory) => return Ok(LocalDirectory(Directory::Native(directory))),
             Err(error) if !windows_directory::can_retry_with_std(&error) => return Err(error),
             Err(_) => {}
         }
     }
+    #[cfg(not(windows))]
+    let _ = with_ids;
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     let reparse = {
@@ -38,12 +61,21 @@ impl Iterator for LocalDirectory {
     type Item = io::Result<Entry>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.next_identified()
+            .map(|result| result.map(|(entry, _)| entry))
+    }
+}
+
+impl LocalDirectory {
+    pub(super) fn next_identified(&mut self) -> Option<io::Result<(Entry, Option<u64>)>> {
         match &mut self.0 {
             #[cfg(windows)]
-            Directory::Native(directory) => directory.next(),
-            Directory::Standard(directory) => directory
-                .next()
-                .map(|entry| entry.and_then(|entry| Entry::from_dir_entry(&entry))),
+            Directory::Native(directory) => directory.next_identified(),
+            Directory::Standard(directory) => directory.next().map(|entry| {
+                entry
+                    .and_then(|entry| Entry::from_dir_entry(&entry))
+                    .map(|entry| (entry, None))
+            }),
         }
     }
 }
@@ -74,8 +106,9 @@ mod windows_directory {
             },
             Storage::FileSystem::{
                 FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY,
-                FILE_READ_ATTRIBUTES, FileAttributeTagInfo, FileFullDirectoryInfo,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
+                FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileAttributeTagInfo,
+                FileFullDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo,
                 GetFileInformationByHandleEx,
             },
         },
@@ -88,6 +121,33 @@ mod windows_directory {
     const HEADER_SIZE: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
     const BUFFER_SIZE: usize = 64 * 1024;
     const NAME_SURROGATE: u32 = 0x2000_0000;
+
+    pub(in crate::search) fn file_id(path: &Path) -> Option<u64> {
+        let (_, flags) = enumeration_options();
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(flags)
+            .open(path)
+            .ok()?;
+        let mut info = FILE_ID_INFO::default();
+        // The no-follow handle identifies the same leaf named by the event.
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        }
+        .ok()?;
+        ntfs_id(&info.FileId.Identifier)
+    }
+
+    fn ntfs_id(identifier: &[u8]) -> Option<u64> {
+        let (low, high) = identifier.split_first_chunk::<8>()?;
+        let id = u64::from_le_bytes(*low);
+        (id != 0 && high == [0; 8]).then_some(id)
+    }
 
     thread_local! {
         static SPARE_BUFFER: RefCell<Option<Box<[u64]>>> = const { RefCell::new(None) };
@@ -177,10 +237,15 @@ mod windows_directory {
         file: Option<File>,
         buffer: BatchBuffer,
         next: Option<usize>,
+        with_ids: bool,
     }
 
     impl NativeDirectory {
         pub(super) fn open(path: &Path) -> io::Result<Self> {
+            Self::open_with_ids(path, false)
+        }
+
+        pub(super) fn open_with_ids(path: &Path, with_ids: bool) -> io::Result<Self> {
             let (buffer_size, flags) = enumeration_options();
             let file = OpenOptions::new()
                 .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
@@ -209,6 +274,7 @@ mod windows_directory {
                 file: Some(file),
                 buffer: BatchBuffer::new(buffer_size),
                 next: None,
+                with_ids,
             };
             // Probe the information class before returning any rows, so a
             // caller can use the standard reader if the filesystem declines it.
@@ -226,7 +292,11 @@ mod windows_directory {
             let result = unsafe {
                 GetFileInformationByHandleEx(
                     HANDLE(file.as_raw_handle()),
-                    FileFullDirectoryInfo,
+                    if self.with_ids {
+                        FileIdExtdDirectoryInfo
+                    } else {
+                        FileFullDirectoryInfo
+                    },
                     buffer.as_mut_ptr().cast(),
                     size_of_val(buffer.as_ref()) as u32,
                 )
@@ -249,10 +319,18 @@ mod windows_directory {
         }
     }
 
+    #[cfg(test)]
     impl Iterator for NativeDirectory {
         type Item = io::Result<Entry>;
 
         fn next(&mut self) -> Option<Self::Item> {
+            self.next_identified()
+                .map(|result| result.map(|(entry, _)| entry))
+        }
+    }
+
+    impl NativeDirectory {
+        pub(super) fn next_identified(&mut self) -> Option<io::Result<(Entry, Option<u64>)>> {
             loop {
                 if self.next.is_none()
                     && let Err(error) = self.fetch()
@@ -260,7 +338,8 @@ mod windows_directory {
                     return Some(Err(error));
                 }
                 let offset = self.next.take()?;
-                let record = match Record::parse(self.buffer.bytes(), offset) {
+                let record = match Record::parse_format(self.buffer.bytes(), offset, self.with_ids)
+                {
                     Ok(record) => record,
                     Err(error) => {
                         self.file = None;
@@ -271,7 +350,8 @@ mod windows_directory {
                 if matches!(record.name, [46] | [46, 46]) {
                     continue;
                 }
-                return Some(record.entry(&self.root));
+                let id = record.id;
+                return Some(record.entry(&self.root).map(|entry| (entry, id)));
             }
         }
     }
@@ -329,10 +409,16 @@ mod windows_directory {
         size: i64,
         creation: i64,
         write: i64,
+        id: Option<u64>,
     }
 
     impl<'a> Record<'a> {
+        #[cfg(test)]
         fn parse(bytes: &'a [u8], offset: usize) -> io::Result<Self> {
+            Self::parse_format(bytes, offset, false)
+        }
+
+        fn parse_format(bytes: &'a [u8], offset: usize, with_ids: bool) -> io::Result<Self> {
             let invalid = || {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -340,22 +426,27 @@ mod windows_directory {
                 )
             };
             let bytes = bytes.get(offset..).ok_or_else(invalid)?;
-            let header = bytes.get(..HEADER_SIZE).ok_or_else(invalid)?;
+            let header_size = if with_ids {
+                offset_of!(FILE_ID_EXTD_DIR_INFO, FileName)
+            } else {
+                HEADER_SIZE
+            };
+            let header = bytes.get(..header_size).ok_or_else(invalid)?;
             let u32_at = |at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
             let i64_at = |at| i64::from_le_bytes(header[at..at + 8].try_into().unwrap());
             let next = u32_at(offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset)) as usize;
             let name_len = u32_at(offset_of!(FILE_FULL_DIR_INFO, FileNameLength)) as usize;
-            let name_end = HEADER_SIZE.checked_add(name_len).ok_or_else(invalid)?;
+            let name_end = header_size.checked_add(name_len).ok_or_else(invalid)?;
             if name_len == 0
                 || !name_len.is_multiple_of(size_of::<u16>())
                 || (next != 0
                     && (!next.is_multiple_of(size_of::<u64>())
                         || next < name_end
-                        || next > bytes.len().saturating_sub(HEADER_SIZE)))
+                        || next > bytes.len().saturating_sub(header_size)))
             {
                 return Err(invalid());
             }
-            let name = bytes.get(HEADER_SIZE..name_end).ok_or_else(invalid)?;
+            let name = bytes.get(header_size..name_end).ok_or_else(invalid)?;
             if name.as_ptr().align_offset(align_of::<u16>()) != 0 {
                 return Err(invalid());
             }
@@ -368,10 +459,20 @@ mod windows_directory {
                 attributes: u32_at(offset_of!(FILE_FULL_DIR_INFO, FileAttributes)),
                 // FileFullDirectoryInformation repurposes EaSize for the
                 // reparse tag when FILE_ATTRIBUTE_REPARSE_POINT is present.
-                tag: u32_at(offset_of!(FILE_FULL_DIR_INFO, EaSize)),
+                tag: if with_ids {
+                    u32_at(offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag))
+                } else {
+                    u32_at(offset_of!(FILE_FULL_DIR_INFO, EaSize))
+                },
                 size: i64_at(offset_of!(FILE_FULL_DIR_INFO, EndOfFile)),
                 creation: i64_at(offset_of!(FILE_FULL_DIR_INFO, CreationTime)),
                 write: i64_at(offset_of!(FILE_FULL_DIR_INFO, LastWriteTime)),
+                id: with_ids
+                    .then(|| {
+                        let offset = offset_of!(FILE_ID_EXTD_DIR_INFO, FileId);
+                        ntfs_id(&header[offset..offset + 16])
+                    })
+                    .flatten(),
             })
         }
 

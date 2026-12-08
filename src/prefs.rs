@@ -486,6 +486,8 @@ pub struct Preferences {
     pub search_index_memory_mib: u32,
     #[serde(deserialize_with = "read_search_index_disk_gib")]
     pub search_index_disk_gib: u32,
+    #[serde(deserialize_with = "read_watch_search_after_exit")]
+    pub watch_search_after_exit: bool,
     pub sidebar: bool,
     pub details: bool,
     pub preview: bool,
@@ -549,6 +551,7 @@ impl Default for Preferences {
             cache_search_content: false,
             search_index_memory_mib: crate::search::DEFAULT_INDEX_MEMORY_MIB,
             search_index_disk_gib: crate::search::DEFAULT_DISK_INDEX_GIB,
+            watch_search_after_exit: false,
             sidebar: true,
             details: false,
             preview: false,
@@ -781,6 +784,12 @@ fn read_search_index_disk_gib<'de, D: serde::Deserializer<'de>>(
         }))
 }
 
+fn read_watch_search_after_exit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool() == Some(true))
+}
+
 fn read(path: &Path) -> Preferences {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -958,6 +967,32 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
             assert_eq!(restored.search_index_disk_gib, gib);
         }
+    }
+
+    #[test]
+    fn resident_search_watch_requires_explicit_opt_in_and_survives_restart() {
+        for (json, gib) in [
+            ("{}", crate::search::DEFAULT_DISK_INDEX_GIB),
+            (
+                r#"{"watch_search_after_exit":false}"#,
+                crate::search::DEFAULT_DISK_INDEX_GIB,
+            ),
+            (
+                r#"{"watch_search_after_exit":"true","search_index_disk_gib":8}"#,
+                8,
+            ),
+        ] {
+            let prefs: Preferences = serde_json::from_str(json).unwrap();
+            assert!(!prefs.watch_search_after_exit, "{json}");
+            assert_eq!(prefs.search_index_disk_gib, gib, "{json}");
+        }
+        let opted_in: Preferences =
+            serde_json::from_str(r#"{"watch_search_after_exit":true,"search_index_disk_gib":0}"#)
+                .unwrap();
+        let restored: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&opted_in).unwrap()).unwrap();
+        assert!(restored.watch_search_after_exit);
+        assert_eq!(restored.search_index_disk_gib, 0);
     }
 
     #[test]

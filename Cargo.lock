@@ -76,6 +76,7 @@ name = "altove"
 version = "1.0.10"
 dependencies = [
  "calamine",
+ "crc32fast",
  "embed-resource",
  "encoding_rs",
  "flume",

@@ -58,7 +58,16 @@
                   Execute="deferred"
                   Impersonate="yes"
                   Return="check" />
+    <CustomAction Id="StopSearchCacheWatch"
+                  FileRef="AltoveExe"
+                  ExeCommand="--stop-search-cache-watch"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
     <InstallExecuteSequence>
+      <Custom Action="StopSearchCacheWatch"
+              Before="RemoveFiles"
+              Condition='Installed AND (REMOVE~="ALL" OR REINSTALL)' />
       <Custom Action="RestoreExplorerIntegration"
               Before="RemoveRegistryValues"
               Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND ALTOVE_EXPLORER_INTEGRATION_JOURNAL' />

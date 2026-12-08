@@ -21,6 +21,9 @@ use gpui::{App, Application};
 
 fn main() {
     let mut arguments = std::env::args_os().skip(1).peekable();
+    if search::run_resident_watch(&mut arguments) {
+        return;
+    }
     if search::run_extract_worker(&mut arguments) {
         return;
     }
@@ -76,4 +79,5 @@ fn main() {
                 }
             }
         });
+    search::close_disk_index();
 }

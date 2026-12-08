@@ -209,7 +209,7 @@ fn render_candidate_batch(job: Job) {
     batch.finish();
 }
 
-fn verify(
+pub(super) fn verify(
     root: &Path,
     relative: &Path,
     options: ListingOptions,

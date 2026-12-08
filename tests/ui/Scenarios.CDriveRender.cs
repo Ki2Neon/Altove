@@ -4,6 +4,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -18,19 +19,26 @@ public static partial class Scenarios
 
     private sealed record FrameMarker(double ScheduledMs, double ObservedMs, int Count);
 
+    private sealed record RestartRenderFixture(
+        string ExactPattern, string PartialPattern, int PartialRows, bool KeepWatcher, bool ExpireWatcher);
+
     private static void CDriveSearchRender(string executable, string artifacts, string? profile, int diskIndexGiB)
     {
         const int memoryMiB = 32_768;
+        string? fixturePath = Environment.GetEnvironmentVariable("ALTOVE_SEARCH_RESTART_RENDER_FIXTURE");
+        var fixture = fixturePath == null ? null
+            : JsonSerializer.Deserialize<RestartRenderFixture>(File.ReadAllText(fixturePath))
+                ?? throw new InvalidOperationException("The restart render workload is missing.");
+        if (fixture != null && (fixture.PartialRows is < 1 or > 10 || fixture.ExpireWatcher && !fixture.KeepWatcher))
+            throw new InvalidOperationException("Invalid restart render workload.");
+        string watchSetting = fixture?.KeepWatcher == true ? "true" : "false";
         string settings = DraculaSettings[..^1]
-            + $",\"search_index_memory_mib\":{memoryMiB},\"search_index_disk_gib\":{diskIndexGiB}}}";
+            + $",\"search_index_memory_mib\":{memoryMiB},\"search_index_disk_gib\":{diskIndexGiB},\"watch_search_after_exit\":{watchSetting}}}";
         using var desktop = new PrivateDesktop(executable, @"C:\", artifacts, settings,
             isolatedProfile: string.IsNullOrEmpty(profile) ? null : profile, searchBenchmark: true);
-        IntPtr window = desktop.WaitForWindow();
-        WaitForWatchedListing(desktop);
-        var client = desktop.Client(window);
-        var scale = new Scale(client.Dpi);
-        if (client.Height < scale.Pixels(540))
-            throw new InvalidOperationException("The C: search benchmark needs room to render all ten result rows.");
+        IntPtr window = IntPtr.Zero;
+        WindowClient client = default;
+        Scale scale = default;
 
         int ButtonCenter(int right) => client.Width - scale.Pixels(right);
         bool Enabled(VisualFrame frame, int right)
@@ -39,11 +47,20 @@ public static partial class Scenarios
                 scale.Pixels(20), scale.Pixels(16));
             return area.Count(frame, DraculaSelected, 8) > area.Area / 2;
         }
-        desktop.Click(window, ButtonCenter(56), scale.Pixels(70)); // Regex
-        desktop.Click(window, ButtonCenter(19), scale.Pixels(70)); // Nested search
-        WaitForState(() => CaptureSearchWindow(window) is { } frame && Enabled(frame, 56) && Enabled(frame, 19),
-            "The private desktop did not enable regex and nested C: search.");
-        desktop.MovePointer(window, client.Width / 2, client.Height / 2);
+        void PrepareWindow()
+        {
+            window = desktop.WaitForWindow();
+            WaitForWatchedListing(desktop);
+            client = desktop.Client(window);
+            scale = new Scale(client.Dpi);
+            if (client.Height < scale.Pixels(540))
+                throw new InvalidOperationException("The C: search benchmark needs room to render all result rows.");
+            desktop.Click(window, ButtonCenter(56), scale.Pixels(70)); // Regex
+            desktop.Click(window, ButtonCenter(19), scale.Pixels(70)); // Nested search
+            WaitForState(() => CaptureSearchWindow(window) is { } frame && Enabled(frame, 56) && Enabled(frame, 19),
+                "The private desktop did not enable regex and nested C: search.");
+            desktop.MovePointer(window, client.Width / 2, client.Height / 2);
+        }
 
         bool RowText(VisualFrame frame, int row)
         {
@@ -52,13 +69,13 @@ public static partial class Scenarios
             return label.Count(frame, DraculaInk, 32) >= scale.Pixels(10);
         }
 
-        bool HasRows(VisualFrame frame, int count)
+        bool HasAtLeastRows(VisualFrame frame, int count)
         {
             for (int row = 0; row < count; row++)
             {
                 if (!RowText(frame, row)) return false;
             }
-            return !RowText(frame, count);
+            return true;
         }
 
         bool Loading(VisualFrame frame)
@@ -99,8 +116,11 @@ public static partial class Scenarios
                     && CaptureSearchWindow(window) is { } frame)
                 {
                     double painted = Stopwatch.GetElapsedTime(committed).TotalMilliseconds;
-                    if (first is { } preview && HasRows(frame, preview.Count)) firstPaint ??= painted;
-                    if (final is { } complete && HasRows(frame, expected) && !Loading(frame))
+                    bool boundedFrame = !RowText(frame, expected);
+                    // Another preview may grow the result between the first frame marker and capture.
+                    if (first is { } preview && boundedFrame && HasAtLeastRows(frame, preview.Count))
+                        firstPaint ??= painted;
+                    if (final is { } complete && boundedFrame && HasAtLeastRows(frame, expected) && !Loading(frame))
                     {
                         double fullInput = Stopwatch.GetElapsedTime(typing, committed).TotalMilliseconds + painted;
                         frame.Save(Path.Combine(artifacts, $"{phase}-all-results.png"));
@@ -124,11 +144,59 @@ public static partial class Scenarios
             throw new TimeoutException($"C: {phase} search did not render {expected} confirmed rows ({lastMarkers}).");
         }
 
-        object cold = Measure("first-query", @"(?:^taskmgr\.exe$)", 10);
-        object warm = Measure("second-query", @"(?:^fsutil\.exe$)", 9);
-        RequireCleanExit(desktop, 12000);
+        PrepareWindow();
+        object cold;
+        object warm;
+        object? primer = null;
+        int[] workers = Array.Empty<int>();
+        double? primeCloseMs = null;
+        double? partialCloseMs = null;
+        long residentBytes = 0;
+        int closeTimeout = fixture?.KeepWatcher == true ? 40000 : 12000;
+        if (fixture is null)
+        {
+            cold = Measure("first-query", @"(?:^taskmgr\.exe$)", 10);
+            warm = Measure("second-query", @"(?:^fsutil\.exe$)", 9);
+        }
+        else
+        {
+            primer = Measure("prime", fixture.PartialPattern, fixture.PartialRows);
+            long closing = Stopwatch.GetTimestamp();
+            RequireCleanExit(desktop, closeTimeout);
+            primeCloseMs = Stopwatch.GetElapsedTime(closing).TotalMilliseconds;
+            File.Copy(desktop.StandardErrorPath, Path.Combine(artifacts, "prime-stderr.log"));
+            (workers, residentBytes) = desktop.BackgroundHelpers();
+            if (fixture.KeepWatcher && workers.Length == 0)
+                throw new InvalidOperationException("The opt-in watcher did not survive closure of the first Altove process.");
+            if (fixture.ExpireWatcher)
+                desktop.StopBackgroundHelpers();
+
+            desktop.RestartAfterExit(@"C:\");
+            PrepareWindow();
+            cold = Measure("first-query", fixture.PartialPattern, fixture.PartialRows);
+            closing = Stopwatch.GetTimestamp();
+            RequireCleanExit(desktop, closeTimeout);
+            partialCloseMs = Stopwatch.GetElapsedTime(closing).TotalMilliseconds;
+            File.Copy(desktop.StandardErrorPath, Path.Combine(artifacts, "partial-stderr.log"));
+            if (fixture.KeepWatcher && !fixture.ExpireWatcher
+                && !workers.Intersect(desktop.BackgroundHelpers().Pids).Any())
+                throw new InvalidOperationException("The watcher was replaced during the measured restart.");
+
+            if (fixture.ExpireWatcher)
+                desktop.StopBackgroundHelpers();
+            desktop.RestartAfterExit(@"C:\");
+            PrepareWindow();
+            warm = Measure("second-query", fixture.ExactPattern, 1);
+        }
+        long finalClosing = Stopwatch.GetTimestamp();
+        RequireCleanExit(desktop, closeTimeout);
+        double finalCloseMs = Stopwatch.GetElapsedTime(finalClosing).TotalMilliseconds;
+        if (fixture is { KeepWatcher: true, ExpireWatcher: false }
+            && !workers.Intersect(desktop.BackgroundHelpers().Pids).Any())
+            throw new InvalidOperationException("The watcher did not survive the measured exact-search restart.");
         File.Copy(desktop.StandardErrorPath, Path.Combine(artifacts, "stderr.log"));
         using var binary = File.OpenRead(Path.Combine(artifacts, "altove.exe"));
+        string cacheDirectory = Path.Combine(Path.GetDirectoryName(desktop.PreferencesPath)!, "search-cache");
         File.WriteAllText(Path.Combine(artifacts, "search-render-timing.json"), JsonSerializer.Serialize(new
         {
             scope = @"C:\",
@@ -136,6 +204,15 @@ public static partial class Scenarios
             seeded_profile = !string.IsNullOrEmpty(profile),
             search_index_memory_mib = memoryMiB,
             search_index_disk_gib = diskIndexGiB,
+            restart = fixture != null,
+            watch_requested = fixture?.KeepWatcher,
+            watch_expired = fixture?.ExpireWatcher,
+            watch_pids = workers,
+            watch_working_set_bytes = residentBytes,
+            name_index_bytes = Directory.Exists(cacheDirectory)
+                ? new DirectoryInfo(cacheDirectory).EnumerateFiles("names-v*.redb").Sum(file => file.Length) : 0,
+            close_ms = new { prime = primeCloseMs, partial = partialCloseMs, final = finalCloseMs },
+            prime_query = primer,
             first_query = cold,
             second_query = warm,
         }, new JsonSerializerOptions { WriteIndented = true }));

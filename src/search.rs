@@ -32,23 +32,37 @@ mod benchmark;
 mod catalogue;
 mod content;
 mod disk_index;
+mod journal;
 mod local_directory;
 mod merged_rows;
 mod name_index;
 mod path_query;
 mod preview_index;
+mod resident_watch;
 
 pub use content::Preview;
 pub(crate) use content::run_extract_worker;
+pub(crate) use resident_watch::run_worker as run_resident_watch;
 
 pub(crate) const DEFAULT_INDEX_MEMORY_MIB: u32 = 180;
 pub(crate) const INDEX_MEMORY_PRESETS_MIB: &[u32] =
     &[180, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768];
 pub(crate) const DEFAULT_DISK_INDEX_GIB: u32 = 4;
 pub(crate) const MAX_DISK_INDEX_GIB: u32 = 32;
+static RESIDENT_WATCH_PREFERENCE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_disk_index_gib(gib: u32) {
     disk_index::set_budget_mib(gib.min(MAX_DISK_INDEX_GIB) * 1_024);
+    resident_watch::set_enabled(gib > 0 && RESIDENT_WATCH_PREFERENCE.load(Ordering::Acquire));
+}
+
+pub(crate) fn set_resident_watch(enabled: bool) {
+    RESIDENT_WATCH_PREFERENCE.store(enabled, Ordering::Release);
+    resident_watch::set_enabled(enabled && disk_index::enabled());
+}
+
+pub(crate) fn close_disk_index() {
+    disk_index::close();
 }
 
 pub(crate) fn clear_disk_index() -> Result<(), String> {
@@ -714,21 +728,29 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
             warning: None,
             metadata: None,
             delta: None,
+            restored: false,
         }),
         Source::Tree { root, options } if !remote => {
             match catalogue::read(root, *options, &request.cancelled, &mut |_| {})? {
-                catalogue::Read::Ready(entries, warning, metadata, delta) => Some(CachedRows {
-                    entries,
-                    warning,
-                    metadata: (!metadata.is_empty()).then_some(metadata),
-                    delta: (!delta.added.is_empty() || !delta.removed.is_empty()).then_some(delta),
-                }),
-                catalogue::Read::Direct => None,
+                catalogue::Read::Ready(entries, warning, metadata, delta, restored)
+                    if !restored || matches!(&prepared, Prepared::Name(_)) =>
+                {
+                    Some(CachedRows {
+                        entries,
+                        warning,
+                        metadata: (!metadata.is_empty()).then_some(metadata),
+                        delta: (!delta.added.is_empty() || !delta.removed.is_empty())
+                            .then_some(delta),
+                        restored,
+                    })
+                }
+                _ => None,
             }
         }
         Source::Tree { .. } => None,
     };
-    let result = match (prepared, input) {
+    let restored = input.as_ref().is_some_and(|cached| cached.restored);
+    let mut result = match (prepared, input) {
         (prepared, Some(cached)) => {
             search_cached(request, prepared, &query, cached, remote, report)?
         }
@@ -738,6 +760,32 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
             search.tree(report)?
         }
     };
+    if restored && let Source::Tree { root, options } = &request.source {
+        let stop = || request.cancelled.load(Ordering::Relaxed);
+        let verified = result.entries.iter_mut().all(|entry| {
+            let Some(current) = entry
+                .path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|path| preview_index::verify(root, path, *options, &stop))
+            else {
+                return false;
+            };
+            if entry.path != current.path
+                || entry.kind != current.kind
+                || entry.metadata.attributes != current.metadata.attributes
+            {
+                return false;
+            }
+            *entry = current;
+            true
+        });
+        if !verified {
+            catalogue::invalidate(root);
+            let plan = MatchPlan::new(&query, request.options).ok()?;
+            result = rank_tree(request, &plan, None, true, report)?;
+        }
+    }
     (!request.cancelled.load(Ordering::Relaxed)).then_some(result)
 }
 
@@ -746,6 +794,7 @@ struct CachedRows {
     warning: Option<String>,
     metadata: Option<Arc<HashMap<PathBuf, EntryMetadata>>>,
     delta: Option<Arc<catalogue::RowDelta>>,
+    restored: bool,
 }
 
 fn search_cached(
@@ -768,8 +817,10 @@ fn search_cached(
     };
     let batch = &mut *report.batch;
     let mut distribute = |mut outcome| {
-        refresh(&mut outcome);
-        batch(outcome);
+        if !cached.restored {
+            refresh(&mut outcome);
+            batch(outcome);
+        }
     };
     let mut report = Reporter {
         progress: report.progress,
@@ -2311,6 +2362,7 @@ mod tests {
                 warning: None,
                 metadata: Some(Arc::new(HashMap::from([(path, metadata)]))),
                 delta: None,
+                restored: false,
             },
             false,
             &mut Reporter {
