@@ -14,7 +14,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Directories, Entry, EntryKind, EntryMetadata, ScanProgress, Snapshot, can_descend, entry_memory,
+    Directories, DirectoryListing, Entry, EntryKind, EntryMetadata, RowRef, ScanProgress, Snapshot,
+    entry_memory, row_can_descend,
 };
 use crate::search::{disk_index, journal, local_directory::ChildPaths, resident_watch};
 
@@ -123,29 +124,30 @@ fn records<'a>(
             output.extend_from_slice(&0_i32.to_le_bytes());
             output.extend_from_slice(&(start as u32).to_le_bytes());
             output.extend_from_slice(&((end - start) as u16).to_le_bytes());
-            for (row, id) in rows[start..end].iter().zip(&file_ids[start..end]) {
+            let page = || rows.iter().skip(start).take(end - start);
+            for (row, id) in page().zip(&file_ids[start..end]) {
                 output.extend_from_slice(&id.to_le_bytes());
-                output.extend_from_slice(&row.metadata.attributes.to_le_bytes());
-                let mut flags = match row.kind {
+                output.extend_from_slice(&row.attributes().to_le_bytes());
+                let mut flags = match row.kind() {
                     EntryKind::Directory => 0,
                     EntryKind::File => 1,
                     EntryKind::Other => 2,
                 };
                 let flags_offset = output.len();
                 output.push(0);
-                if let Some(size) = row.metadata.size {
+                if let Some(size) = row.metadata().size {
                     flags |= HAS_SIZE;
                     output.extend_from_slice(&size.to_le_bytes());
                 }
-                flags |= time(&mut output, row.metadata.created) << CREATED_SHIFT;
-                flags |= time(&mut output, row.metadata.modified) << MODIFIED_SHIFT;
+                flags |= time(&mut output, row.metadata().created) << CREATED_SHIFT;
+                flags |= time(&mut output, row.metadata().modified) << MODIFIED_SHIFT;
                 output[flags_offset] = flags;
-                string(&mut output, &row.name);
+                string(&mut output, row.name());
             }
             if start == 0 {
                 write_range(&mut output, range);
             }
-            write_runs(&mut output, &rows[start..end], &mut position, ranges);
+            write_runs(&mut output, page(), &mut position, ranges);
             if end == rows.len() {
                 debug_assert_eq!(position, range.end);
             }
@@ -173,9 +175,9 @@ fn write_range(output: &mut Vec<u8>, range: &Range<usize>) {
     output.extend_from_slice(&(range.end as u32).to_le_bytes());
 }
 
-fn write_runs(
+fn write_runs<'a>(
     output: &mut Vec<u8>,
-    rows: &[Entry],
+    rows: impl Iterator<Item = RowRef<'a>>,
     position: &mut usize,
     ranges: &HashMap<PathBuf, Range<usize>>,
 ) {
@@ -187,8 +189,8 @@ fn write_runs(
     for row in rows {
         len += 1;
         *position += 1;
-        if can_descend(row) {
-            let children = &ranges[&row.path];
+        if row_can_descend(row) {
+            let children = &ranges[row.directory_path().expect("directory row path")];
             debug_assert_eq!(children.start, *position);
             if children.end != *position {
                 output.extend_from_slice(&(first as u32).to_le_bytes());
@@ -495,7 +497,10 @@ fn parse_page<const COMPACT: bool, const LAYOUT: bool>(
         return None;
     }
     if start == 0 {
-        memory += super::directory_range_memory(&path) + path.as_os_str().len();
+        memory += super::directory_range_memory(&path)
+            + path.as_os_str().len()
+            + size_of::<DirectoryListing>()
+            + size_of::<usize>() * 4;
     }
     progress.record(memory, count).ok()?;
     // Continuations always start on a full page boundary. Short ordinary
@@ -801,7 +806,10 @@ struct RestoredFolder {
 }
 
 enum FolderData {
-    Listed { rows: Arc<[Entry]>, ids: Arc<[u64]> },
+    Listed {
+        rows: Arc<DirectoryListing>,
+        ids: Arc<[u64]>,
+    },
     Denied(i32),
 }
 
@@ -853,12 +861,12 @@ fn read_folder(
             ids.extend(page.ids.into_vec()?);
         }
         FolderData::Listed {
-            rows: rows.into(),
+            rows: DirectoryListing::dense(rows.into()),
             ids: ids.into(),
         }
     } else {
         FolderData::Listed {
-            rows: rows.into_arc(),
+            rows: DirectoryListing::dense(rows.into_arc()),
             ids: ids.into_arc(),
         }
     };
@@ -900,12 +908,12 @@ mod tests {
             let name = format!("child-{row:04}");
             let path = root.join(&name);
             entries.push(Entry::new(path.clone(), name.into(), EntryKind::Directory));
-            directories.insert(path.clone(), Arc::from([]));
+            directories.insert(path.clone(), DirectoryListing::dense(Arc::from([])));
             files.insert(path.clone(), Arc::from([]));
             ranges.insert(path, row + 1..row + 1);
         }
         let entries: Arc<[Entry]> = entries.into();
-        directories.insert(root.to_path_buf(), entries.clone());
+        directories.insert(root.to_path_buf(), DirectoryListing::dense(entries.clone()));
         files.insert(
             root.to_path_buf(),
             (1..=count as u64).collect::<Vec<_>>().into(),
@@ -970,7 +978,7 @@ mod tests {
                 },
             })
             .collect();
-        let listing = HashMap::from([(root.to_owned(), rows.clone())]);
+        let listing = HashMap::from([(root.to_owned(), DirectoryListing::dense(rows.clone()))]);
         let file_identities = FileIdentities {
             files: HashMap::from([(root.to_owned(), Arc::from([42, 42]))]),
             denied: HashMap::new(),
@@ -1034,11 +1042,12 @@ mod tests {
         };
         let restored = parse_page::<false, false>(root, &bytes, 1, &progress).unwrap();
         assert_eq!(&*restored.ids, &[42]);
-        assert_eq!(restored.rows[0].path, root.join(name));
-        assert_eq!(restored.rows[0].metadata.size, Some(123));
-        assert_eq!(restored.rows[0].metadata.created, None);
+        let row = restored.rows.get(0).unwrap();
+        assert_eq!(row.path, root.join(name));
+        assert_eq!(row.metadata.size, Some(123));
+        assert_eq!(row.metadata.created, None);
         assert_eq!(
-            restored.rows[0].metadata.modified,
+            row.metadata.modified,
             UNIX_EPOCH.checked_sub(Duration::new(1, 100))
         );
     }
@@ -1096,7 +1105,8 @@ mod tests {
                 Entry::new(root.join(&name), name.into(), EntryKind::File)
             })
             .collect();
-        let directories = HashMap::from([(root.to_owned(), listing.clone())]);
+        let directories =
+            HashMap::from([(root.to_owned(), DirectoryListing::dense(listing.clone()))]);
         let ids: Arc<[u64]> = (1..=total as u64).collect();
         let file_identities = FileIdentities {
             files: HashMap::from([(root.to_owned(), ids.clone())]),
@@ -1129,12 +1139,16 @@ mod tests {
             .collect();
         let restored = assemble(root, &stamp, pages, decoding).unwrap();
         assert!(!restored.can_save_listings());
-        assert_eq!(restored.directories[root], listing);
+        assert!(restored.directories[root].iter().eq(listing.iter()));
         assert_eq!(*restored.ranges, ranges);
         assert!(restored.rows.iter().eq(listing.iter()));
         assert!(std::ptr::eq(
-            &restored.rows[PAGE_ROWS],
-            &restored.directories[root][PAGE_ROWS]
+            restored.rows.get(PAGE_ROWS).unwrap().as_entry().unwrap(),
+            restored.directories[root]
+                .get(PAGE_ROWS)
+                .unwrap()
+                .as_entry()
+                .unwrap()
         ));
         assert_eq!(restored.file_identities.unwrap().files[root], ids);
     }
@@ -1147,19 +1161,19 @@ mod tests {
         let directories = HashMap::from([
             (
                 root.to_owned(),
-                Arc::<[Entry]>::from([
+                DirectoryListing::dense(Arc::from([
                     Entry::new(child.clone(), "child".into(), EntryKind::Directory),
                     Entry::new(denied.clone(), "denied".into(), EntryKind::Directory),
                     Entry::new(root.join("last"), "last".into(), EntryKind::File),
-                ]),
+                ])),
             ),
             (
                 child.clone(),
-                Arc::from([Entry::new(
+                DirectoryListing::dense(Arc::from([Entry::new(
                     child.join("nested"),
                     "nested".into(),
                     EntryKind::File,
-                )]),
+                )])),
             ),
         ]);
         #[cfg(windows)]
@@ -1200,7 +1214,7 @@ mod tests {
             restored
                 .rows
                 .iter()
-                .map(|row| row.name.to_str().unwrap())
+                .map(|row| row.name().to_str().unwrap())
                 .eq(["child", "nested", "denied", "last"])
         );
     }

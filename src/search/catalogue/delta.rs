@@ -6,21 +6,21 @@ use std::{
 };
 
 use super::{
-    AddedRow, Key, MAX_DIRECTORY_EVENT_FOLDERS, RowDelta, ScanAbort, ScanProgress, Snapshot,
-    can_descend, read_dir,
+    AddedRow, DirectoryListing, Key, MAX_DIRECTORY_EVENT_FOLDERS, RowDelta, RowRef, ScanAbort,
+    ScanProgress, Snapshot, can_descend, read_dir, traversable_path,
 };
-use crate::browser::{Entry, EntryMetadata};
+use crate::browser::{Entry, EntryMetadata, REPARSE_POINT};
 
 pub(super) const MAX_DELTA_ROWS: usize = 8_192;
 
-pub(super) fn same_key(first: &Entry, second: &Entry) -> bool {
-    first.path == second.path
-        && first.name == second.name
-        && first.kind == second.kind
-        && first.metadata.attributes == second.metadata.attributes
+pub(super) fn same_key(first: RowRef<'_>, second: &Entry) -> bool {
+    first.kind() == second.kind
+        && first.attributes() == second.metadata.attributes
+        && first.name() == second.name
+        && first.matches_path(&second.path)
 }
 
-type FixedMetadata<'a> = Vec<(&'a Entry, EntryMetadata)>;
+type FixedMetadata<'a> = Vec<(RowRef<'a>, EntryMetadata)>;
 
 pub(super) enum FolderDeltaError {
     Capacity,
@@ -30,7 +30,7 @@ pub(super) enum FolderDeltaError {
 
 pub(super) fn folder_delta<'a>(
     snapshot: &Snapshot,
-    base: &'a [Entry],
+    base: &'a DirectoryListing,
     current: Vec<Entry>,
     parent: &Path,
     root: &Path,
@@ -45,11 +45,11 @@ pub(super) fn folder_delta<'a>(
     let mut row = range.start;
     let mut fixed = VecDeque::new();
     let mut delta = RowDelta::default();
-    for entry in base {
-        if can_descend(entry) {
+    for entry in base.iter() {
+        if let Some(path) = traversable_path(entry) {
             let children = snapshot
                 .ranges
-                .get(&entry.path)
+                .get(path)
                 .ok_or(FolderDeltaError::BaseRange)?;
             if children.start != row + 1 {
                 return Err(FolderDeltaError::BaseRange);
@@ -131,14 +131,17 @@ pub(super) fn replace_subtree(
     };
     let mut old_folders = 1;
     for (offset, entry) in old.enumerate() {
-        if entry.path.as_path() == parent || !entry.path.starts_with(parent) {
+        let path = entry.path();
+        if path.as_ref() == parent || !path.starts_with(parent) {
             return Ok(SubtreeReplacement::Declined);
         }
-        if can_descend(entry) {
+        if entry.kind() == crate::browser::EntryKind::Directory
+            && entry.attributes() & REPARSE_POINT == 0
+        {
             old_folders += 1;
             if old_folders > MAX_DIRECTORY_EVENT_FOLDERS
-                || !snapshot.directories.contains_key(&entry.path)
-                || snapshot.ranges.get(&entry.path).is_none_or(|child| {
+                || !snapshot.directories.contains_key(path.as_ref())
+                || snapshot.ranges.get(path.as_ref()).is_none_or(|child| {
                     child.start != range.start + offset + 1
                         || child.end < child.start
                         || child.end > range.end
@@ -324,8 +327,8 @@ mod tests {
         let live = scan();
         assert!(
             merged_rows(snapshot.rows.iter(), &delta)
-                .map(|entry| &entry.path)
-                .eq(live.rows.iter().map(|entry| &entry.path))
+                .map(|entry| entry.path())
+                .eq(live.rows.iter().map(|entry| entry.path()))
         );
 
         fs::rename(parent.join("renamed"), parent.join("moved-again")).unwrap();

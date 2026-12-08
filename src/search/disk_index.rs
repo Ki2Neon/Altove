@@ -20,7 +20,7 @@ use redb::{
 };
 use roaring::RoaringBitmap;
 
-use super::{Target, catalogue, name_index};
+use super::{Target, catalogue, name_index, rows::RowRef};
 use crate::browser::{Entry, ListingOptions};
 
 const DEFAULT_MIB: u32 = 4_096;
@@ -617,9 +617,17 @@ impl Build {
     }
 
     pub(super) fn push(&mut self, entries: &[Entry]) -> Result<()> {
+        self.push_rows(entries.iter().map(RowRef::from))
+    }
+
+    pub(super) fn push_rows<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = RowRef<'a>>,
+    ) -> Result<()> {
         self.check()?;
         for entry in entries {
-            let Ok(path) = entry.path.strip_prefix(&self.root) else {
+            let full_path = entry.path();
+            let Ok(path) = full_path.strip_prefix(&self.root) else {
                 continue;
             };
             if !relative(path) {

@@ -22,7 +22,7 @@ use roaring::RoaringBitmap;
 use std::os::windows::fs::MetadataExt;
 
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions, RequestKey};
-use rows::{RowView, Rows};
+use rows::{RowRef, RowView, Rows};
 
 #[cfg(all(test, windows))]
 mod benchmark;
@@ -353,9 +353,10 @@ impl Filter {
         });
     }
 
-    fn matches(&self, entry: &Entry) -> bool {
-        self.kind.is_none_or(|kind| kind == entry.kind)
-            && entry.metadata.attributes & self.required_attributes == self.required_attributes
+    fn matches<'a>(&self, entry: impl Into<RowRef<'a>>) -> bool {
+        let entry = entry.into();
+        self.kind.is_none_or(|kind| kind == entry.kind())
+            && entry.attributes() & self.required_attributes == self.required_attributes
             && self
                 .extension
                 .as_ref()
@@ -967,11 +968,12 @@ impl LiveSearchPreview {
         }
     }
 
-    fn observe(&self, entries: &[Entry]) -> bool {
+    fn observe<'a>(&self, entries: impl Iterator<Item = RowRef<'a>>) -> bool {
         if self.found.load(Ordering::Relaxed) || self.cancelled.load(Ordering::Relaxed) {
             return true;
         }
         let mut matcher = self.plan.matcher();
+        let mut path_buffer = String::new();
         for entry in entries {
             if self.found.load(Ordering::Relaxed) || self.cancelled.load(Ordering::Relaxed) {
                 return true;
@@ -979,13 +981,13 @@ impl LiveSearchPreview {
             if self.filter.matches(entry)
                 && matcher
                     .score_inner(
-                        &entry_text(entry, self.target, Some(&self.root)),
-                        entry.kind == EntryKind::File,
+                        &row_text(entry, self.target, Some(&self.root), &mut path_buffer),
+                        entry.kind() == EntryKind::File,
                     )
                     .is_some()
             {
                 if !self.found.swap(true, Ordering::AcqRel) {
-                    *self.first.lock().unwrap() = Some(entry.clone());
+                    *self.first.lock().unwrap() = Some(entry.to_entry());
                 }
                 return true;
             }
@@ -1072,16 +1074,60 @@ enum Prepared {
 
 fn entry_text<'a>(entry: &'a Entry, target: Target, root: Option<&Path>) -> Cow<'a, str> {
     if target == Target::Path {
-        let path = root
-            .and_then(|root| entry.path.strip_prefix(root).ok())
-            .unwrap_or(&entry.path)
-            .to_string_lossy();
-        if cfg!(windows) && path.contains('/') {
-            return Cow::Owned(path.replace('/', "\\"));
-        }
-        return path;
+        return path_text(&entry.path, root);
     }
     entry.name.to_string_lossy()
+}
+
+fn path_text<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, str> {
+    let path = root
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path)
+        .to_string_lossy();
+    if cfg!(windows) && path.contains('/') {
+        Cow::Owned(path.replace('/', "\\"))
+    } else {
+        path
+    }
+}
+
+fn row_text<'a>(
+    entry: RowRef<'a>,
+    target: Target,
+    root: Option<&Path>,
+    buffer: &'a mut String,
+) -> Cow<'a, str> {
+    if target != Target::Path {
+        return entry.name().to_string_lossy();
+    }
+    if let Some(parent) = entry.compact_parent().filter(|parent| parent.is_absolute())
+        && let Some(relative) = root.map_or(Some(parent), |root| parent.strip_prefix(root).ok())
+    {
+        if relative.as_os_str().is_empty() {
+            return entry.name().to_string_lossy();
+        }
+        let parent = relative.to_string_lossy();
+        buffer.clear();
+        if cfg!(windows) && parent.contains('/') {
+            let mut components = parent.split('/');
+            buffer.push_str(components.next().unwrap_or_default());
+            for component in components {
+                buffer.push('\\');
+                buffer.push_str(component);
+            }
+        } else {
+            buffer.push_str(&parent);
+        }
+        if !buffer.ends_with(std::path::MAIN_SEPARATOR) {
+            buffer.push(std::path::MAIN_SEPARATOR);
+        }
+        buffer.push_str(&entry.name().to_string_lossy());
+        return Cow::Borrowed(buffer);
+    }
+    match entry.path() {
+        Cow::Borrowed(path) => path_text(path, root),
+        Cow::Owned(path) => Cow::Owned(path_text(&path, root).into_owned()),
+    }
 }
 
 fn scan_tree(
@@ -1472,30 +1518,35 @@ impl NameSearch<'_> {
             entries: top
                 .ordered()
                 .into_iter()
-                .map(|&index| self.entry(index).clone())
+                .map(|&index| self.entry(index).to_entry())
                 .collect(),
             ..Outcome::default()
         }
     }
 
-    fn entry(&self, index: usize) -> &Entry {
+    fn entry(&self, index: usize) -> RowRef<'_> {
         if let Some(entry) = self.entries.get(index) {
             entry
         } else {
-            &self.delta.expect("added row requires a delta").added[index - self.entries.len()].entry
+            RowRef::from(
+                &self.delta.expect("added row requires a delta").added[index - self.entries.len()]
+                    .entry,
+            )
         }
     }
 
     fn finish(&self, mut top: Top<usize>) -> Option<Outcome> {
         if let Some(delta) = self.delta {
             let mut mode = self.plan.matcher();
+            let mut path_buffer = String::new();
             for (offset, added) in delta.added.iter().enumerate() {
                 if self.request.cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
                 if let Some(rank) = self.rank_entry(
                     &mut mode,
-                    &added.entry,
+                    &mut path_buffer,
+                    RowRef::from(&added.entry),
                     RowOrder {
                         anchor: added.anchor,
                         depth: Reverse(added.depth),
@@ -1522,11 +1573,12 @@ impl NameSearch<'_> {
         });
         let Some(pool) = pool else {
             let mut mode = self.plan.matcher();
+            let mut path_buffer = String::new();
             for row in rows {
                 if self.request.cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
-                self.score(&mut mode, top, row);
+                self.score(&mut mode, &mut path_buffer, top, row);
                 if let Some(report) = report.as_deref_mut() {
                     (report.progress)(row + 1);
                     if (row + 1).is_multiple_of(RANK_CHUNK) && !top.is_empty() {
@@ -1552,11 +1604,12 @@ impl NameSearch<'_> {
                     .map(|chunk| {
                         let mut local = Top::new();
                         let mut mode = self.plan.matcher();
+                        let mut path_buffer = String::new();
                         for &row in chunk {
                             if self.request.cancelled.load(Ordering::Relaxed) {
                                 break;
                             }
-                            self.score(&mut mode, &mut local, row);
+                            self.score(&mut mode, &mut path_buffer, &mut local, row);
                         }
                         local
                     })
@@ -1578,11 +1631,12 @@ impl NameSearch<'_> {
 
     fn exact_rows(&self, rows: impl Iterator<Item = u32>, top: &mut Top<usize>) -> Option<()> {
         let mut mode = self.plan.matcher();
+        let mut path_buffer = String::new();
         for row in rows {
             if self.request.cancelled.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Some(rank) = self.rank_base_row(&mut mode, row as usize)
+            if let Some(rank) = self.rank_base_row(&mut mode, &mut path_buffer, row as usize)
                 && rank.tier == 3
             {
                 top.insert(rank, row as usize);
@@ -1594,30 +1648,57 @@ impl NameSearch<'_> {
         Some(())
     }
 
-    fn score(&self, mode: &mut MatchMode<'_>, top: &mut Top<usize>, row: usize) {
-        if let Some(rank) = self.rank_base_row(mode, row) {
+    fn score(
+        &self,
+        mode: &mut MatchMode<'_>,
+        path_buffer: &mut String,
+        top: &mut Top<usize>,
+        row: usize,
+    ) {
+        if let Some(rank) = self.rank_base_row(mode, path_buffer, row) {
             top.insert(rank, row);
         }
     }
 
-    fn rank_base_row(&self, mode: &mut MatchMode<'_>, row: usize) -> Option<Rank> {
+    fn rank_base_row(
+        &self,
+        mode: &mut MatchMode<'_>,
+        path_buffer: &mut String,
+        row: usize,
+    ) -> Option<Rank> {
         if self
             .delta
             .is_some_and(|delta| u32::try_from(row).is_ok_and(|row| delta.removed.contains(row)))
         {
             return None;
         }
-        self.rank_entry(mode, self.entries.get(row)?, RowOrder::base(row))
+        self.rank_entry(
+            mode,
+            path_buffer,
+            self.entries.get(row)?,
+            RowOrder::base(row),
+        )
     }
 
-    fn rank_entry(&self, mode: &mut MatchMode<'_>, entry: &Entry, order: RowOrder) -> Option<Rank> {
+    fn rank_entry(
+        &self,
+        mode: &mut MatchMode<'_>,
+        path_buffer: &mut String,
+        entry: RowRef<'_>,
+        order: RowOrder,
+    ) -> Option<Rank> {
         if !self.request.spec.filter.matches(entry) {
             return None;
         }
         mode.rank_in_order(
             order,
-            &entry_text(entry, self.request.spec.target, self.request.root()),
-            entry.kind == EntryKind::File,
+            &row_text(
+                entry,
+                self.request.spec.target,
+                self.request.root(),
+                path_buffer,
+            ),
+            entry.kind() == EntryKind::File,
         )
     }
 }
@@ -1863,16 +1944,19 @@ impl<'a> ContentSearch<'a> {
         Some(())
     }
 
-    fn list_rows<'b>(
+    fn list_rows<'row>(
         &mut self,
-        mut rows: impl Iterator<Item = &'b Entry>,
+        mut rows: impl Iterator<Item = RowRef<'row>>,
         report: &mut Reporter<'_>,
     ) -> Option<()> {
         let mut batch = Vec::with_capacity(CONTENT_BATCH);
         let mut offset = 0;
         let mut count = if self.remote { 1 } else { LOCAL_READS };
         loop {
-            batch.extend(rows.by_ref().take(count));
+            batch.extend(rows.by_ref().take(count).map(|row| {
+                row.as_entry()
+                    .map_or_else(|| Cow::Owned(row.to_entry()), Cow::Borrowed)
+            }));
             if batch.is_empty() {
                 return Some(());
             }

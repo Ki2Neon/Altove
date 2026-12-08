@@ -1,10 +1,9 @@
-use super::catalogue::RowDelta;
-use crate::browser::Entry;
+use super::{catalogue::RowDelta, rows::RowRef};
 
 pub(super) fn merged_rows<'a>(
-    entries: impl Iterator<Item = &'a Entry> + 'a,
+    entries: impl Iterator<Item = RowRef<'a>> + 'a,
     delta: &'a RowDelta,
-) -> impl Iterator<Item = &'a Entry> {
+) -> impl Iterator<Item = RowRef<'a>> {
     let mut base = entries.enumerate().peekable();
     let mut added = delta.added.iter().peekable();
     let mut removed = delta.removed.iter().map(|row| row as usize).peekable();
@@ -14,7 +13,7 @@ pub(super) fn merged_rows<'a>(
             if let Some(next) =
                 added.next_if(|added| base.peek().is_none_or(|(row, _)| added.anchor <= *row))
             {
-                return Some(&next.entry);
+                return Some(RowRef::from(&next.entry));
             }
             let (row, entry) = base.next()?;
             if removed.next_if_eq(&row).is_none() {
@@ -27,7 +26,10 @@ pub(super) fn merged_rows<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{browser::EntryKind, search::catalogue::AddedRow};
+    use crate::{
+        browser::{Entry, EntryKind},
+        search::catalogue::AddedRow,
+    };
 
     fn entry(name: &str) -> Entry {
         Entry::new(name.into(), name.into(), EntryKind::File)
@@ -56,8 +58,8 @@ mod tests {
                 added(3, 1, 0, "end"),
             ],
         };
-        let actual: Vec<_> = merged_rows(entries.iter(), &delta)
-            .map(|entry| entry.name.to_str().unwrap())
+        let actual: Vec<_> = merged_rows(entries.iter().map(RowRef::from), &delta)
+            .map(|entry| entry.name().to_str().unwrap())
             .collect();
         assert_eq!(
             actual,
@@ -87,7 +89,7 @@ mod tests {
         };
         assert_eq!(
             merged_rows(std::iter::empty(), &delta)
-                .map(|row| row.name.to_str().unwrap())
+                .map(|row| row.name().to_str().unwrap())
                 .next(),
             Some("only")
         );
@@ -97,6 +99,10 @@ mod tests {
             removed: [0].into_iter().collect(),
             ..RowDelta::default()
         };
-        assert!(merged_rows(entries.iter(), &delta).next().is_none());
+        assert!(
+            merged_rows(entries.iter().map(RowRef::from), &delta)
+                .next()
+                .is_none()
+        );
     }
 }

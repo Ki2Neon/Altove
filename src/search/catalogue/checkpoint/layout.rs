@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use super::super::{Coverage, DirectoryLayout, Entry, OrderedRows, RowLocation};
+use super::super::{Coverage, DirectoryLayout, DirectoryListing, OrderedRows, RowLocation};
 
 #[derive(Clone, Copy)]
 pub(super) struct Run {
@@ -25,7 +25,7 @@ const UNASSIGNED: u32 = u32::MAX;
 
 pub(super) struct LayoutBuilder {
     positions: Vec<RowLocation>,
-    listings: Vec<Arc<[Entry]>>,
+    listings: Vec<Arc<DirectoryListing>>,
     ranges: HashMap<PathBuf, Range<usize>>,
     assigned: usize,
 }
@@ -57,7 +57,7 @@ impl LayoutBuilder {
     pub(super) fn add_directory(
         &mut self,
         path: &Path,
-        entries: &Arc<[Entry]>,
+        entries: &Arc<DirectoryListing>,
         order: &RecordOrder,
     ) -> Option<()> {
         let range = order.range.clone()?;
@@ -127,7 +127,7 @@ impl LayoutBuilder {
         }
         Some(DirectoryLayout {
             ranges: Arc::new(self.ranges),
-            rows: Arc::new(OrderedRows::new(self.listings, self.positions)),
+            rows: Arc::new(OrderedRows::from_listings(self.listings, self.positions)),
             coverage: Coverage {
                 denied: denied_count,
                 warning: None,
@@ -139,7 +139,7 @@ impl LayoutBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::EntryKind;
+    use crate::browser::{Entry, EntryKind};
 
     fn order(range: Range<usize>, runs: &[(u32, u16)]) -> RecordOrder {
         RecordOrder {
@@ -156,15 +156,15 @@ mod tests {
         let root = Path::new("root");
         let child = root.join("child");
         let denied = root.join("denied");
-        let parent_rows = Arc::from([
+        let parent_rows = DirectoryListing::dense(Arc::from([
             Entry::new(child.clone(), "child".into(), EntryKind::Directory),
             Entry::new(root.join("end"), "end".into(), EntryKind::File),
             Entry::new(denied.clone(), "denied".into(), EntryKind::Directory),
-        ]);
-        let child_rows = Arc::from([
+        ]));
+        let child_rows = DirectoryListing::dense(Arc::from([
             Entry::new(child.join("a"), "a".into(), EntryKind::File),
             Entry::new(child.join("b"), "b".into(), EntryKind::File),
-        ]);
+        ]));
 
         let mut builder = LayoutBuilder::new(5, 2).unwrap();
         builder
@@ -182,7 +182,7 @@ mod tests {
             layout
                 .rows
                 .iter()
-                .map(|row| row.name.to_str().unwrap())
+                .map(|row| row.name().to_str().unwrap())
                 .eq(["child", "a", "b", "end", "denied"])
         );
 

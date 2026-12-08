@@ -17,10 +17,12 @@ use regex_syntax::hir::{Class, Hir, HirKind};
 use roaring::RoaringBitmap;
 
 use super::{
-    Filter, IndexMemoryLimits, Target, entry_text, index_memory_limits,
-    rows::{Rows, WeakRows},
+    Filter, IndexMemoryLimits, Target, index_memory_limits, row_text,
+    rows::{RowRef, Rows, WeakRows},
 };
-use crate::browser::{Entry, EntryKind};
+#[cfg(test)]
+use crate::browser::Entry;
+use crate::browser::EntryKind;
 
 const PARALLEL_BUILD_ROWS: usize = 16_384;
 const BASE_BUILD_SHARDS: usize = 4;
@@ -523,7 +525,7 @@ impl Index {
     #[cfg(test)]
     pub(super) fn serial_for_test(entries: &[Entry], path_root: Option<&Path>) -> Self {
         Self::build_chunk(
-            entries.iter(),
+            entries.iter().map(RowRef::from),
             0,
             path_root,
             &BuildBudget::new(index_memory_limits(), None),
@@ -583,7 +585,7 @@ impl Index {
     }
 
     fn build_chunk<'entry>(
-        entries: impl ExactSizeIterator<Item = &'entry Entry>,
+        entries: impl ExactSizeIterator<Item = RowRef<'entry>>,
         start: usize,
         root: Option<&Path>,
         budget: &BuildBudget<'_>,
@@ -595,6 +597,7 @@ impl Index {
         };
         let mut work = 0;
         let mut fold_buffer = String::new();
+        let mut path_buffer = String::new();
         let exact_hasher = &*EXACT_FINGERPRINTS;
         let mut path_run = PathGramRun {
             prefix: Vec::new(),
@@ -607,7 +610,7 @@ impl Index {
         };
         for (offset, entry) in entries.enumerate() {
             let row = u32::try_from(start + offset).ok()?;
-            let original = entry_text(entry, target, root);
+            let original = row_text(entry, target, root, &mut path_buffer);
             let text: &str = if is_folded_ascii(&original) {
                 &original
             } else {
@@ -637,8 +640,8 @@ impl Index {
                     index.exact_row_bytes += rows.allocation_bytes() - allocated;
                 }
             }
-            index.kinds[kind_index(entry.kind)].insert(row);
-            for bit in set_bits(entry.metadata.attributes) {
+            index.kinds[kind_index(entry.kind())].insert(row);
+            for bit in set_bits(entry.attributes()) {
                 index.attrs.entry(bit).or_default().insert(row);
             }
             if let Some(extension) = extension(entry) {
@@ -994,11 +997,12 @@ fn is_folded_ascii(text: &str) -> bool {
         .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
 }
 
-pub(super) fn extension(entry: &Entry) -> Option<Cow<'_, str>> {
-    if entry.kind != EntryKind::File {
+pub(super) fn extension<'a>(entry: impl Into<RowRef<'a>>) -> Option<Cow<'a, str>> {
+    let entry = entry.into();
+    if entry.kind() != EntryKind::File {
         return None;
     }
-    let extension = Path::new(&entry.name).extension()?.to_string_lossy();
+    let extension = Path::new(entry.name()).extension()?.to_string_lossy();
     Some(if is_folded_ascii(&extension) {
         extension
     } else {
@@ -1034,7 +1038,13 @@ fn set_bits(mut mask: u32) -> impl Iterator<Item = u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::rows::{OrderedRows, RowLocation};
+    use std::ffi::OsStr;
+
+    use crate::search::{
+        entry_text,
+        local_directory::{DirectoryName, DirectoryRow},
+        rows::{ListingBuilder, OrderedRows, RowLocation},
+    };
 
     #[test]
     fn extension_borrows_lowercase_ascii_and_folds_other_file_names() {
@@ -1068,7 +1078,10 @@ mod tests {
 
     #[test]
     fn packed_name_and_path_postings_keep_dfs_ordinals_through_parallel_shards() {
-        let root = Path::new("root");
+        #[cfg(windows)]
+        let root = Path::new("C:\\rank-root");
+        #[cfg(not(windows))]
+        let root = Path::new("/rank-root");
         let child = root.join("child");
         let entry =
             |parent: &Path, name: &str, kind| Entry::new(parent.join(name), name.into(), kind);
@@ -1083,7 +1096,25 @@ mod tests {
         ];
         let positions = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 2)]
             .map(|(listing, offset)| RowLocation { listing, offset });
-        let entries = Rows::Tree(Arc::new(OrderedRows::new(
+        let packed = |parent: &Path, entries: &[Entry]| {
+            let mut listing = ListingBuilder::new(parent);
+            for entry in entries {
+                listing
+                    .push(DirectoryRow {
+                        name: DirectoryName::Os(OsStr::new(&entry.name)),
+                        kind: entry.kind,
+                        metadata: entry.metadata.clone(),
+                        file_id: None,
+                    })
+                    .unwrap();
+            }
+            listing.finish()
+        };
+        let compact = Rows::Tree(Arc::new(OrderedRows::from_listings(
+            vec![packed(root, &root_files), packed(&child, &child_files)],
+            positions.to_vec(),
+        )));
+        let dense = Rows::Tree(Arc::new(OrderedRows::new(
             vec![Arc::from(root_files), Arc::from(child_files)],
             positions.to_vec(),
         )));
@@ -1093,33 +1124,35 @@ mod tests {
             .unwrap();
         let budget = || BuildBudget::new(limits(usize::MAX, usize::MAX), None);
 
-        // With five DFS rows, the two build shards contain rows 0..3 and 3..5.
-        let mut scope = Scope {
-            entries,
-            path_root: None,
-        };
-        let names = Index::build(&scope, &budget(), Some(&pool)).unwrap();
-        assert_eq!(names.exact.len(), 2);
-        assert!(names.exact_candidates("same.txt").eq([2, 3]));
-
-        scope.path_root = Some(root.to_owned());
-        let paths = Index::build(&scope, &budget(), Some(&pool)).unwrap();
         let nested = Path::new("child").join("same.txt");
         let nested = nested.to_str().unwrap();
-        assert!(paths.exact_candidates(nested).eq([2]));
-        assert!(paths.exact_candidates("same.txt").eq([3]));
-
         let cancelled = AtomicBool::new(false);
-        for index in [&names, &paths] {
-            assert!(
-                index
-                    .contains("same.txt", &cancelled)
-                    .unwrap()
-                    .iter()
-                    .eq([2, 3])
-            );
+        for entries in [dense, compact] {
+            // With five DFS rows, the two build shards contain rows 0..3 and 3..5.
+            let mut scope = Scope {
+                entries,
+                path_root: None,
+            };
+            let names = Index::build(&scope, &budget(), Some(&pool)).unwrap();
+            assert_eq!(names.exact.len(), 2);
+            assert!(names.exact_candidates("same.txt").eq([2, 3]));
+
+            scope.path_root = Some(root.to_owned());
+            let paths = Index::build(&scope, &budget(), Some(&pool)).unwrap();
+            assert!(paths.exact_candidates(nested).eq([2]));
+            assert!(paths.exact_candidates("same.txt").eq([3]));
+
+            for index in [&names, &paths] {
+                assert!(
+                    index
+                        .contains("same.txt", &cancelled)
+                        .unwrap()
+                        .iter()
+                        .eq([2, 3])
+                );
+            }
+            assert!(paths.contains(nested, &cancelled).unwrap().iter().eq([2]));
         }
-        assert!(paths.contains(nested, &cancelled).unwrap().iter().eq([2]));
     }
 
     #[test]

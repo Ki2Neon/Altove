@@ -1,11 +1,323 @@
 use std::{
-    ops::{Index, Range},
+    borrow::Cow,
+    ffi::OsStr,
+    num::NonZeroU32,
+    ops::Range,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
 };
 
 use rayon::iter::Either;
 
-use crate::browser::Entry;
+use super::local_directory::{ChildPaths, DirectoryName, DirectoryRow};
+use crate::browser::{Entry, EntryKind, EntryMetadata};
+
+pub(super) struct DirectoryListing(ListingData);
+
+enum ListingData {
+    Dense(Arc<[Entry]>),
+    Packed(PackedListing),
+}
+
+struct PackedListing {
+    parent: ChildPaths,
+    names: Box<[u8]>,
+    rows: Box<[PackedRow]>,
+    directories: Box<[PathBuf]>,
+    directory_bytes: usize,
+}
+
+struct PackedRow {
+    name_start: u32,
+    directory: Option<NonZeroU32>,
+    kind: EntryKind,
+    metadata: EntryMetadata,
+}
+
+impl PackedListing {
+    fn name(&self, index: usize) -> &OsStr {
+        let start = self.rows[index].name_start as usize;
+        let end = self
+            .rows
+            .get(index + 1)
+            .map_or(self.names.len(), |row| row.name_start as usize);
+        // Every span is either ASCII or a complete name copied from an
+        // OsStr in this same process. The arena is never decoded from disk.
+        unsafe { OsStr::from_encoded_bytes_unchecked(&self.names[start..end]) }
+    }
+}
+
+pub(super) struct ListingBuilder {
+    parent: ChildPaths,
+    names: Vec<u8>,
+    rows: Vec<PackedRow>,
+    directories: Vec<PathBuf>,
+    directory_bytes: usize,
+}
+
+impl ListingBuilder {
+    pub(super) fn new(parent: &Path) -> Self {
+        Self {
+            parent: ChildPaths::new(parent),
+            names: Vec::new(),
+            rows: Vec::new(),
+            directories: Vec::new(),
+            directory_bytes: 0,
+        }
+    }
+
+    pub(super) fn push(&mut self, row: DirectoryRow<'_>) -> Option<()> {
+        let name_start = u32::try_from(self.names.len()).ok()?;
+        let directory = if row.kind == EntryKind::Directory {
+            let index = u32::try_from(self.directories.len()).ok()?.checked_add(1)?;
+            NonZeroU32::new(index)
+        } else {
+            None
+        };
+        match row.name {
+            DirectoryName::Os(name) => self.names.extend_from_slice(name.as_encoded_bytes()),
+            #[cfg(windows)]
+            DirectoryName::Wide(name) => {
+                use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+                if name.iter().all(|&unit| unit <= 0x7f) {
+                    self.names.extend(name.iter().map(|&unit| unit as u8));
+                } else {
+                    self.names
+                        .extend_from_slice(OsString::from_wide(name).as_encoded_bytes());
+                }
+            }
+        }
+        if directory.is_some() {
+            // This span contains one complete encoded name just appended above.
+            let name =
+                unsafe { OsStr::from_encoded_bytes_unchecked(&self.names[name_start as usize..]) };
+            let path = self.parent.join(name);
+            self.directory_bytes += path.capacity();
+            self.directories.push(path);
+        }
+        self.rows.push(PackedRow {
+            name_start,
+            directory,
+            kind: row.kind,
+            metadata: row.metadata,
+        });
+        Some(())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn memory(&self) -> usize {
+        listing_header_memory()
+            + parent_memory(&self.parent)
+            + self.directory_bytes
+            + self.names.capacity()
+            + self.rows.capacity() * size_of::<PackedRow>()
+            + self.directories.capacity() * size_of::<PathBuf>()
+    }
+
+    pub(super) fn finish(self) -> Arc<DirectoryListing> {
+        Arc::new(DirectoryListing(ListingData::Packed(PackedListing {
+            parent: self.parent,
+            names: self.names.into_boxed_slice(),
+            rows: self.rows.into_boxed_slice(),
+            directories: self.directories.into_boxed_slice(),
+            directory_bytes: self.directory_bytes,
+        })))
+    }
+}
+
+fn listing_header_memory() -> usize {
+    size_of::<DirectoryListing>() + size_of::<usize>() * 2
+}
+
+fn parent_memory(parent: &ChildPaths) -> usize {
+    match parent {
+        ChildPaths::Prefix(prefix) => prefix.capacity(),
+        #[cfg(windows)]
+        ChildPaths::Verbatim(path) => path.capacity(),
+    }
+}
+
+impl DirectoryListing {
+    pub(super) fn dense(entries: Arc<[Entry]>) -> Arc<Self> {
+        Arc::new(Self(ListingData::Dense(entries)))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match &self.0 {
+            ListingData::Dense(entries) => entries.len(),
+            ListingData::Packed(listing) => listing.rows.len(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn memory(&self) -> usize {
+        listing_header_memory()
+            + match &self.0 {
+                ListingData::Dense(entries) => {
+                    size_of::<usize>() * 2
+                        + entries
+                            .iter()
+                            .map(|entry| {
+                                size_of::<Entry>()
+                                    + entry.name.capacity()
+                                    + entry.path.capacity()
+                                    + 32
+                            })
+                            .sum::<usize>()
+                }
+                ListingData::Packed(listing) => {
+                    parent_memory(&listing.parent)
+                        + listing.directory_bytes
+                        + listing.names.len()
+                        + size_of_val(&*listing.rows)
+                        + size_of_val(&*listing.directories)
+                }
+            }
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<RowRef<'_>> {
+        match &self.0 {
+            ListingData::Dense(entries) => entries.get(index).map(RowRef::from),
+            ListingData::Packed(listing) => {
+                (index < listing.rows.len()).then_some(RowRef(RowSource::Packed(listing, index)))
+            }
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = RowRef<'_>> + DoubleEndedIterator {
+        (0..self.len()).map(|index| self.get(index).expect("directory row in range"))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RowRef<'a>(RowSource<'a>);
+
+#[derive(Clone, Copy)]
+enum RowSource<'a> {
+    Dense(&'a Entry),
+    Packed(&'a PackedListing, usize),
+}
+
+impl<'a> From<&'a Entry> for RowRef<'a> {
+    fn from(entry: &'a Entry) -> Self {
+        Self(RowSource::Dense(entry))
+    }
+}
+
+impl<'a> RowRef<'a> {
+    pub(super) fn as_entry(self) -> Option<&'a Entry> {
+        match self.0 {
+            RowSource::Dense(entry) => Some(entry),
+            RowSource::Packed(_, _) => None,
+        }
+    }
+
+    pub(super) fn name(self) -> &'a OsStr {
+        match self.0 {
+            RowSource::Dense(entry) => &entry.name,
+            RowSource::Packed(listing, index) => listing.name(index),
+        }
+    }
+
+    pub(super) fn kind(self) -> EntryKind {
+        match self.0 {
+            RowSource::Dense(entry) => entry.kind,
+            RowSource::Packed(listing, index) => listing.rows[index].kind,
+        }
+    }
+
+    pub(super) fn attributes(self) -> u32 {
+        self.metadata().attributes
+    }
+
+    pub(super) fn metadata(self) -> &'a EntryMetadata {
+        match self.0 {
+            RowSource::Dense(entry) => &entry.metadata,
+            RowSource::Packed(listing, index) => &listing.rows[index].metadata,
+        }
+    }
+
+    pub(super) fn compact_parent(self) -> Option<&'a Path> {
+        let RowSource::Packed(listing, _) = self.0 else {
+            return None;
+        };
+        match &listing.parent {
+            ChildPaths::Prefix(prefix) => Some(Path::new(prefix)),
+            #[cfg(windows)]
+            ChildPaths::Verbatim(_) => None,
+        }
+    }
+
+    pub(super) fn directory_path(self) -> Option<&'a Path> {
+        match self.0 {
+            RowSource::Dense(entry) => {
+                (entry.kind == EntryKind::Directory).then_some(entry.path.as_path())
+            }
+            RowSource::Packed(listing, index) => listing.rows[index]
+                .directory
+                .map(|directory| listing.directories[directory.get() as usize - 1].as_path()),
+        }
+    }
+
+    pub(super) fn matches_path(self, path: &Path) -> bool {
+        if let Some(entry) = self.as_entry() {
+            return entry.path == path;
+        }
+        if let Some(directory) = self.directory_path() {
+            return directory == path;
+        }
+        if let Some(parent) = self.compact_parent() {
+            return path.parent() == Some(parent) && path.file_name() == Some(self.name());
+        }
+        self.path().as_ref() == path
+    }
+
+    pub(super) fn path(self) -> Cow<'a, Path> {
+        match self.0 {
+            RowSource::Dense(entry) => Cow::Borrowed(&entry.path),
+            RowSource::Packed(listing, index) => self.directory_path().map_or_else(
+                || Cow::Owned(listing.parent.join(listing.name(index))),
+                Cow::Borrowed,
+            ),
+        }
+    }
+
+    pub(super) fn to_entry(self) -> Entry {
+        match self.0 {
+            RowSource::Dense(entry) => entry.clone(),
+            RowSource::Packed(_, _) => Entry {
+                path: self.path().into_owned(),
+                name: self.name().to_owned(),
+                kind: self.kind(),
+                metadata: self.metadata().clone(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<&Entry> for RowRef<'_> {
+    fn eq(&self, other: &&Entry) -> bool {
+        self.name() == other.name
+            && self.kind() == other.kind
+            && self.metadata() == &other.metadata
+            && self.path().as_ref() == other.path
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for RowRef<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.to_entry(), formatter)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct RowLocation {
@@ -15,12 +327,23 @@ pub(super) struct RowLocation {
 
 #[derive(Default)]
 pub(super) struct OrderedRows {
-    listings: Box<[Arc<[Entry]>]>,
+    listings: Box<[Arc<DirectoryListing>]>,
     positions: Box<[RowLocation]>,
 }
 
 impl OrderedRows {
+    #[cfg(test)]
     pub(super) fn new(listings: Vec<Arc<[Entry]>>, positions: Vec<RowLocation>) -> Self {
+        Self::from_listings(
+            listings.into_iter().map(DirectoryListing::dense).collect(),
+            positions,
+        )
+    }
+
+    pub(super) fn from_listings(
+        listings: Vec<Arc<DirectoryListing>>,
+        positions: Vec<RowLocation>,
+    ) -> Self {
         Self {
             listings: listings.into_boxed_slice(),
             positions: positions.into_boxed_slice(),
@@ -31,38 +354,32 @@ impl OrderedRows {
         self.positions.len()
     }
 
-    pub(super) fn get(&self, row: usize) -> Option<&Entry> {
-        self.positions
-            .get(row)
-            .map(|location| &self.listings[location.listing as usize][location.offset as usize])
+    pub(super) fn get(&self, row: usize) -> Option<RowRef<'_>> {
+        self.positions.get(row).and_then(|location| {
+            self.listings[location.listing as usize].get(location.offset as usize)
+        })
     }
 
-    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &Entry> + DoubleEndedIterator {
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = RowRef<'_>> + DoubleEndedIterator {
         self.iter_positions(&self.positions)
     }
 
     pub(super) fn range(
         &self,
         range: Range<usize>,
-    ) -> Option<impl ExactSizeIterator<Item = &Entry> + DoubleEndedIterator> {
+    ) -> Option<impl ExactSizeIterator<Item = RowRef<'_>> + DoubleEndedIterator> {
         Some(self.iter_positions(self.positions.get(range)?))
     }
 
     fn iter_positions<'a>(
         &'a self,
         positions: &'a [RowLocation],
-    ) -> impl ExactSizeIterator<Item = &'a Entry> + DoubleEndedIterator {
-        positions
-            .iter()
-            .map(|location| &self.listings[location.listing as usize][location.offset as usize])
-    }
-}
-
-impl Index<usize> for OrderedRows {
-    type Output = Entry;
-
-    fn index(&self, row: usize) -> &Self::Output {
-        self.get(row).expect("ordered search row out of range")
+    ) -> impl ExactSizeIterator<Item = RowRef<'a>> + DoubleEndedIterator {
+        positions.iter().map(|location| {
+            self.listings[location.listing as usize]
+                .get(location.offset as usize)
+                .expect("ordered row in range")
+        })
     }
 }
 
@@ -84,9 +401,9 @@ impl Rows {
         self.view().len()
     }
 
-    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &Entry> + DoubleEndedIterator {
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = RowRef<'_>> + DoubleEndedIterator {
         match self {
-            Self::Listing(rows) => Either::Left(rows.iter()),
+            Self::Listing(rows) => Either::Left(rows.iter().map(RowRef::from)),
             Self::Tree(rows) => Either::Right(rows.iter()),
         }
     }
@@ -94,9 +411,9 @@ impl Rows {
     pub(super) fn range(
         &self,
         range: Range<usize>,
-    ) -> Option<impl ExactSizeIterator<Item = &Entry> + DoubleEndedIterator> {
+    ) -> Option<impl ExactSizeIterator<Item = RowRef<'_>> + DoubleEndedIterator> {
         Some(match self {
-            Self::Listing(rows) => Either::Left(rows.get(range)?.iter()),
+            Self::Listing(rows) => Either::Left(rows.get(range)?.iter().map(RowRef::from)),
             Self::Tree(rows) => Either::Right(rows.range(range)?),
         })
     }
@@ -153,10 +470,56 @@ impl<'a> RowView<'a> {
         }
     }
 
-    pub(super) fn get(self, row: usize) -> Option<&'a Entry> {
+    pub(super) fn get(self, row: usize) -> Option<RowRef<'a>> {
         match self {
-            Self::Listing(rows) => rows.get(row),
+            Self::Listing(rows) => rows.get(row).map(RowRef::from),
             Self::Tree(rows) => rows.get(row),
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn packed_listing_preserves_names_paths_and_metadata() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let parent = Path::new(r"C:\parent");
+    let mut builder = ListingBuilder::new(parent);
+    let file_metadata = EntryMetadata {
+        size: Some(0),
+        attributes: 0x20,
+        ..EntryMetadata::default()
+    };
+    let cases: &[(EntryKind, &[u16])] = &[
+        (EntryKind::File, &[b'a' as u16, b'.' as u16, b'b' as u16]),
+        (EntryKind::File, &[0xd800]),
+        (EntryKind::Directory, &[0x8cc7, 0x6599]),
+    ];
+    for (kind, name) in cases {
+        builder
+            .push(DirectoryRow {
+                name: DirectoryName::Wide(name),
+                kind: *kind,
+                metadata: file_metadata.clone(),
+                file_id: None,
+            })
+            .unwrap();
+    }
+    let reserved = builder.memory();
+    let listing = builder.finish();
+    assert!(listing.memory() <= reserved);
+    assert_eq!(listing.len(), cases.len());
+    assert!(listing.get(cases.len()).is_none());
+    for (row, (kind, name)) in listing.iter().zip(cases) {
+        let expected = parent.join(std::ffi::OsString::from_wide(name));
+        assert!(row.name().encode_wide().eq(name.iter().copied()));
+        assert_eq!(row.kind(), *kind);
+        assert_eq!(row.metadata(), &file_metadata);
+        assert_eq!(row.path().as_ref(), expected);
+        if *kind == EntryKind::Directory {
+            assert_eq!(row.directory_path(), Some(expected.as_path()));
+        } else {
+            assert!(row.directory_path().is_none());
         }
     }
 }

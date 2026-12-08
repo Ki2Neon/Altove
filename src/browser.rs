@@ -108,7 +108,10 @@ impl Default for ListingOptions {
 
 impl ListingOptions {
     pub(crate) fn is_visible(self, entry: &Entry) -> bool {
-        let attributes = entry.metadata.attributes;
+        self.is_visible_attributes(entry.metadata.attributes)
+    }
+
+    pub(crate) fn is_visible_attributes(self, attributes: u32) -> bool {
         (self.show_hidden || attributes & HIDDEN == 0)
             && (self.show_system || attributes & (HIDDEN | SYSTEM) != (HIDDEN | SYSTEM))
     }

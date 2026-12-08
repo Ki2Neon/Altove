@@ -4,7 +4,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::browser::Entry;
+use crate::browser::{Entry, EntryKind, EntryMetadata, REPARSE_POINT};
+
+pub(super) enum DirectoryName<'a> {
+    #[cfg(windows)]
+    Wide(&'a [u16]),
+    Os(&'a OsStr),
+}
+
+pub(super) struct DirectoryRow<'a> {
+    pub(super) name: DirectoryName<'a>,
+    pub(super) kind: EntryKind,
+    pub(super) metadata: EntryMetadata,
+    pub(super) file_id: Option<u64>,
+}
 
 pub(super) struct LocalDirectory(Directory);
 
@@ -76,6 +89,19 @@ impl Iterator for LocalDirectory {
 }
 
 impl LocalDirectory {
+    pub(super) fn map_next<R>(
+        &mut self,
+        consume: impl FnOnce(DirectoryRow<'_>) -> R,
+    ) -> Option<io::Result<R>> {
+        match &mut self.0 {
+            #[cfg(windows)]
+            Directory::Native(directory) => directory.map_next(|row, _| consume(row)),
+            Directory::Standard(directory) => directory
+                .next()
+                .map(|item| item.and_then(|item| map_std_row(item, consume))),
+        }
+    }
+
     pub(super) fn next_identified(&mut self) -> Option<io::Result<(Entry, Option<u64>)>> {
         match &mut self.0 {
             #[cfg(windows)]
@@ -87,6 +113,54 @@ impl LocalDirectory {
             }),
         }
     }
+}
+
+fn map_std_row<R>(
+    item: fs::DirEntry,
+    consume: impl FnOnce(DirectoryRow<'_>) -> R,
+) -> io::Result<R> {
+    let file_type = item.file_type()?;
+    let is_directory = file_type.is_dir();
+    #[cfg(windows)]
+    let is_directory = {
+        use std::os::windows::fs::FileTypeExt;
+
+        is_directory || file_type.is_symlink_dir()
+    };
+    let kind = if is_directory {
+        EntryKind::Directory
+    } else if file_type.is_file() {
+        EntryKind::File
+    } else {
+        EntryKind::Other
+    };
+    let info = item.metadata()?;
+    #[cfg(windows)]
+    let attributes = {
+        use std::os::windows::fs::MetadataExt;
+
+        info.file_attributes()
+    };
+    #[cfg(not(windows))]
+    let attributes = 0;
+    let attributes = if file_type.is_symlink() {
+        attributes | REPARSE_POINT
+    } else {
+        attributes
+    };
+    let metadata = EntryMetadata {
+        attributes,
+        size: (kind == EntryKind::File).then_some(info.len()),
+        created: info.created().ok(),
+        modified: info.modified().ok(),
+    };
+    let name = item.file_name();
+    Ok(consume(DirectoryRow {
+        name: DirectoryName::Os(&name),
+        kind,
+        metadata,
+        file_id: None,
+    }))
 }
 
 fn invalid_directory() -> io::Error {
@@ -166,7 +240,7 @@ mod windows_directory {
         core::{HRESULT, PCWSTR, PWSTR},
     };
 
-    use super::{ChildPaths, invalid_directory};
+    use super::{ChildPaths, DirectoryName, DirectoryRow, invalid_directory};
     use crate::browser::{Entry, EntryKind, EntryMetadata, REPARSE_POINT};
 
     const HEADER_SIZE: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
@@ -585,6 +659,13 @@ mod windows_directory {
 
     impl NativeDirectory {
         pub(super) fn next_identified(&mut self) -> Option<io::Result<(Entry, Option<u64>)>> {
+            self.map_next(into_identified_entry)
+        }
+
+        pub(super) fn map_next<R>(
+            &mut self,
+            consume: impl FnOnce(DirectoryRow<'_>, &ChildPaths) -> R,
+        ) -> Option<io::Result<R>> {
             loop {
                 if self.next.is_none()
                     && let Err(error) = self.fetch()
@@ -604,10 +685,23 @@ mod windows_directory {
                 if matches!(record.name, [46] | [46, 46]) {
                     continue;
                 }
-                let id = record.id;
-                return Some(record.entry(&self.root).map(|entry| (entry, id)));
+                return Some(record.row().map(|row| consume(row, &self.root)));
             }
         }
+    }
+
+    fn into_identified_entry(row: DirectoryRow<'_>, root: &ChildPaths) -> (Entry, Option<u64>) {
+        let name = match row.name {
+            DirectoryName::Wide(name) => OsString::from_wide(name),
+            DirectoryName::Os(name) => name.to_owned(),
+        };
+        let entry = Entry {
+            path: root.join(&name),
+            name,
+            kind: row.kind,
+            metadata: row.metadata,
+        };
+        (entry, row.file_id)
     }
 
     fn io_error(error: windows::core::Error) -> io::Error {
@@ -695,7 +789,12 @@ mod windows_directory {
             })
         }
 
+        #[cfg(test)]
         fn entry(self, root: &ChildPaths) -> io::Result<Entry> {
+            self.row().map(|row| into_identified_entry(row, root).0)
+        }
+
+        fn row(self) -> io::Result<DirectoryRow<'a>> {
             if self
                 .name
                 .iter()
@@ -706,8 +805,6 @@ mod windows_directory {
                     "ディレクトリの項目名が正しくありません",
                 ));
             }
-            let name = OsString::from_wide(self.name);
-            let path = root.join(&name);
             let kind = if self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
                 EntryKind::Directory
             } else if self.attributes & REPARSE_POINT != 0 && self.tag & NAME_SURROGATE != 0 {
@@ -715,9 +812,8 @@ mod windows_directory {
             } else {
                 EntryKind::File
             };
-            Ok(Entry {
-                path,
-                name,
+            Ok(DirectoryRow {
+                name: DirectoryName::Wide(self.name),
                 kind,
                 metadata: EntryMetadata {
                     attributes: self.attributes,
@@ -725,6 +821,7 @@ mod windows_directory {
                     created: file_time(self.creation),
                     modified: file_time(self.write),
                 },
+                file_id: self.id,
             })
         }
     }
@@ -887,6 +984,43 @@ mod windows_directory {
                 .collect::<io::Result<Vec<_>>>()
                 .unwrap();
             assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn borrowed_directory_rows_preserve_native_and_standard_entries() {
+            use super::super::{Directory, LocalDirectory};
+
+            let fixture = Fixture::new();
+            let root = &fixture.0;
+            fs::create_dir(root.join("folder")).unwrap();
+            fs::write(root.join("a-文書.txt"), b"abc").unwrap();
+            fs::write(root.join("z.txt"), b"z").unwrap();
+            let parent = ChildPaths::new(root);
+            for native in [true, false] {
+                let open = || {
+                    LocalDirectory(if native {
+                        Directory::Native(NativeDirectory::open_with_ids(root, true).unwrap())
+                    } else {
+                        Directory::Standard(Box::new(fs::read_dir(root).unwrap()))
+                    })
+                };
+                let mut owned = open();
+                let expected = std::iter::from_fn(|| owned.next_identified())
+                    .collect::<io::Result<Vec<_>>>()
+                    .unwrap();
+                let mut mapped = open();
+                let actual = std::iter::from_fn(|| {
+                    mapped.map_next(|row| {
+                        assert_eq!(matches!(&row.name, DirectoryName::Wide(_)), native);
+                        assert_eq!(row.file_id.is_some(), native);
+                        into_identified_entry(row, &parent)
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(actual.len(), 3);
+            }
         }
     }
 }

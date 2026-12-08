@@ -20,7 +20,8 @@ use roaring::RoaringBitmap;
 
 use super::{
     Coverage, LiveSearchPreview, TreeReadIssues,
-    rows::{OrderedRows, RowLocation},
+    local_directory::{ChildPaths, DirectoryName},
+    rows::{DirectoryListing, ListingBuilder, OrderedRows, RowLocation, RowRef},
 };
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
 
@@ -92,7 +93,7 @@ impl Key {
     }
 }
 
-type Directories = HashMap<PathBuf, Arc<[Entry]>>;
+type Directories = HashMap<PathBuf, Arc<DirectoryListing>>;
 type DirectoryRanges = HashMap<PathBuf, Range<usize>>;
 
 #[derive(Default)]
@@ -279,8 +280,8 @@ impl Scope {
         }
     }
 
-    fn preview_listing(&self, entries: &[Entry]) {
-        if entries.is_empty() || !self.preview_pending.load(Ordering::Acquire) {
+    fn preview_listing<'a>(&self, entries: impl ExactSizeIterator<Item = RowRef<'a>>) {
+        if entries.len() == 0 || !self.preview_pending.load(Ordering::Acquire) {
             return;
         }
         let preview = self.preview.lock().unwrap().upgrade();
@@ -950,7 +951,7 @@ fn persist(write: Persist) -> Result<(), String> {
             {
                 let started = Instant::now();
                 for entries in directories.values() {
-                    build.push(entries)?;
+                    build.push_rows(entries.iter())?;
                 }
                 if let Some(checkpoint) = checkpoint {
                     let Some(mut build) = build.ensure_preview(partial)? else {
@@ -1499,7 +1500,7 @@ fn restored_dirty(
             let is_saved = path
                 .parent()
                 .and_then(|parent| base.directories.get(parent))
-                .is_some_and(|listing| listing.iter().any(|entry| entry.path == path));
+                .is_some_and(|listing| find_listed_path(listing, &path).is_some());
             if !is_saved {
                 // New branch rows have no saved identity. Resolve the live
                 // entry before reusing possible hard-link aliases elsewhere.
@@ -1520,10 +1521,10 @@ fn restored_dirty(
         let parent = path.parent()?;
         if let Some(entries) = base.directories.get(parent) {
             dirty.dirs.insert(parent.to_owned());
-            if let Some(index) = entries.iter().position(|entry| entry.path == path) {
+            if let Some(index) = find_listed_path(entries, &path) {
                 let id = *identities.files.get(parent)?.get(index)?;
                 changed_ids.entry(id).or_default().relist_parent = true;
-                if change.subtree && can_descend(&entries[index]) {
+                if change.subtree && entries.get(index).is_some_and(row_can_descend) {
                     dirty.subtrees.insert(path);
                 }
                 continue;
@@ -1540,8 +1541,10 @@ fn restored_dirty(
                     // no saved listing that could be reused under that name.
                     for (entry, old_id) in entries.iter().zip(identities.files.get(parent)?.iter())
                     {
-                        if *old_id == id && can_descend(entry) {
-                            dirty.subtrees.insert(entry.path.clone());
+                        if *old_id == id
+                            && let Some(path) = traversable_path(entry)
+                        {
+                            dirty.subtrees.insert(path.to_owned());
                         }
                     }
                 }
@@ -1561,9 +1564,9 @@ fn restored_dirty(
                     .get(known)?
                     .iter()
                     .zip(identities.files.get(known)?.iter())
-                    .find(|(entry, old_id)| **old_id == id && can_descend(entry));
+                    .find(|(entry, old_id)| **old_id == id && row_can_descend(*entry));
                 if let Some((entry, _)) = matching {
-                    dirty.subtrees.insert(entry.path.clone());
+                    dirty.subtrees.insert(entry.path().into_owned());
                 }
                 if let Some(id) = super::local_directory::file_id(&path) {
                     changed_ids.entry(id).or_default().relist_parent = true;
@@ -1622,7 +1625,7 @@ fn restored_dirty(
     if dirty.all {
         return None;
     }
-    let mut link_names: HashMap<u64, Vec<&Path>> = changed_ids
+    let mut link_names: HashMap<u64, Vec<PathBuf>> = changed_ids
         .iter()
         .filter(|(_, change)| change.hard_link_change)
         .map(|(&id, _)| (id, Vec::new()))
@@ -1630,11 +1633,7 @@ fn restored_dirty(
     if link_names.is_empty() {
         return Some(dirty);
     }
-    for (id, name) in live_names
-        .iter()
-        .map(|(id, name)| (*id, name.as_path()))
-        .chain(replay.saved_links)
-    {
+    for (id, name) in live_names.into_iter().chain(replay.saved_links) {
         if let Some(representatives) = link_names.get_mut(&id) {
             representatives.push(name);
         }
@@ -1659,20 +1658,20 @@ struct IdentityChange {
 }
 
 #[derive(Default)]
-struct IdentityReplay<'a> {
+struct IdentityReplay {
     dirty: Dirty,
-    saved_links: Vec<(u64, &'a Path)>,
+    saved_links: Vec<(u64, PathBuf)>,
 }
 
-fn replay_identity_changes<'a>(
-    directories: &'a Directories,
+fn replay_identity_changes(
+    directories: &Directories,
     files: &checkpoint::Identities,
     changes: &HashMap<u64, IdentityChange>,
     progress: &ScanProgress<'_>,
     pool: Option<&rayon::ThreadPool>,
-) -> Option<IdentityReplay<'a>> {
+) -> Option<IdentityReplay> {
     let started = catalogue_timing();
-    let collect = |mut replay: IdentityReplay<'a>, (parent, ids): (&PathBuf, &Arc<[u64]>)| {
+    let collect = |mut replay: IdentityReplay, (parent, ids): (&PathBuf, &Arc<[u64]>)| {
         progress.check().ok()?;
         let listing = LazyCell::new(|| directories.get(parent).map(Arc::as_ref));
         let mut relist_parent = false;
@@ -1685,18 +1684,18 @@ fn replay_identity_changes<'a>(
             };
             if change.hard_link_change {
                 let entry = (*listing)?.get(index)?;
-                if entry.kind == EntryKind::File {
-                    replay.saved_links.push((*id, &entry.path));
+                if entry.kind() == EntryKind::File {
+                    replay.saved_links.push((*id, entry.path().into_owned()));
                 }
             }
             relist_parent |= change.relist_parent;
             if change.relist_directory || change.relist_subtree {
                 let entry = (*listing)?.get(index)?;
-                if can_descend(entry) {
+                if let Some(path) = traversable_path(entry) {
                     if change.relist_subtree {
-                        replay.dirty.subtrees.insert(entry.path.clone());
+                        replay.dirty.subtrees.insert(path.to_owned());
                     } else {
-                        replay.dirty.dirs.insert(entry.path.clone());
+                        replay.dirty.dirs.insert(path.to_owned());
                     }
                     if replay.dirty.dirs.len() + replay.dirty.subtrees.len() > MAX_DIRTY_PATHS {
                         return None;
@@ -1737,7 +1736,7 @@ fn replay_identity_changes<'a>(
 fn resolve_changed_links<'a>(
     key: &Key,
     base: &'a Snapshot,
-    names: HashMap<u64, Vec<&Path>>,
+    names: HashMap<u64, Vec<PathBuf>>,
     verified_ancestors: &mut HashMap<&'a Path, bool>,
     progress: &ScanProgress<'_>,
     dirty: &mut Dirty,
@@ -1752,7 +1751,7 @@ fn resolve_changed_links<'a>(
         for representative in representatives {
             progress.check().ok()?;
             if let Some(listing) =
-                super::local_directory::link_parents(&key.root, representative, id)
+                super::local_directory::link_parents(&key.root, &representative, id)
             {
                 parents = Some(listing);
                 break;
@@ -1890,7 +1889,7 @@ fn reconcile_listings_with_pool(
         {
             if entries
                 .iter()
-                .any(|entry| entry.path == *subtree && can_descend(entry))
+                .any(|entry| traversable_path(entry) == Some(subtree.as_path()))
             {
                 if !previous.directories.contains_key(subtree) {
                     let denial = revalidate_empty_denial(
@@ -2057,7 +2056,7 @@ fn reconcile_listings_with_pool(
                     && current
                         .iter()
                         .zip(expected.iter())
-                        .all(|(current, base)| delta::same_key(current, base));
+                        .all(|(current, base)| delta::same_key(base, current));
                 if previous.branch_deltas.contains_key(path)
                     || (!same_order && !same_traversable_children(expected, &current))
                 {
@@ -2101,7 +2100,11 @@ fn reconcile_listings_with_pool(
                         Arc::make_mut(&mut snapshot.folder_deltas).remove(path);
                     }
                     for (current, base) in current.into_iter().zip(expected.iter()) {
-                        snapshot.update_metadata(base, current.metadata);
+                        snapshot.update_metadata_at(
+                            &current.path,
+                            base.metadata(),
+                            current.metadata,
+                        );
                     }
                 } else {
                     let (updated, fixed_metadata) =
@@ -2128,13 +2131,17 @@ fn reconcile_listings_with_pool(
                         }
                         Arc::make_mut(&mut snapshot.folder_deltas).insert(path.to_owned(), updated);
                     }
-                    for base in expected.iter().filter(|entry| !can_descend(entry)) {
-                        if snapshot.metadata.contains_key(&base.path) {
-                            Arc::make_mut(&mut snapshot.metadata).remove(&base.path);
+                    if !snapshot.metadata.is_empty() {
+                        for base in expected.iter().filter(|entry| !row_can_descend(*entry)) {
+                            let path = base.path();
+                            if snapshot.metadata.contains_key(path.as_ref()) {
+                                Arc::make_mut(&mut snapshot.metadata).remove(path.as_ref());
+                            }
                         }
                     }
                     for (base, metadata) in fixed_metadata {
-                        snapshot.update_metadata(base, metadata);
+                        let path = base.directory_path().expect("fixed directory row");
+                        snapshot.update_metadata_at(path, base.metadata(), metadata);
                     }
                 }
                 if snapshot.metadata.len() > MAX_METADATA_OVERRIDES {
@@ -2437,10 +2444,7 @@ impl<'a> DirectoryEvents<'a> {
             .rows
             .range(range.clone())
             .ok_or("directory-event-missing-range")?;
-        let paths = std::iter::once(directory).chain(
-            rows.filter(|entry| can_descend(entry))
-                .map(|entry| entry.path.as_path()),
-        );
+        let paths = std::iter::once(directory).chain(rows.filter_map(traversable_path));
         let mut added = Vec::new();
         let mut prior_rows = self.prior_rows;
         for path in paths {
@@ -2546,7 +2550,7 @@ fn verify_unchanged_subtree(
         return Ok(false);
     }
     for (saved, metadata) in changes.into_inner().unwrap() {
-        current.update_metadata(saved, metadata);
+        current.update_metadata_at(saved.path().as_ref(), saved.metadata(), metadata);
     }
     if current.metadata.len() > MAX_METADATA_OVERRIDES {
         return Ok(false);
@@ -2569,7 +2573,7 @@ struct SubtreeProof<'snapshot, 'work> {
     progress: &'work ScanProgress<'work>,
     stopped: AtomicBool,
     abort: Mutex<Option<ScanAbort>>,
-    changes: Mutex<Vec<(&'snapshot Entry, EntryMetadata)>>,
+    changes: Mutex<Vec<(RowRef<'snapshot>, EntryMetadata)>>,
     metadata_bytes: AtomicUsize,
     max_groups: usize,
     timed: bool,
@@ -2580,32 +2584,35 @@ struct SubtreeProof<'snapshot, 'work> {
 impl<'snapshot> SubtreeProof<'snapshot, '_> {
     fn visit_parallel<'scope>(&'scope self, mut path: &'scope Path, scope: &rayon::Scope<'scope>) {
         while let Some(entries) = self.verify_listing(path) {
-            let Some(first) = entries.iter().position(can_descend) else {
+            let Some(first) = entries.iter().position(row_can_descend) else {
                 return;
             };
-            let siblings = &entries[first + 1..];
-            let width = siblings.len().div_ceil(self.max_groups).max(1);
-            for group in siblings.chunks(width) {
+            let width = (entries.len() - first - 1).div_ceil(self.max_groups).max(1);
+            for start in (first + 1..entries.len()).step_by(width) {
                 if self.stopped.load(Ordering::Relaxed) {
                     return;
                 }
-                if group.iter().any(can_descend) {
+                let end = (start + width).min(entries.len());
+                let paths = move || {
+                    (start..end).filter_map(|index| entries.get(index).and_then(traversable_path))
+                };
+                if paths().next().is_some() {
                     scope.spawn(move |scope| {
-                        for child in group.iter().filter(|entry| can_descend(entry)) {
+                        for child in paths() {
                             if self.stopped.load(Ordering::Relaxed) {
                                 return;
                             }
-                            self.visit_parallel(&child.path, scope);
+                            self.visit_parallel(child, scope);
                         }
                     });
                 }
             }
-            path = &entries[first].path;
+            path = child_path_at(entries, first);
         }
     }
 
     fn visit_serial(&self, root: &Path) {
-        let mut children: Vec<std::slice::Iter<'_, Entry>> = Vec::new();
+        let mut children = Vec::new();
         let mut next = Some(root);
         while let Some(entries) = next.and_then(|path| self.verify_listing(path)) {
             children.push(entries.iter());
@@ -2613,15 +2620,15 @@ impl<'snapshot> SubtreeProof<'snapshot, '_> {
                 let Some(listing) = children.last_mut() else {
                     break None;
                 };
-                if let Some(child) = listing.find(|entry| can_descend(entry)) {
-                    break Some(child.path.as_path());
+                if let Some(child) = listing.find_map(traversable_path) {
+                    break Some(child);
                 }
                 children.pop();
             };
         }
     }
 
-    fn verify_listing(&self, path: &Path) -> Option<&'snapshot [Entry]> {
+    fn verify_listing(&self, path: &Path) -> Option<&'snapshot DirectoryListing> {
         if self.stopped.load(Ordering::Relaxed) {
             return None;
         }
@@ -2637,7 +2644,7 @@ impl<'snapshot> SubtreeProof<'snapshot, '_> {
         }
     }
 
-    fn read_listing(&self, path: &Path) -> Result<Option<&'snapshot [Entry]>, ScanAbort> {
+    fn read_listing(&self, path: &Path) -> Result<Option<&'snapshot DirectoryListing>, ScanAbort> {
         self.progress.check()?;
         let Some(expected) = self.previous.directories.get(path) else {
             return Ok(None);
@@ -2686,11 +2693,11 @@ impl<'snapshot> SubtreeProof<'snapshot, '_> {
             if !delta::same_key(saved, &entry) || ids.is_some_and(|ids| Some(ids[index]) != id) {
                 return Ok(None);
             }
-            if (saved.metadata != entry.metadata || !self.overrides.is_empty())
-                && self.overrides.get(&saved.path).unwrap_or(&saved.metadata) != &entry.metadata
+            if (saved.metadata() != &entry.metadata || !self.overrides.is_empty())
+                && self.overrides.get(&entry.path).unwrap_or(saved.metadata()) != &entry.metadata
             {
                 let bytes =
-                    size_of::<(PathBuf, EntryMetadata)>() + saved.path.as_os_str().len() + 1;
+                    size_of::<(PathBuf, EntryMetadata)>() + entry.path.as_os_str().len() + 1;
                 let old = self.metadata_bytes.fetch_add(bytes, Ordering::Relaxed);
                 if old.saturating_add(bytes)
                     > (self.progress.limit)().min(MAX_DIRECTORY_EVENT_MEMORY)
@@ -2772,14 +2779,14 @@ impl Snapshot {
         changes.insert(parent.to_path_buf(), delta);
     }
 
-    fn update_metadata(&mut self, base: &Entry, metadata: EntryMetadata) {
-        let latest = self.metadata.get(&base.path).unwrap_or(&base.metadata);
+    fn update_metadata_at(&mut self, path: &Path, base: &EntryMetadata, metadata: EntryMetadata) {
+        let latest = self.metadata.get(path).unwrap_or(base);
         if &metadata != latest {
             let overrides = Arc::make_mut(&mut self.metadata);
-            if metadata == base.metadata {
-                overrides.remove(&base.path);
+            if &metadata == base {
+                overrides.remove(path);
             } else {
-                overrides.insert(base.path.clone(), metadata);
+                overrides.insert(path.to_owned(), metadata);
             }
         }
     }
@@ -2846,11 +2853,11 @@ fn nearest_reachable_parent(key: &Key, path: &Path) -> PathBuf {
         .to_owned()
 }
 
-fn same_traversable_children(previous: &[Entry], current: &[Entry]) -> bool {
+fn same_traversable_children(previous: &DirectoryListing, current: &[Entry]) -> bool {
     let mut current = current.iter().filter(|entry| can_descend(entry));
     previous
         .iter()
-        .filter(|entry| can_descend(entry))
+        .filter(|entry| row_can_descend(*entry))
         .all(|entry| {
             current
                 .next()
@@ -2859,12 +2866,19 @@ fn same_traversable_children(previous: &[Entry], current: &[Entry]) -> bool {
         && current.next().is_none()
 }
 
-fn might_list_directory(entries: &[Entry], path: &Path) -> bool {
+fn find_listed_path(entries: &DirectoryListing, path: &Path) -> Option<usize> {
+    let name = path.file_name()?;
+    entries
+        .iter()
+        .position(|entry| entry.name() == name && entry.matches_path(path))
+}
+
+fn might_list_directory(entries: &DirectoryListing, path: &Path) -> bool {
     let Some(name) = path.file_name() else {
         return true;
     };
-    if let Some(exact) = entries.iter().find(|entry| entry.name == name) {
-        return can_descend(exact);
+    if let Some(exact) = entries.iter().find(|entry| entry.name() == name) {
+        return row_can_descend(exact);
     }
     #[cfg(windows)]
     let maybe_short_name = {
@@ -2875,13 +2889,13 @@ fn might_list_directory(entries: &[Entry], path: &Path) -> bool {
     let maybe_short_name = false;
     entries
         .iter()
-        .filter(|entry| can_descend(entry))
+        .filter(|entry| row_can_descend(*entry))
         .any(|entry| {
             if cfg!(windows) {
                 // Watch events can contain a short alias instead of the enumerated name.
                 maybe_short_name
-                    || entry.name.eq_ignore_ascii_case(name)
-                    || (!entry.name.as_encoded_bytes().is_ascii()
+                    || entry.name().eq_ignore_ascii_case(name)
+                    || (!entry.name().as_encoded_bytes().is_ascii()
                         && !name.as_encoded_bytes().is_ascii())
             } else {
                 false
@@ -3008,7 +3022,7 @@ fn scan_with_coverage(
             })
             .and_then(|snapshot| snapshot.directories.get(&path))
         {
-            progress.record(entries.iter().map(entry_memory).sum(), entries.len())?;
+            progress.record(listing_memory(entries), entries.len())?;
             let ids = previous
                 .and_then(|base| base.file_identities.as_ref())
                 .and_then(|file_identities| file_identities.files.get(&path))
@@ -3029,20 +3043,15 @@ fn scan_with_coverage(
         } else {
             0
         };
-        let (entries, error, ids) = if capture_ids {
-            read_listing(&path, key.options(), &progress, true)?
-        } else {
-            let (entries, error) = read_dir(&path, key.options(), &progress)?;
-            (entries, error, None)
-        };
+        let (entries, error, ids) =
+            read_packed_listing(&path, key.options(), &progress, capture_ids)?;
         if previous.is_none()
             && error.is_none()
             && let Some(coverage) = &coverage
         {
-            coverage.scope.preview_listing(&entries);
+            coverage.scope.preview_listing(entries.iter());
         }
-        let ids = ids.map(Arc::<[u64]>::from);
-        Ok((path, entries.into(), error, sequence, ids))
+        Ok((path, entries, error, sequence, ids))
     };
     let enumeration = catalogue_timing();
     let ranged = super::parallel_catalogue_enabled();
@@ -3116,7 +3125,7 @@ fn scan_with_coverage(
                             || (!notification.children.is_empty()
                                 && notification.children.iter().all(|child| {
                                     dirty.covers_subtree(child)
-                                        && entries.iter().any(|entry| entry.path == *child)
+                                        && find_listed_path(&entries, child).is_some()
                                 })))
                 })
         {
@@ -3241,7 +3250,7 @@ fn directory_layout(
     // Retain depth-first row order independently of directory I/O completion order.
     let mut positions = Vec::with_capacity(progress.processed.load(Ordering::Relaxed));
     let mut listings = Vec::with_capacity(opened.len());
-    let mut retain_listing = |listing: &Arc<[Entry]>| -> Result<u32, ScanAbort> {
+    let mut retain_listing = |listing: &Arc<DirectoryListing>| -> Result<u32, ScanAbort> {
         let index = u32::try_from(listings.len()).map_err(|_| ScanAbort::RowCapacity)?;
         u32::try_from(listing.len()).map_err(|_| ScanAbort::RowCapacity)?;
         // Keep partially read listings even if they cannot be reused on a later scan.
@@ -3276,20 +3285,21 @@ fn directory_layout(
             listing: *listing,
             offset: offset as u32,
         });
-        if can_descend(entry) {
-            let error = failed.get(&entry.path);
+        if row_can_descend(entry) {
+            let path = entry.directory_path().expect("directory row path");
+            let error = failed.get(path);
             if let Some(error) = error {
                 issues.record(error);
             }
-            if let Some(child) = opened.get(&entry.path) {
+            if let Some(child) = opened.get(path) {
                 stack.push((
-                    &entry.path,
+                    path,
                     child.iter().enumerate(),
                     positions.len(),
                     retain_listing(child)?,
                 ));
             } else if error.is_some() {
-                ranges.insert(entry.path.clone(), positions.len()..positions.len());
+                ranges.insert(path.to_owned(), positions.len()..positions.len());
             }
         }
     }
@@ -3298,7 +3308,7 @@ fn directory_layout(
         timing.report("catalogue depth-first ordering");
     }
     progress.check()?;
-    let rows = Arc::new(OrderedRows::new(listings, positions));
+    let rows = Arc::new(OrderedRows::from_listings(listings, positions));
     if let Some(started) = layout {
         eprintln!(
             "altove_perf search_catalogue_layout {:.3} {}",
@@ -3318,7 +3328,7 @@ fn directory_layout(
 
 type OpenedDirectory = (
     PathBuf,
-    Arc<[Entry]>,
+    Arc<DirectoryListing>,
     Option<io::Error>,
     u64,
     Option<Arc<[u64]>>,
@@ -3405,18 +3415,18 @@ impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<
 
     fn schedule_wide<'scope>(
         &'scope self,
-        entries: Arc<[Entry]>,
+        entries: Arc<DirectoryListing>,
         scope: &rayon::Scope<'scope>,
     ) -> Option<PathBuf> {
         let children = entries
             .iter()
             .enumerate()
-            .filter_map(|(index, entry)| can_descend(entry).then_some(index))
+            .filter_map(|(index, entry)| row_can_descend(entry).then_some(index))
             .collect::<Vec<_>>();
         if children.len() < MIN_DIRECTORY_RANGE_CHILDREN {
             let mut paths = children
                 .into_iter()
-                .map(|index| entries[index].path.clone());
+                .map(|index| child_path_at(&entries, index).to_owned());
             let first = paths.next();
             for path in paths {
                 if self.stopped.load(Ordering::Relaxed) {
@@ -3439,14 +3449,14 @@ impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<
                 self.visit_range(&entries, &children[start..end], scope);
             });
         }
-        let first = entries[children[0]].path.clone();
+        let first = child_path_at(&entries, children[0]).to_owned();
         scope.spawn(move |scope| self.visit_range(&entries, &children[1..width], scope));
         Some(first)
     }
 
     fn visit_range<'scope>(
         &'scope self,
-        entries: &[Entry],
+        entries: &DirectoryListing,
         children: &[usize],
         scope: &rayon::Scope<'scope>,
     ) {
@@ -3454,24 +3464,50 @@ impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<
             if self.stopped.load(Ordering::Relaxed) {
                 return;
             }
-            self.visit(entries[index].path.clone(), scope);
+            self.visit(child_path_at(entries, index).to_owned(), scope);
         }
     }
 }
 
-fn child_paths(entries: &[Entry]) -> impl Iterator<Item = PathBuf> + '_ {
+fn child_path_at(entries: &DirectoryListing, index: usize) -> &Path {
+    entries
+        .get(index)
+        .and_then(RowRef::directory_path)
+        .expect("directory row path")
+}
+
+fn child_paths(entries: &DirectoryListing) -> impl Iterator<Item = PathBuf> + '_ {
     entries
         .iter()
-        .filter(|entry| can_descend(entry))
-        .map(|entry| entry.path.clone())
+        .filter_map(traversable_path)
+        .map(Path::to_owned)
 }
 
 fn directory_range_memory(path: &Path) -> usize {
-    size_of::<(PathBuf, Range<usize>)>() + size_of::<Arc<[Entry]>>() + path.as_os_str().len() + 8
+    size_of::<(PathBuf, Range<usize>)>()
+        + size_of::<Arc<DirectoryListing>>()
+        + path.as_os_str().len()
+        + 8
 }
 
 fn can_descend(entry: &Entry) -> bool {
     entry.kind == EntryKind::Directory && !entry.metadata.is_reparse_point()
+}
+
+fn row_can_descend(entry: RowRef<'_>) -> bool {
+    entry.kind() == EntryKind::Directory && !entry.metadata().is_reparse_point()
+}
+
+fn traversable_path(entry: RowRef<'_>) -> Option<&Path> {
+    row_can_descend(entry)
+        .then(|| entry.directory_path())
+        .flatten()
+}
+
+fn listing_memory(listing: &DirectoryListing) -> usize {
+    listing
+        .memory()
+        .saturating_add(size_of::<RowLocation>().saturating_mul(listing.len()))
 }
 
 pub(super) fn directory_pool() -> Option<&'static rayon::ThreadPool> {
@@ -3609,6 +3645,112 @@ fn read_dir(
     read_listing(path, options, progress, false).map(|(entries, error, _)| (entries, error))
 }
 
+type PackedListing = (Arc<DirectoryListing>, Option<io::Error>, Option<Arc<[u64]>>);
+
+fn read_packed_listing(
+    path: &Path,
+    options: ListingOptions,
+    progress: &ScanProgress<'_>,
+    capture_ids: bool,
+) -> Result<PackedListing, ScanAbort> {
+    let mut builder = ListingBuilder::new(path);
+    let mut first_error = None;
+    let mut ids = capture_ids.then(Vec::<u64>::new);
+    let mut charged = 0_usize;
+    let mut counted = 0_usize;
+    let opened = if capture_ids {
+        super::local_directory::read_identified(path)
+    } else {
+        super::local_directory::read(path)
+    };
+    match opened {
+        Ok(mut directory) => {
+            let cache = cache_dir()
+                .filter(|cache| listing_can_contain_cache(path, cache))
+                .map(|cache| (cache, ChildPaths::new(path)));
+            let mut scanned = 0_usize;
+            loop {
+                let Some(result) = directory.map_next(|row| {
+                    if !options.is_visible_attributes(row.metadata.attributes)
+                        || cache
+                            .as_ref()
+                            .is_some_and(|(cache, parent)| match row.name {
+                                DirectoryName::Os(name) => parent.join(name).starts_with(cache),
+                                #[cfg(windows)]
+                                DirectoryName::Wide(name) => {
+                                    use std::os::windows::ffi::OsStringExt;
+                                    parent
+                                        .join(&std::ffi::OsString::from_wide(name))
+                                        .starts_with(cache)
+                                }
+                            })
+                    {
+                        return Some(false);
+                    }
+                    let file_id = row.file_id;
+                    builder.push(row)?;
+                    if let Some(identities) = &mut ids {
+                        if let Some(id) = file_id {
+                            identities.push(id);
+                        } else {
+                            ids = None;
+                        }
+                    }
+                    Some(true)
+                }) else {
+                    break;
+                };
+                if scanned.is_multiple_of(256) {
+                    progress.check()?;
+                }
+                scanned += 1;
+                match result {
+                    Ok(Some(true)) if builder.len().is_multiple_of(128) => {
+                        let memory = builder.memory()
+                            + size_of::<RowLocation>() * builder.len()
+                            + ids
+                                .as_ref()
+                                .map_or(0, |ids| identity_memory(path, ids.capacity()));
+                        progress.record(memory.saturating_sub(charged), builder.len() - counted)?;
+                        charged = charged.max(memory);
+                        counted = builder.len();
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Err(ScanAbort::RowCapacity),
+                    Err(error) => record_listing_error(&mut first_error, error),
+                }
+            }
+        }
+        Err(error) => first_error = Some(error),
+    }
+    let completed = builder.finish();
+    let ids = ids
+        .filter(|_| first_error.is_none())
+        .map(Arc::<[u64]>::from);
+    let memory = listing_memory(&completed)
+        + ids
+            .as_ref()
+            .map_or(0, |ids| identity_memory(path, ids.len()));
+    if charged > memory {
+        progress
+            .memory
+            .fetch_sub(charged - memory, Ordering::Relaxed);
+    }
+    progress.record(memory.saturating_sub(charged), completed.len() - counted)?;
+    Ok((completed, first_error, ids))
+}
+
+fn record_listing_error(first: &mut Option<io::Error>, error: io::Error) {
+    // A permission error in this folder must not hide a later read failure
+    // when the two are reported differently.
+    if first.as_ref().is_none_or(|first| {
+        first.kind() == io::ErrorKind::PermissionDenied
+            && error.kind() != io::ErrorKind::PermissionDenied
+    }) {
+        *first = Some(error);
+    }
+}
+
 type Listing = (Vec<Entry>, Option<io::Error>, Option<Vec<u64>>);
 
 fn read_listing(
@@ -3660,16 +3802,7 @@ fn read_listing(
                 }
             }
             Ok(_) => {}
-            Err(error) => {
-                // A permission error in this folder must not hide a later
-                // read failure when the two are reported differently.
-                if first_error.as_ref().is_none_or(|first| {
-                    first.kind() == io::ErrorKind::PermissionDenied
-                        && error.kind() != io::ErrorKind::PermissionDenied
-                }) {
-                    first_error = Some(error);
-                }
-            }
+            Err(error) => record_listing_error(&mut first_error, error),
         }
     }
     progress.record(memory, entries.len() % 128)?;
@@ -3771,26 +3904,26 @@ mod tests {
         let dirs = Directories::from([
             (
                 root.clone(),
-                Arc::from([Entry::new(
+                DirectoryListing::dense(Arc::from([Entry::new(
                     directory.clone(),
                     "directory".into(),
                     EntryKind::Directory,
-                )]),
+                )])),
             ),
             (
                 left.clone(),
-                Arc::from([Entry::new(
+                DirectoryListing::dense(Arc::from([Entry::new(
                     left_link.clone(),
                     "first.txt".into(),
                     EntryKind::File,
-                )]),
+                )])),
             ),
             (
                 right.clone(),
-                Arc::from([
+                DirectoryListing::dense(Arc::from([
                     Entry::new(right_link.clone(), "second.txt".into(), EntryKind::File),
                     Entry::new(nested.clone(), "nested".into(), EntryKind::Directory),
-                ]),
+                ])),
             ),
         ]);
         let identities = checkpoint::Identities::from([
@@ -3851,7 +3984,7 @@ mod tests {
             );
             assert_eq!(
                 replay.saved_links.into_iter().collect::<HashSet<_>>(),
-                HashSet::from([(42, left_link.as_path()), (42, right_link.as_path())])
+                HashSet::from([(42, left_link.clone()), (42, right_link.clone())])
             );
         }
     }
@@ -3962,7 +4095,7 @@ mod tests {
         let key = Key::new(fixture.0.clone(), ListingOptions::default());
         let processed = AtomicUsize::new(0);
         let before = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
-        assert!(before.rows.iter().any(|row| row.path == file));
+        assert!(before.rows.iter().any(|row| row.path() == file));
 
         set_hidden(&directory);
         let mut dirty = Dirty {
@@ -3984,7 +4117,7 @@ mod tests {
             &unbounded,
         )
         .unwrap();
-        assert!(!rebased.rows.iter().any(|row| row.path == file));
+        assert!(!rebased.rows.iter().any(|row| row.path() == file));
     }
 
     #[test]
@@ -4037,7 +4170,7 @@ mod tests {
         let removed_row = before
             .rows
             .iter()
-            .position(|entry| entry.path == removed)
+            .position(|entry| entry.path() == removed)
             .unwrap();
 
         fs::remove_file(&removed).unwrap();
@@ -4139,8 +4272,8 @@ mod tests {
         let actual = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
         assert!(
             crate::search::merged_rows::merged_rows(updated.rows.iter(), &updated.delta)
-                .map(|entry| &entry.path)
-                .eq(actual.rows.iter().map(|entry| &entry.path))
+                .map(RowRef::path)
+                .eq(actual.rows.iter().map(RowRef::path))
         );
 
         let rebased = scan(
@@ -4157,8 +4290,8 @@ mod tests {
             rebased
                 .rows
                 .iter()
-                .map(|entry| &entry.path)
-                .eq(actual.rows.iter().map(|entry| &entry.path))
+                .map(RowRef::path)
+                .eq(actual.rows.iter().map(RowRef::path))
         );
 
         fs::rename(&right, root.join("right-renamed")).unwrap();
@@ -4173,8 +4306,8 @@ mod tests {
         let actual = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
         assert!(
             crate::search::merged_rows::merged_rows(renamed.rows.iter(), &renamed.delta)
-                .map(|entry| &entry.path)
-                .eq(actual.rows.iter().map(|entry| &entry.path))
+                .map(RowRef::path)
+                .eq(actual.rows.iter().map(RowRef::path))
         );
     }
 
@@ -4198,7 +4331,7 @@ mod tests {
             .map(|(parent, entries)| {
                 let ids: Arc<[_]> = entries
                     .iter()
-                    .map(|entry| super::super::local_directory::file_id(&entry.path).unwrap())
+                    .map(|entry| super::super::local_directory::file_id(&entry.path()).unwrap())
                     .collect();
                 (parent.clone(), ids)
             })
@@ -4333,11 +4466,11 @@ mod tests {
         let visible = root.join("visible.txt");
         let mut opened = Directories::from([(
             root.clone(),
-            Arc::from([
+            DirectoryListing::dense(Arc::from([
                 Entry::new(denied.clone(), "denied".into(), EntryKind::Directory),
                 Entry::new(broken.clone(), "broken".into(), EntryKind::Directory),
                 Entry::new(visible.clone(), "visible.txt".into(), EntryKind::File),
-            ]),
+            ])),
         )]);
         let processed = AtomicUsize::new(3);
         let progress = ScanProgress {
@@ -4349,7 +4482,7 @@ mod tests {
         let mut incomplete =
             HashMap::from([(denied, io::Error::from(io::ErrorKind::PermissionDenied))]);
         let layout = directory_layout(&root, &opened, &incomplete, &progress).unwrap();
-        assert_eq!(layout.rows[2].path, visible);
+        assert_eq!(layout.rows.get(2).unwrap().path(), visible);
         assert_eq!(layout.coverage.denied, 1);
         assert!(layout.coverage.warning.is_none());
         assert!(layout.coverage.is_partial());
@@ -4357,20 +4490,23 @@ mod tests {
         let partial = broken.join("partial.txt");
         opened.insert(
             broken.clone(),
-            Arc::from([Entry::new(
+            DirectoryListing::dense(Arc::from([Entry::new(
                 partial.clone(),
                 "partial.txt".into(),
                 EntryKind::File,
-            )]),
+            )])),
         );
         incomplete.insert(broken.clone(), io::Error::other("directory read failed"));
         processed.store(4, Ordering::Relaxed);
         let layout = directory_layout(&root, &opened, &incomplete, &progress).unwrap();
         assert_eq!(layout.ranges[&broken], 2..3);
-        assert!(std::ptr::eq(&layout.rows[2], &opened[&broken][0]));
+        assert!(std::ptr::eq(
+            layout.rows.get(2).unwrap().as_entry().unwrap(),
+            opened[&broken].get(0).unwrap().as_entry().unwrap()
+        ));
         opened.remove(&broken);
-        assert_eq!(layout.rows[2].path, partial);
-        assert_eq!(layout.rows[3].path, visible);
+        assert_eq!(layout.rows.get(2).unwrap().path(), partial);
+        assert_eq!(layout.rows.get(3).unwrap().path(), visible);
         assert_eq!(layout.coverage.denied, 1);
         assert!(
             layout
@@ -4380,7 +4516,8 @@ mod tests {
                 .contains("directory read failed")
         );
 
-        let unreadable_root = Directories::from([(root.clone(), Arc::from([]))]);
+        let unreadable_root =
+            Directories::from([(root.clone(), DirectoryListing::dense(Arc::from([])))]);
         let incomplete = HashMap::from([(
             root.clone(),
             io::Error::from(io::ErrorKind::PermissionDenied),
@@ -4485,12 +4622,12 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let base = &before
+        let base = before
             .rows
             .iter()
-            .find(|entry| entry.path == file)
+            .find(|entry| entry.path() == file)
             .unwrap()
-            .metadata;
+            .metadata();
         fs::write(&file, b"new file length").unwrap();
         let mut changed = dirty(file.clone());
         assert!(
@@ -4567,9 +4704,9 @@ mod tests {
             rebuilt
                 .rows
                 .iter()
-                .find(|entry| entry.path == file)
+                .find(|entry| entry.path() == file)
                 .unwrap()
-                .metadata
+                .metadata()
                 .size,
             Some(19)
         );
@@ -4616,21 +4753,16 @@ mod tests {
         let mut merged = Vec::new();
         for index in 0..=second.rows.len() {
             while let Some(row) = added.next_if(|row| row.anchor == index) {
-                merged.push(&row.entry.path);
+                merged.push(row.entry.path.as_path().into());
             }
             if let Some(row) = second.rows.get(index)
                 && !second.delta.removed.contains(index as u32)
             {
-                merged.push(&row.path);
+                merged.push(row.path());
             }
         }
         let actual = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
-        assert!(
-            merged
-                .iter()
-                .copied()
-                .eq(actual.rows.iter().map(|row| &row.path))
-        );
+        assert!(merged.into_iter().eq(actual.rows.iter().map(RowRef::path)));
 
         let rebased = scan(
             &key,
@@ -4643,7 +4775,13 @@ mod tests {
         .unwrap();
         assert!(rebased.delta.added.is_empty() && rebased.delta.removed.is_empty());
         assert!(rebased.can_save_listings());
-        assert!(rebased.rows.iter().eq(actual.rows.iter()));
+        assert!(
+            rebased
+                .rows
+                .iter()
+                .map(RowRef::to_entry)
+                .eq(actual.rows.iter().map(RowRef::to_entry))
+        );
     }
 
     #[test]
@@ -4737,8 +4875,8 @@ mod tests {
             snapshot
                 .rows
                 .iter()
-                .map(|entry| &entry.path)
-                .eq(&depth_first)
+                .map(RowRef::path)
+                .eq(depth_first.into_iter().map(std::borrow::Cow::<Path>::Owned))
         );
         assert_eq!(processed.load(Ordering::Relaxed), 48);
         assert_eq!(snapshot.directories.len(), 33);
@@ -4767,7 +4905,7 @@ mod tests {
                 .map(|entry| Entry::from_dir_entry(&entry.unwrap()).unwrap())
                 .collect::<Vec<_>>();
             entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-            Ok((path, entries.into(), None, 0, None))
+            Ok((path, DirectoryListing::dense(entries.into()), None, 0, None))
         })
         .unwrap();
         assert_eq!(folders.iter().map(Vec::len).sum::<usize>(), 4);
@@ -4810,7 +4948,13 @@ mod tests {
                     Vec::new()
                 };
                 let error = (path == denied).then(|| io::ErrorKind::PermissionDenied.into());
-                Ok((path, entries.into(), error, 0, None))
+                Ok((
+                    path,
+                    DirectoryListing::dense(entries.into()),
+                    error,
+                    0,
+                    None,
+                ))
             };
             let run = |ranged| {
                 let mut opened = Directories::new();
@@ -4837,7 +4981,13 @@ mod tests {
             };
             let serial_schedule = run(false);
             let ranged_schedule = run(true);
-            assert!(serial_schedule.rows.iter().eq(ranged_schedule.rows.iter()));
+            assert!(
+                serial_schedule
+                    .rows
+                    .iter()
+                    .map(RowRef::to_entry)
+                    .eq(ranged_schedule.rows.iter().map(RowRef::to_entry))
+            );
             assert_eq!(serial_schedule.ranges, ranged_schedule.ranges);
             assert_eq!(serial_schedule.coverage, ranged_schedule.coverage);
             assert_eq!(ranged_schedule.coverage.denied, 1);
@@ -5076,7 +5226,7 @@ mod tests {
             snapshot
                 .rows
                 .iter()
-                .any(|entry| entry.path == branch.join("present.txt"))
+                .any(|entry| entry.path() == branch.join("present.txt"))
         );
 
         let mut pending = scope.state.lock().unwrap().dirty.take().unwrap();
@@ -5155,7 +5305,7 @@ mod tests {
                 Some(&mut coverage),
             )
             .unwrap();
-            assert!(snapshot.rows.iter().any(|entry| entry.path == added));
+            assert!(snapshot.rows.iter().any(|entry| entry.path() == added));
             assert!(Arc::ptr_eq(
                 &snapshot.directories[&sibling],
                 &previous.directories[&sibling],
@@ -5179,9 +5329,17 @@ mod tests {
             fixture.0.clone(),
             ListingOptions::default(),
         )));
-        let directory = fs::read_dir(&fixture.0).unwrap().next().unwrap().unwrap();
-        let exact = entry_memory(&Entry::from_dir_entry(&directory).unwrap())
-            + directory_range_memory(&fixture.0);
+        let processed = AtomicUsize::new(0);
+        let exact = scan(
+            &scope.key,
+            None,
+            &Dirty::all(),
+            &processed,
+            &|| false,
+            &unbounded,
+        )
+        .unwrap()
+        .memory;
         assert!(rebuild_scope(&scope, &|| false, &|| exact - 1).is_none());
         {
             let mut state = scope.state.lock().unwrap();
@@ -5196,7 +5354,7 @@ mod tests {
         assert!(state.reconcile_memory_limit(exact).is_none());
         let evicted = state.reconcile_memory_limit(exact - 1).unwrap();
         assert_eq!(evicted.memory, exact);
-        assert_eq!(evicted.rows[0].path, result);
+        assert_eq!(evicted.rows.get(0).unwrap().path(), result);
         assert!(state.snapshot.is_none());
         assert_eq!(state.direct, Some(DirectReason::MemoryLimit(exact - 1)));
     }
@@ -5243,7 +5401,10 @@ mod tests {
         }
         assert!(rebuild_scope(&scope, &|| false, &unbounded).is_some());
         let state = scope.state.lock().unwrap();
-        assert_eq!(state.snapshot.as_ref().unwrap().rows[0].path, result);
+        assert_eq!(
+            state.snapshot.as_ref().unwrap().rows.get(0).unwrap().path(),
+            result
+        );
     }
 
     #[test]
@@ -5346,18 +5507,22 @@ mod tests {
                 })
             });
             let first = wait.recv_timeout(Duration::from_secs(3)).and_then(|()| {
-                scope.preview_listing(&[
-                    Entry::new(
-                        root.join("monthlyreport.txt"),
-                        "monthlyreport.txt".into(),
-                        EntryKind::File,
-                    ),
-                    Entry::new(
-                        root.join("Report.txt"),
-                        "Report.txt".into(),
-                        EntryKind::File,
-                    ),
-                ]);
+                scope.preview_listing(
+                    [
+                        Entry::new(
+                            root.join("monthlyreport.txt"),
+                            "monthlyreport.txt".into(),
+                            EntryKind::File,
+                        ),
+                        Entry::new(
+                            root.join("Report.txt"),
+                            "Report.txt".into(),
+                            EntryKind::File,
+                        ),
+                    ]
+                    .iter()
+                    .map(RowRef::from),
+                );
                 visible.recv_timeout(Duration::from_secs(3))
             });
             request.cancelled.store(true, Ordering::Relaxed);
@@ -5406,14 +5571,14 @@ mod tests {
             &original.directories[&unchanged],
             &updated.directories[&unchanged]
         ));
-        assert!(updated.rows.iter().any(|row| row.path == after));
+        assert!(updated.rows.iter().any(|row| row.path() == after));
         assert!(
             updated
                 .rows
                 .iter()
-                .any(|row| row.path == from.join("alias.txt"))
+                .any(|row| row.path() == from.join("alias.txt"))
         );
-        assert!(!updated.rows.iter().any(|row| row.path == before));
+        assert!(!updated.rows.iter().any(|row| row.path() == before));
     }
 
     #[test]
