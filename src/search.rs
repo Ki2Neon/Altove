@@ -1,5 +1,6 @@
 use std::{
     borrow::{Borrow, Cow},
+    cell::LazyCell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, VecDeque},
     fs, io,
@@ -2029,20 +2030,26 @@ impl MatchMode<'_> {
         if comparable == *query {
             return Some((3, 0));
         }
-        let extension_dot = is_file
-            .then(|| Path::new(comparable).extension())
-            .flatten()
-            .and_then(|part| part.to_str())
-            .filter(|part| !part.is_empty())
-            .map(|part| comparable.len() - part.len() - 1);
+        let extension_dot = LazyCell::new(|| {
+            if !is_file {
+                return None;
+            }
+            let extension = Path::new(comparable).extension()?.to_str()?;
+            (!extension.is_empty()).then(|| comparable.len() - extension.len() - 1)
+        });
         terms
             .iter()
-            .all(|term| contains_term(comparable, term, *target == Target::Path, extension_dot))
+            .all(|term| contains_term(comparable, term, *target == Target::Path, || *extension_dot))
             .then_some((2, 0))
     }
 }
 
-fn contains_term(text: &str, term: &str, path: bool, extension_dot: Option<usize>) -> bool {
+fn contains_term(
+    text: &str,
+    term: &str,
+    path: bool,
+    extension_dot: impl Fn() -> Option<usize>,
+) -> bool {
     let boundary = |character: char| {
         character.is_whitespace()
             || (path
@@ -2052,13 +2059,18 @@ fn contains_term(text: &str, term: &str, path: bool, extension_dot: Option<usize
     while let Some(found) = text[offset..].find(term) {
         let start = offset + found;
         let end = start + term.len();
-        let starts_term = start == 0
-            || extension_dot.is_some_and(|dot| dot + 1 == start)
-            || text[..start].chars().next_back().is_some_and(boundary);
-        let ends_term = end == text.len()
-            || extension_dot == Some(end)
-            || text[end..].chars().next().is_some_and(boundary);
+        let previous = text[..start].chars().next_back();
+        let next = text[end..].chars().next();
+        let starts_term = previous.is_none_or(boundary);
+        let ends_term = next.is_none_or(boundary);
         if starts_term && ends_term {
+            return true;
+        }
+        // Only an occurrence with one complete boundary can use the extension.
+        if (starts_term || ends_term)
+            && let Some(dot) = extension_dot()
+            && ((starts_term && dot == end) || (ends_term && dot + 1 == start))
+        {
             return true;
         }
         // A failed occurrence can overlap one beginning after a boundary

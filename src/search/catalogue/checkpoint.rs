@@ -10,11 +10,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::{Directories, Entry, EntryKind, EntryMetadata, ScanProgress, Snapshot, entry_memory};
-use crate::search::{journal, resident_watch};
+use crate::search::{disk_index, journal, resident_watch};
 
 const VERSION: u8 = 2;
 const PAGE_ROWS: usize = 256;
@@ -332,10 +331,10 @@ fn parse_bundle(root: &Path, bytes: &[u8], progress: &ScanProgress<'_>) -> Optio
 pub(super) fn restore(
     root: &Path,
     stamp: &Stamp,
-    pages: Vec<Vec<u8>>,
+    pages: disk_index::CataloguePages<'_>,
     should_stop: &(dyn Fn() -> bool + Sync),
     limit: &(dyn Fn() -> usize + Sync),
-) -> Option<Snapshot> {
+) -> Result<Option<Snapshot>, String> {
     let processed = AtomicUsize::new(0);
     let progress = ScanProgress {
         memory: AtomicUsize::new(0),
@@ -343,59 +342,61 @@ pub(super) fn restore(
         should_stop,
         limit,
     };
-    let decode = |bytes: Vec<u8>| parse_bundle(root, &bytes, &progress);
-    let bundles: Vec<Option<Vec<Page>>> = if pages.len() >= 2
-        && let Some(pool) = super::directory_pool()
-    {
-        pool.install(|| pages.into_par_iter().map(decode).collect())
-    } else {
-        pages.into_iter().map(decode).collect()
-    };
-    let pages = bundles.into_iter().collect::<Option<Vec<_>>>()?;
+    let pages = pages.decode(
+        |bytes| parse_bundle(root, bytes, &progress),
+        super::directory_pool(),
+    )?;
+    Ok(pages.and_then(|pages| assemble(root, stamp, pages, progress)))
+}
+
+fn assemble(
+    root: &Path,
+    stamp: &Stamp,
+    pages: Vec<Vec<Page>>,
+    progress: ScanProgress<'_>,
+) -> Option<Snapshot> {
     let count = pages.iter().map(Vec::len).sum();
-    let mut folders = HashMap::with_capacity(stamp.directories.min(count));
+    let capacity = stamp.directories.min(count);
+    let mut directories = HashMap::with_capacity(capacity);
+    let mut files = HashMap::with_capacity(capacity);
     let mut denied = HashMap::new();
-    for Page {
+    let mut pages = pages.into_iter().flatten().peekable();
+    while let Some(Page {
         path,
         start,
         mut rows,
         mut ids,
         denied: error,
-    } in pages.into_iter().flatten()
+    }) = pages.next()
     {
-        if let Some(error) = error {
-            if folders.contains_key(&path) || denied.insert(path, error).is_some() {
-                return None;
-            }
-            continue;
-        }
-        if denied.contains_key(&path) {
+        progress.check().ok()?;
+        if start != 0 || directories.contains_key(&path) || denied.contains_key(&path) {
             return None;
         }
-        if start == 0 {
-            if folders.insert(path, (rows, ids)).is_some() {
-                return None;
-            }
-        } else {
-            let (listing, file_ids) = folders.get_mut(&path)?;
-            if rows.is_empty() || !start.is_multiple_of(PAGE_ROWS) || listing.len() != start {
-                return None;
-            }
-            listing.append(&mut rows);
-            file_ids.append(&mut ids);
+        if let Some(error) = error {
+            denied.insert(path, error);
+            continue;
         }
-    }
-    if folders.len() != stamp.directories
-        || !folders.contains_key(root)
-        || processed.load(Ordering::Relaxed) != stamp.rows
-    {
-        return None;
-    }
-    let mut directories = HashMap::with_capacity(folders.len());
-    let mut files = HashMap::with_capacity(folders.len());
-    for (path, (rows, ids)) in folders {
+        // The writer emits all continuation pages of a directory consecutively.
+        while let Some(page) = pages.next_if(|page| page.start != 0) {
+            if page.path != path
+                || page.rows.is_empty()
+                || !page.start.is_multiple_of(PAGE_ROWS)
+                || rows.len() != page.start
+            {
+                return None;
+            }
+            rows.extend(page.rows);
+            ids.extend(page.ids);
+        }
         files.insert(path.clone(), ids.into());
         directories.insert(path, rows.into());
+    }
+    if directories.len() != stamp.directories
+        || !directories.contains_key(root)
+        || progress.processed.load(Ordering::Relaxed) != stamp.rows
+    {
+        return None;
     }
     Some(Snapshot {
         directories: Arc::new(directories),
@@ -455,5 +456,45 @@ mod tests {
         let mut unexpected = bytes;
         unexpected.push(0);
         assert!(parse_page(root, &unexpected, &progress).is_none());
+    }
+
+    #[test]
+    fn checkpoint_assembles_directory_continuation_across_bundles() {
+        let root = Path::new("root");
+        let total = PAGE_ROWS + 1;
+        let listing: Arc<[Entry]> = (0..total)
+            .map(|number| {
+                let name = format!("{number}.txt");
+                Entry::new(root.join(&name), name.into(), EntryKind::File)
+            })
+            .collect();
+        let directories = HashMap::from([(root.to_owned(), listing.clone())]);
+        let ids: Arc<[u64]> = (1..=total as u64).collect();
+        let file_identities = FileIdentities {
+            files: HashMap::from([(root.to_owned(), ids.clone())]),
+            denied: HashMap::new(),
+        };
+        let stamp = Stamp {
+            watch: serde_json::from_value(serde_json::json!({"watch": vec![0; 16], "sequence": 0}))
+                .unwrap(),
+            journal: None,
+            version: VERSION,
+            directories: 1,
+            rows: total,
+            memory: usize::MAX,
+        };
+        let processed = AtomicUsize::new(0);
+        let progress = ScanProgress {
+            memory: AtomicUsize::new(0),
+            processed: &processed,
+            should_stop: &|| false,
+            limit: &|| usize::MAX,
+        };
+        let pages = records(root, &directories, &file_identities)
+            .map(|record| vec![parse_page(root, &record, &progress).unwrap()])
+            .collect();
+        let restored = assemble(root, &stamp, pages, progress).unwrap();
+        assert_eq!(restored.directories[root], listing);
+        assert_eq!(restored.file_identities.unwrap().files[root], ids);
     }
 }

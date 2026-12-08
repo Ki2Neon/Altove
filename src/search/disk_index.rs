@@ -7,7 +7,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -346,18 +346,13 @@ pub(super) fn has_scope(root: &Path, options: ListingOptions) -> bool {
     result.unwrap_or(false)
 }
 
-pub(super) struct SavedCatalogue {
-    pub(super) checkpoint: Vec<u8>,
-    pub(super) pages: Vec<Vec<u8>>,
-}
-
-pub(super) fn load_catalogue(
+pub(super) fn load_catalogue<T>(
     root: &Path,
     options: ListingOptions,
     max_bytes: usize,
-    should_stop: impl Fn() -> bool,
-    validate: impl FnOnce(&[u8]) -> bool,
-) -> Result<Option<SavedCatalogue>> {
+    should_stop: impl Fn() -> bool + Sync,
+    decode: impl FnOnce(&[u8], CataloguePages<'_>) -> Result<Option<T>>,
+) -> Result<Option<T>> {
     if !enabled() || should_stop() {
         return Ok(None);
     }
@@ -370,20 +365,20 @@ pub(super) fn load_catalogue(
         return Ok(None);
     }
     let stop = || should_stop() || !enabled() || revision() != epoch;
-    let saved = read_catalogue(&db, &scope, max_bytes, stop, validate)?;
+    let saved = read_catalogue(&db, &scope, max_bytes, stop, decode)?;
     if saved.is_some() {
         touch(&scope);
     }
     Ok(saved)
 }
 
-fn read_catalogue(
+fn read_catalogue<T>(
     db: &Database,
     scope: &[u8],
     max_bytes: usize,
-    should_stop: impl Fn() -> bool,
-    validate: impl FnOnce(&[u8]) -> bool,
-) -> Result<Option<SavedCatalogue>> {
+    should_stop: impl Fn() -> bool + Sync,
+    decode: impl FnOnce(&[u8], CataloguePages<'_>) -> Result<Option<T>>,
+) -> Result<Option<T>> {
     let transaction = db.begin_read().map_err(message)?;
     let Some(saved) = manifest(&transaction, scope)? else {
         return Ok(None);
@@ -392,7 +387,7 @@ fn read_catalogue(
         return Ok(None);
     }
     let table = transaction.open_table(CATALOGUE_PAGES).map_err(message)?;
-    let mut key = block_key(scope, 0);
+    let key = block_key(scope, 0);
     let header = table
         .get(key.as_slice())
         .map_err(message)?
@@ -404,7 +399,7 @@ fn read_catalogue(
     if page_count == 0 || checkpoint.is_empty() || checkpoint.len() > CHECKPOINT_LIMIT {
         return Err(invalid());
     }
-    let Some(mut remaining) = max_bytes
+    let Some(remaining) = max_bytes
         .checked_sub(checkpoint.len())
         .and_then(|bytes| bytes.checked_sub(page_count.checked_mul(size_of::<Vec<u8>>())?))
     else {
@@ -413,43 +408,105 @@ fn read_catalogue(
     if page_count as u64 > saved.1 / (key.len() + size_of::<u32>() + 1) as u64 {
         return Err(invalid());
     }
-    if !validate(checkpoint) || should_stop() {
+    if should_stop() {
         return Ok(None);
     }
-    let mut pages = Vec::new();
-    let end = prefix_end(scope)?;
-    let start = block_key(scope, 1);
-    let mut records = table
-        .range(start.as_slice()..end.as_slice())
-        .map_err(message)?;
-    for index in 1..=page_count {
-        if should_stop() {
-            return Ok(None);
-        }
-        set_block_key(&mut key, scope.len(), index as u64);
-        let (record, page) = records.next().ok_or_else(invalid)?.map_err(message)?;
-        let page = checked_record(key.as_slice(), page.value())?;
-        if record.value() != key.as_slice() || page.is_empty() || page.len() > CATALOGUE_PAGE_LIMIT
-        {
-            return Err(invalid());
-        }
-        let Some(available) = remaining.checked_sub(page.len()) else {
-            return Ok(None);
+    let pages = CataloguePages {
+        table: &table,
+        scope,
+        count: page_count,
+        remaining: AtomicUsize::new(remaining),
+        should_stop: &should_stop,
+    };
+    let restored = decode(checkpoint, pages)?;
+    Ok(restored.filter(|_| !should_stop()))
+}
+
+pub(super) struct CataloguePages<'a> {
+    table: &'a ReadOnlyTable<&'static [u8], &'static [u8]>,
+    scope: &'a [u8],
+    count: usize,
+    remaining: AtomicUsize,
+    should_stop: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl CataloguePages<'_> {
+    pub(super) fn decode<T: Send>(
+        self,
+        decode: impl Fn(&[u8]) -> Option<T> + Sync,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<Option<Vec<T>>> {
+        // Use contiguous ranges in the same read transaction. Each decoder
+        // borrows the checked page directly from its database guard.
+        let batch_size = pool.map_or(self.count, |pool| {
+            self.count.div_ceil(pool.current_num_threads()).max(8)
+        });
+        let batches = self.count.div_ceil(batch_size);
+        let read = |batch: usize| {
+            let first = batch * batch_size + 1;
+            let last = self.count.min(first + batch_size - 1);
+            let start = block_key(self.scope, first as u64);
+            let end = if last == self.count {
+                prefix_end(self.scope)?
+            } else {
+                block_key(self.scope, (last + 1) as u64)
+            };
+            let mut records = self
+                .table
+                .range(start.as_slice()..end.as_slice())
+                .map_err(message)?;
+            let mut decoded = Vec::new();
+            decoded
+                .try_reserve_exact(last - first + 1)
+                .map_err(message)?;
+            let mut key = start.clone();
+            for index in first..=last {
+                if (self.should_stop)() {
+                    return Ok(None);
+                }
+                set_block_key(&mut key, self.scope.len(), index as u64);
+                let (record, page) = records.next().ok_or_else(invalid)?.map_err(message)?;
+                let page = checked_record(key.as_slice(), page.value())?;
+                if record.value() != key.as_slice()
+                    || page.is_empty()
+                    || page.len() > CATALOGUE_PAGE_LIMIT
+                {
+                    return Err(invalid());
+                }
+                if self
+                    .remaining
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                        remaining.checked_sub(page.len())
+                    })
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                let Some(page) = decode(page) else {
+                    return Ok(None);
+                };
+                decoded.push(page);
+            }
+            if records.next().is_some() {
+                return Err(invalid());
+            }
+            Ok(Some(decoded))
         };
-        remaining = available;
-        if pages.len() == pages.capacity() {
-            let reserve = pages.len().max(256).min(page_count - pages.len());
-            pages.try_reserve_exact(reserve).map_err(message)?;
-        }
-        pages.push(page.to_vec());
+        let groups = if let Some(pool) = pool.filter(|_| batches > 1) {
+            pool.install(|| {
+                (0..batches)
+                    .into_par_iter()
+                    .map(read)
+                    .collect::<Result<Vec<_>>>()
+            })?
+        } else {
+            (0..batches).map(read).collect::<Result<Vec<_>>>()?
+        };
+        Ok(groups
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .map(|groups| groups.into_iter().flatten().collect()))
     }
-    if records.next().is_some() {
-        return Err(invalid());
-    }
-    Ok((!should_stop()).then(|| SavedCatalogue {
-        checkpoint: checkpoint.to_vec(),
-        pages,
-    }))
 }
 
 fn block_key(scope: &[u8], block: u64) -> Vec<u8> {
@@ -2197,8 +2254,17 @@ mod tests {
             }
         };
         let checkpoint = b"first";
-        let accept = |header: &[u8]| header == checkpoint;
-        let pages = [vec![1, 2], vec![3, 4, 5]];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let accept = |header: &[u8], pages: CataloguePages<'_>| {
+            assert_eq!(header, checkpoint);
+            pages.decode(|page| Some(page.to_vec()), Some(&pool))
+        };
+        let pages: Vec<_> = (0..25)
+            .map(|page| vec![page; usize::from(page) + 1])
+            .collect();
         let bytes = checkpoint.len()
             + pages.iter().map(Vec::len).sum::<usize>()
             + pages.len() * size_of::<Vec<u8>>();
@@ -2246,26 +2312,51 @@ mod tests {
                 .is_none()
         );
         assert!(
-            read_catalogue(
+            read_catalogue::<()>(
                 &db,
                 &scope,
                 bytes,
                 || true,
-                |_| panic!("cancelled checkpoint read")
+                |_, _| panic!("cancelled checkpoint read")
             )
             .unwrap()
             .is_none()
         );
         assert!(
-            read_catalogue(&db, &scope, bytes, || false, |_| false)
-                .unwrap()
-                .is_none()
+            read_catalogue(
+                &db,
+                &scope,
+                bytes,
+                || false,
+                |_, _| Ok::<Option<()>, _>(None)
+            )
+            .unwrap()
+            .is_none()
         );
         let saved = read_catalogue(&db, &scope, bytes, || false, accept)
             .unwrap()
             .unwrap();
-        assert_eq!(saved.checkpoint, checkpoint);
-        assert_eq!(saved.pages, pages);
+        assert_eq!(saved, pages);
+
+        let cancelled = AtomicBool::new(false);
+        let stopped = read_catalogue(
+            &db,
+            &scope,
+            bytes,
+            || cancelled.load(Ordering::Relaxed),
+            |_, pages| {
+                pages.decode(
+                    |_| {
+                        assert!(!cancelled.swap(true, Ordering::Relaxed));
+                        Some(())
+                    },
+                    None,
+                )
+            },
+        )
+        .unwrap();
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(stopped.is_none());
 
         let mut replacement = new_build();
         replacement.save_catalogue(b"cancelled", [vec![8]]).unwrap();
@@ -2273,9 +2364,8 @@ mod tests {
         assert_eq!(
             read_catalogue(&db, &scope, bytes, || false, accept)
                 .unwrap()
-                .unwrap()
-                .checkpoint,
-            checkpoint
+                .unwrap(),
+            pages
         );
 
         let transaction = db.begin_write().unwrap();

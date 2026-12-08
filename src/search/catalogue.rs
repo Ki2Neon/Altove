@@ -915,7 +915,19 @@ fn rebuild_scope(
     let snapshot = watch_ready.then(|| {
         if resident.is_some() && previous.is_none() {
             let elapsed = Instant::now();
-            let restored = restore_catalogue(scope, preempt, limit, &mut coverage);
+            let preempted = AtomicBool::new(false);
+            let stop_restore = || {
+                if preempt() {
+                    preempted.store(true, Ordering::Relaxed);
+                }
+                preempted.load(Ordering::Relaxed)
+            };
+            let restored = restore_catalogue(scope, &stop_restore, limit, &mut coverage);
+            if preempted.load(Ordering::Relaxed) {
+                // A foreground request may arrive while workers are yielding.
+                // Retry the checkpoint with that demand before starting a walk.
+                return Err(ScanAbort::Preempted);
+            }
             if std::env::var_os("ALTOVE_PERF").is_some() {
                 let event = if restored.is_some() {
                     "search_checkpoint_restored"
@@ -1061,31 +1073,29 @@ fn restore_catalogue(
     let trace = std::env::var_os("ALTOVE_PERF").is_some();
     let started = Instant::now();
     let root = &scope.key.root;
-    let mut replay = None;
     let mut gate = "database";
-    let saved =
-        super::disk_index::load_catalogue(root, scope.key.options(), limit(), preempt, |header| {
+    let saved = super::disk_index::load_catalogue(
+        root,
+        scope.key.options(),
+        limit(),
+        preempt,
+        |header, pages| {
             gate = "header";
-            replay = checkpoint::Stamp::parse(header, limit()).and_then(|stamp| {
-                gate = "watch";
-                super::resident_watch::changes(root, &stamp.watch)
-            });
-            if replay.is_some() {
-                gate = "pages";
-            }
-            replay.is_some()
-        });
-    let Some(saved) = saved.ok().flatten() else {
+            let Some(stamp) = checkpoint::Stamp::parse(header, limit()) else {
+                return Ok(None);
+            };
+            gate = "watch";
+            let Some((cursor, paths)) = super::resident_watch::changes(root, &stamp.watch) else {
+                return Ok(None);
+            };
+            gate = "decode";
+            Ok(checkpoint::restore(root, &stamp, pages, preempt, limit)?
+                .map(|snapshot| (stamp, cursor, paths, snapshot)))
+        },
+    );
+    let Some((stamp, mut cursor, mut paths, mut snapshot)) = saved.ok().flatten() else {
         if trace {
             eprintln!("altove_perf search_checkpoint_unavailable {gate}");
-        }
-        return None;
-    };
-    let stamp = checkpoint::Stamp::parse(&saved.checkpoint, limit())?;
-    let (mut cursor, mut paths) = replay?;
-    let Some(mut snapshot) = checkpoint::restore(root, &stamp, saved.pages, preempt, limit) else {
-        if trace {
-            eprintln!("altove_perf search_checkpoint_unavailable decode");
         }
         return None;
     };
