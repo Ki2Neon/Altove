@@ -5,7 +5,7 @@ use std::{
     mem::size_of,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -16,7 +16,10 @@ use rayon::prelude::*;
 use regex_syntax::hir::{Class, Hir, HirKind};
 use roaring::RoaringBitmap;
 
-use super::{Filter, IndexMemoryLimits, Target, entry_text, index_memory_limits};
+use super::{
+    Filter, IndexMemoryLimits, Target, entry_text, index_memory_limits,
+    rows::{Rows, WeakRows},
+};
 use crate::browser::{Entry, EntryKind};
 
 const PARALLEL_BUILD_ROWS: usize = 16_384;
@@ -52,24 +55,32 @@ static BUILD_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
 });
 
 struct Scope {
-    entries: Arc<[Entry]>,
+    entries: Rows,
     path_root: Option<PathBuf>,
+}
+
+impl Scope {
+    fn build_pool(&self) -> Option<&'static rayon::ThreadPool> {
+        (self.entries.len() >= PARALLEL_BUILD_ROWS)
+            .then(|| BUILD_POOL.as_ref())
+            .flatten()
+    }
 }
 
 #[derive(Clone)]
 struct ScopeKey {
-    source: Weak<[Entry]>,
+    source: WeakRows,
     path_root: Option<PathBuf>,
 }
 
 impl ScopeKey {
-    fn matches(&self, source: &Weak<[Entry]>, path_root: Option<&Path>) -> bool {
-        Weak::ptr_eq(&self.source, source) && self.path_root.as_deref() == path_root
+    fn matches(&self, source: &WeakRows, path_root: Option<&Path>) -> bool {
+        self.source.ptr_eq(source) && self.path_root.as_deref() == path_root
     }
 }
 
 struct Cached {
-    source: Weak<[Entry]>,
+    source: WeakRows,
     path_root: Option<PathBuf>,
     index: Option<Arc<Index>>,
     bytes: usize,
@@ -153,7 +164,7 @@ impl Cache {
         let bytes = overhead + index.as_ref().map_or(0, |index| index.bytes);
         self.reserve(bytes, limits.candidate_cache);
         self.scopes.push_back(Cached {
-            source: Arc::downgrade(&scope.entries),
+            source: scope.entries.downgrade(),
             path_root: scope.path_root,
             index,
             bytes,
@@ -166,7 +177,7 @@ struct BuildBudget<'a> {
     used: AtomicUsize,
     interrupted: AtomicBool,
     cache: Option<&'a Mutex<Cache>>,
-    source: Option<&'a Weak<[Entry]>>,
+    source: Option<&'a WeakRows>,
 }
 
 impl<'a> BuildBudget<'a> {
@@ -247,7 +258,7 @@ static CACHE: LazyLock<Option<Mutex<Cache>>> = LazyLock::new(|| {
                 budget.source = Some(&key.source);
                 #[cfg(test)]
                 let started = trace.then(std::time::Instant::now);
-                let index = Index::build(&scope, &budget).map(Arc::new);
+                let index = Index::build(&scope, &budget, scope.build_pool()).map(Arc::new);
                 #[cfg(test)]
                 if let Some(started) = started {
                     let status = if !budget.active() {
@@ -285,15 +296,17 @@ pub(super) fn memory_limit_changed() {
     }
 }
 
-pub(super) fn lookup(entries: &Arc<[Entry]>, path_root: Option<&Path>) -> Option<Arc<Index>> {
+pub(super) fn lookup(entries: &Rows, path_root: Option<&Path>) -> Option<Arc<Index>> {
     if u32::try_from(entries.len()).is_err() {
         return None;
     }
     let mut cache = CACHE.as_ref()?.lock().unwrap();
-    let source = Arc::downgrade(entries);
-    if let Some(at) = cache.scopes.iter().position(|saved| {
-        Weak::ptr_eq(&saved.source, &source) && saved.path_root.as_deref() == path_root
-    }) {
+    let source = entries.downgrade();
+    if let Some(at) = cache
+        .scopes
+        .iter()
+        .position(|saved| saved.source.ptr_eq(&source) && saved.path_root.as_deref() == path_root)
+    {
         let found = cache.scopes.remove(at).unwrap();
         let result = found.index.clone();
         cache.scopes.push_back(found);
@@ -495,12 +508,14 @@ impl CharacterPostings {
 impl Index {
     #[cfg(test)]
     pub(super) fn for_test(entries: Arc<[Entry]>, path_root: Option<&Path>) -> Self {
+        let scope = Scope {
+            entries: Rows::Listing(entries),
+            path_root: path_root.map(Path::to_path_buf),
+        };
         Self::build(
-            &Scope {
-                entries,
-                path_root: path_root.map(Path::to_path_buf),
-            },
+            &scope,
             &BuildBudget::new(index_memory_limits(), None),
+            scope.build_pool(),
         )
         .unwrap()
     }
@@ -508,7 +523,7 @@ impl Index {
     #[cfg(test)]
     pub(super) fn serial_for_test(entries: &[Entry], path_root: Option<&Path>) -> Self {
         Self::build_chunk(
-            entries,
+            entries.iter(),
             0,
             path_root,
             &BuildBudget::new(index_memory_limits(), None),
@@ -516,27 +531,30 @@ impl Index {
         .unwrap()
     }
 
-    fn build(scope: &Scope, budget: &BuildBudget<'_>) -> Option<Self> {
+    fn build(
+        scope: &Scope,
+        budget: &BuildBudget<'_>,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Option<Self> {
         let root = scope.path_root.as_deref();
-        let pool = (scope.entries.len() >= PARALLEL_BUILD_ROWS)
-            .then(|| BUILD_POOL.as_ref())
-            .flatten();
+        let row_count = scope.entries.len();
         let Some(pool) = pool else {
-            return Self::build_chunk(&scope.entries, 0, root, budget);
+            return Self::build_chunk(scope.entries.range(0..row_count)?, 0, root, budget);
         };
         let shards = build_shards(
-            scope.entries.len(),
+            row_count,
             pool.current_num_threads(),
             budget.limits.candidate_build,
         );
-        let chunk_rows = scope.entries.len().div_ceil(shards);
+        let chunk_rows = row_count.div_ceil(shards);
         pool.install(|| {
-            let mut indexes: Vec<_> = scope
-                .entries
-                .par_chunks(chunk_rows)
-                .enumerate()
-                .map(|(chunk, entries)| {
-                    Self::build_chunk(entries, chunk * chunk_rows, root, budget)
+            let mut indexes: Vec<_> = (0..row_count.div_ceil(chunk_rows))
+                .into_par_iter()
+                .map(|chunk| {
+                    let start = chunk * chunk_rows;
+                    let end = start + chunk_rows.min(row_count - start);
+                    let entries = scope.entries.range(start..end)?;
+                    Self::build_chunk(entries, start, root, budget)
                 })
                 .collect();
             while indexes.len() > 1 {
@@ -564,12 +582,13 @@ impl Index {
         })
     }
 
-    fn build_chunk(
-        entries: &[Entry],
+    fn build_chunk<'entry>(
+        entries: impl ExactSizeIterator<Item = &'entry Entry>,
         start: usize,
         root: Option<&Path>,
         budget: &BuildBudget<'_>,
     ) -> Option<Self> {
+        let row_count = entries.len();
         let mut index = Self {
             exact: vec![ExactTable::default()],
             ..Self::default()
@@ -586,7 +605,7 @@ impl Index {
         } else {
             Target::Name
         };
-        for (offset, entry) in entries.iter().enumerate() {
+        for (offset, entry) in entries.enumerate() {
             let row = u32::try_from(start + offset).ok()?;
             let original = entry_text(entry, target, root);
             let text: &str = if is_folded_ascii(&original) {
@@ -644,7 +663,7 @@ impl Index {
                 work = 0;
             }
         }
-        path_run.flush(u32::try_from(start + entries.len()).ok()?, &mut index.grams);
+        path_run.flush(u32::try_from(start + row_count).ok()?, &mut index.grams);
         let bytes = index.estimated_bytes();
         budget.account(index.bytes, bytes)?;
         index.bytes = bytes;
@@ -1015,6 +1034,7 @@ fn set_bits(mut mask: u32) -> impl Iterator<Item = u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::rows::{OrderedRows, RowLocation};
 
     #[test]
     fn extension_borrows_lowercase_ascii_and_folds_other_file_names() {
@@ -1044,6 +1064,62 @@ mod tests {
             let candidates = index.contains(&folded(term), &cancelled).unwrap();
             assert!(candidates.iter().eq([row]), "{term}: {candidates:?}");
         }
+    }
+
+    #[test]
+    fn packed_name_and_path_postings_keep_dfs_ordinals_through_parallel_shards() {
+        let root = Path::new("root");
+        let child = root.join("child");
+        let entry =
+            |parent: &Path, name: &str, kind| Entry::new(parent.join(name), name.into(), kind);
+        let root_files = [
+            entry(root, "child", EntryKind::Directory),
+            entry(root, "same.txt", EntryKind::File),
+            entry(root, "last.log", EntryKind::File),
+        ];
+        let child_files = [
+            entry(&child, "first.log", EntryKind::File),
+            entry(&child, "same.txt", EntryKind::File),
+        ];
+        let positions = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 2)]
+            .map(|(listing, offset)| RowLocation { listing, offset });
+        let entries = Rows::Tree(Arc::new(OrderedRows::new(
+            vec![Arc::from(root_files), Arc::from(child_files)],
+            positions.to_vec(),
+        )));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let budget = || BuildBudget::new(limits(usize::MAX, usize::MAX), None);
+
+        // With five DFS rows, the two build shards contain rows 0..3 and 3..5.
+        let mut scope = Scope {
+            entries,
+            path_root: None,
+        };
+        let names = Index::build(&scope, &budget(), Some(&pool)).unwrap();
+        assert_eq!(names.exact.len(), 2);
+        assert!(names.exact_candidates("same.txt").eq([2, 3]));
+
+        scope.path_root = Some(root.to_owned());
+        let paths = Index::build(&scope, &budget(), Some(&pool)).unwrap();
+        let nested = Path::new("child").join("same.txt");
+        let nested = nested.to_str().unwrap();
+        assert!(paths.exact_candidates(nested).eq([2]));
+        assert!(paths.exact_candidates("same.txt").eq([3]));
+
+        let cancelled = AtomicBool::new(false);
+        for index in [&names, &paths] {
+            assert!(
+                index
+                    .contains("same.txt", &cancelled)
+                    .unwrap()
+                    .iter()
+                    .eq([2, 3])
+            );
+        }
+        assert!(paths.contains(nested, &cancelled).unwrap().iter().eq([2]));
     }
 
     #[test]
@@ -1138,10 +1214,10 @@ mod tests {
     #[test]
     fn reconfigure_removes_rejections_and_keeps_recent_index_at_limit() {
         let mut cache = cache();
-        let source: Arc<[Entry]> = Arc::from([]);
+        let source = Rows::Listing(Arc::from([]));
         let mut insert = |bytes, ready: bool| {
             cache.scopes.push_back(Cached {
-                source: Arc::downgrade(&source),
+                source: source.downgrade(),
                 path_root: None,
                 index: ready.then(|| Arc::new(Index::default())),
                 bytes,
@@ -1160,7 +1236,7 @@ mod tests {
     #[test]
     fn finish_rechecks_limits_and_discards_stale_rejection() {
         let mut cache = cache();
-        let entries: Arc<[Entry]> = Arc::from([]);
+        let entries = Rows::Listing(Arc::from([]));
         let scope = || Scope {
             entries: entries.clone(),
             path_root: None,
@@ -1168,7 +1244,7 @@ mod tests {
         let initial = limits(100, 200);
         let budget = BuildBudget::new(initial, None);
         cache.begin(&ScopeKey {
-            source: Arc::downgrade(&entries),
+            source: entries.downgrade(),
             path_root: None,
         });
 
@@ -1195,13 +1271,13 @@ mod tests {
     #[test]
     fn taking_older_job_preserves_next_target_already_queued() {
         let mut cache = cache();
-        let entries: Arc<[Entry]> = Arc::from([]);
+        let entries = Rows::Listing(Arc::from([]));
         let name = ScopeKey {
-            source: Arc::downgrade(&entries),
+            source: entries.downgrade(),
             path_root: None,
         };
         let path = ScopeKey {
-            source: Arc::downgrade(&entries),
+            source: entries.downgrade(),
             path_root: Some(PathBuf::from("root")),
         };
         cache.queued = Some(path.clone());

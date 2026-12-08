@@ -22,6 +22,7 @@ use roaring::RoaringBitmap;
 use std::os::windows::fs::MetadataExt;
 
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions, RequestKey};
+use rows::{RowView, Rows};
 
 #[cfg(all(test, windows))]
 mod benchmark;
@@ -35,6 +36,7 @@ mod name_index;
 mod path_query;
 mod preview_index;
 mod resident_watch;
+mod rows;
 
 pub use content::Preview;
 pub(crate) use content::run_extract_worker;
@@ -813,7 +815,7 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
     let mut phase = search_performance_trace().then(Instant::now);
     let input = match &request.source {
         Source::Listing(entries) => Some(CachedRows {
-            entries: entries.clone(),
+            entries: Rows::Listing(entries.clone()),
             coverage: Coverage::default(),
             metadata: None,
             delta: None,
@@ -825,7 +827,7 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
                     if !restored || matches!(&prepared, Prepared::Name(_)) =>
                 {
                     Some(CachedRows {
-                        entries,
+                        entries: Rows::Tree(entries),
                         coverage,
                         metadata: (!metadata.is_empty()).then_some(metadata),
                         delta: (!delta.added.is_empty() || !delta.removed.is_empty())
@@ -902,7 +904,7 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
 }
 
 struct CachedRows {
-    entries: Arc<[Entry]>,
+    entries: Rows,
     coverage: Coverage,
     metadata: Option<Arc<HashMap<PathBuf, EntryMetadata>>>,
     delta: Option<Arc<catalogue::RowDelta>>,
@@ -950,10 +952,12 @@ fn search_cached(
         )?,
         Prepared::Content(query) => {
             let mut search = ContentSearch::new(request, *query, remote);
-            if let Some(delta) = &cached.delta {
-                search.list_merged(&cached.entries, delta, &mut report)?;
-            } else {
-                search.list(&cached.entries, &mut report)?;
+            match (&cached.entries, cached.delta.as_deref()) {
+                (Rows::Listing(entries), None) => search.list(entries, &mut report)?,
+                (rows, None) => search.list_rows(rows.iter(), &mut report)?,
+                (rows, Some(delta)) => {
+                    search.list_rows(merged_rows::merged_rows(rows.iter(), delta), &mut report)?;
+                }
             }
             search.outcome()
         }
@@ -1286,7 +1290,7 @@ fn rank_tree(
         let work = NameSearch {
             request,
             plan,
-            entries: wave,
+            entries: RowView::Listing(wave),
             delta: None,
             pool: search_pool(wave.len()),
         };
@@ -1359,7 +1363,7 @@ fn rank_tree(
 struct NameSearch<'a> {
     request: &'a Request,
     plan: &'a MatchPlan,
-    entries: &'a [Entry],
+    entries: RowView<'a>,
     delta: Option<&'a catalogue::RowDelta>,
     pool: Option<&'a rayon::ThreadPool>,
 }
@@ -1505,7 +1509,7 @@ impl NameSearch<'_> {
         {
             return None;
         }
-        self.rank_entry(mode, &self.entries[row], RowOrder::base(row))
+        self.rank_entry(mode, self.entries.get(row)?, RowOrder::base(row))
     }
 
     fn rank_entry(&self, mode: &mut MatchMode<'_>, entry: &Entry, order: RowOrder) -> Option<Rank> {
@@ -1524,7 +1528,7 @@ fn rank_names(
     request: &Request,
     plan: &MatchPlan,
     query: &str,
-    entries: &Arc<[Entry]>,
+    entries: &Rows,
     delta: Option<&catalogue::RowDelta>,
     report: &mut Reporter<'_>,
 ) -> Option<Outcome> {
@@ -1532,7 +1536,7 @@ fn rank_names(
     let work = NameSearch {
         request,
         plan,
-        entries,
+        entries: entries.view(),
         delta,
         pool: search_pool(entries.len()),
     };
@@ -1761,13 +1765,11 @@ impl<'a> ContentSearch<'a> {
         Some(())
     }
 
-    fn list_merged(
+    fn list_rows<'b>(
         &mut self,
-        entries: &[Entry],
-        delta: &catalogue::RowDelta,
+        mut rows: impl Iterator<Item = &'b Entry>,
         report: &mut Reporter<'_>,
     ) -> Option<()> {
-        let mut rows = merged_rows::merged_rows(entries, delta);
         let mut batch = Vec::with_capacity(CONTENT_BATCH);
         let mut offset = 0;
         let mut count = if self.remote { 1 } else { LOCAL_READS };
@@ -2539,7 +2541,7 @@ mod tests {
             Prepared::Name(plan),
             "report",
             CachedRows {
-                entries: entries.clone(),
+                entries: Rows::Listing(entries.clone()),
                 coverage: Coverage::default(),
                 metadata: Some(Arc::new(HashMap::from([(path, metadata)]))),
                 delta: None,
@@ -2591,7 +2593,7 @@ mod tests {
         let work = NameSearch {
             request: &request,
             plan: &plan,
-            entries: &entries,
+            entries: RowView::Listing(&entries),
             delta: Some(&delta),
             pool: None,
         };
@@ -2656,7 +2658,7 @@ mod tests {
         let expected = NameSearch {
             request: &request,
             plan: &plan,
-            entries: &entries,
+            entries: RowView::Listing(&entries),
             delta: None,
             pool: None,
         };
@@ -2866,7 +2868,7 @@ mod tests {
         let work = NameSearch {
             request,
             plan: &plan,
-            entries,
+            entries: RowView::Listing(entries),
             delta: None,
             pool: None,
         };
@@ -2908,7 +2910,7 @@ mod tests {
         let work = NameSearch {
             request: &request,
             plan: &plan,
-            entries: &entries,
+            entries: RowView::Listing(&entries),
             delta: None,
             pool: None,
         };
@@ -2956,7 +2958,7 @@ mod tests {
         let serial = NameSearch {
             request: &request,
             plan: &plan,
-            entries: &entries,
+            entries: RowView::Listing(&entries),
             delta: None,
             pool: None,
         };

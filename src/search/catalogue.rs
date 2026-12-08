@@ -17,7 +17,10 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use super::{Coverage, TreeReadIssues};
+use super::{
+    Coverage, TreeReadIssues,
+    rows::{OrderedRows, RowLocation},
+};
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
 
 mod checkpoint;
@@ -38,7 +41,7 @@ const DEBOUNCE: Duration = Duration::from_millis(75);
 
 pub(super) enum Read {
     Ready(
-        Arc<[Entry]>,
+        Arc<OrderedRows>,
         Coverage,
         Arc<MetadataOverrides>,
         Arc<RowDelta>,
@@ -174,7 +177,7 @@ impl Dirty {
 struct Snapshot {
     directories: Arc<Directories>,
     ranges: Arc<HashMap<PathBuf, Range<usize>>>,
-    rows: Arc<[Entry]>,
+    rows: Arc<OrderedRows>,
     metadata: Arc<MetadataOverrides>,
     metadata_memory: usize,
     folder_deltas: Arc<HashMap<PathBuf, RowDelta>>,
@@ -199,6 +202,7 @@ struct Status {
 enum DirectReason {
     WatchUnavailable,
     MemoryLimit(usize),
+    RowCapacity,
 }
 
 impl Status {
@@ -522,7 +526,7 @@ pub(super) fn read(
     read_scope(&scope, cancelled, progress)
 }
 
-pub(super) fn ready_entries(root: &Path, options: ListingOptions) -> Option<Arc<[Entry]>> {
+pub(super) fn ready_entries(root: &Path, options: ListingOptions) -> Option<Arc<OrderedRows>> {
     let key = Key::new(root.to_owned(), options);
     let scope = catalogue().scopes.lock().unwrap().get(&key).cloned()?;
     let state = scope.state.lock().unwrap();
@@ -989,6 +993,7 @@ fn rebuild_scope(
     let outcome = match snapshot {
         None => Err(DirectReason::WatchUnavailable),
         Some(Ok(snapshot)) if snapshot.memory <= current_limit => Ok(snapshot),
+        Some(Err(ScanAbort::RowCapacity)) => Err(DirectReason::RowCapacity),
         Some(_) => Err(DirectReason::MemoryLimit(current_limit)),
     };
     let snapshot = match outcome {
@@ -1372,6 +1377,7 @@ fn restored_dirty(
 enum ScanAbort {
     Preempted,
     MemoryLimit(usize),
+    RowCapacity,
 }
 
 fn reconcile_listings(
@@ -1392,6 +1398,7 @@ fn reconcile_listings(
             Ok(None) => "walk",
             Err(ScanAbort::Preempted) => "preempted",
             Err(ScanAbort::MemoryLimit(_)) => "memory",
+            Err(ScanAbort::RowCapacity) => "row-capacity",
         };
         eprintln!(
             "altove_perf search_catalogue_reconcile {:.3} {} {} {outcome}",
@@ -1888,11 +1895,10 @@ impl<'a> DirectoryEvents<'a> {
         }
         let rows = snapshot
             .rows
-            .get(range.clone())
+            .range(range.clone())
             .ok_or("directory-event-missing-range")?;
         let paths = std::iter::once(directory).chain(
-            rows.iter()
-                .filter(|entry| can_descend(entry))
+            rows.filter(|entry| can_descend(entry))
                 .map(|entry| entry.path.as_path()),
         );
         for path in paths {
@@ -2310,7 +2316,7 @@ fn scan_with_coverage(
 
 struct DirectoryLayout {
     ranges: Arc<HashMap<PathBuf, Range<usize>>>,
-    rows: Arc<[Entry]>,
+    rows: Arc<OrderedRows>,
     coverage: Coverage,
 }
 
@@ -2325,34 +2331,56 @@ fn directory_layout(
     let mut timing = std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX")
         .map(|_| super::benchmark::PhaseTiming::start());
     // Retain depth-first row order independently of directory I/O completion order.
-    let mut ordered = Vec::with_capacity(progress.processed.load(Ordering::Relaxed));
+    let mut positions = Vec::with_capacity(progress.processed.load(Ordering::Relaxed));
+    let mut listings = Vec::with_capacity(opened.len());
+    let mut retain_listing = |listing: &Arc<[Entry]>| -> Result<u32, ScanAbort> {
+        let index = u32::try_from(listings.len()).map_err(|_| ScanAbort::RowCapacity)?;
+        u32::try_from(listing.len()).map_err(|_| ScanAbort::RowCapacity)?;
+        // Keep partially read listings even if they cannot be reused on a later scan.
+        listings.push(listing.clone());
+        Ok(index)
+    };
     let mut ranges = HashMap::with_capacity(opened.len() + incomplete.len());
     let mut issues = TreeReadIssues::default();
+    let root_listing = &opened[root];
     let root_error = incomplete.get(root);
-    let root_unavailable = root_error.filter(|_| opened[root].is_empty());
+    let root_unavailable = root_error.filter(|_| root_listing.is_empty());
     if let Some(error) = root_error.filter(|_| root_unavailable.is_none()) {
         issues.record_failure(error);
     }
-    let mut stack = vec![(root, opened[root].iter(), 0)];
-    while let Some((path, folder, start)) = stack.last_mut() {
-        let Some(entry) = folder.next() else {
-            ranges.insert((*path).to_owned(), *start..ordered.len());
+    let mut stack = vec![(
+        root,
+        root_listing.iter().enumerate(),
+        0,
+        retain_listing(root_listing)?,
+    )];
+    while let Some((path, folder, start, listing)) = stack.last_mut() {
+        let Some((offset, entry)) = folder.next() else {
+            ranges.insert((*path).to_owned(), *start..positions.len());
             stack.pop();
             continue;
         };
-        if ordered.len().is_multiple_of(1_024) {
+        if positions.len().is_multiple_of(1_024) {
             progress.check()?;
         }
-        ordered.push(entry);
+        positions.push(RowLocation {
+            listing: *listing,
+            offset: offset as u32,
+        });
         if can_descend(entry) {
             let error = incomplete.get(&entry.path);
             if let Some(error) = error {
                 issues.record(error);
             }
             if let Some(child) = opened.get(&entry.path) {
-                stack.push((&entry.path, child.iter(), ordered.len()));
+                stack.push((
+                    &entry.path,
+                    child.iter().enumerate(),
+                    positions.len(),
+                    retain_listing(child)?,
+                ));
             } else if error.is_some() {
-                ranges.insert(entry.path.clone(), ordered.len()..ordered.len());
+                ranges.insert(entry.path.clone(), positions.len()..positions.len());
             }
         }
     }
@@ -2360,24 +2388,8 @@ fn directory_layout(
     if let Some(timing) = &mut timing {
         timing.report("catalogue depth-first ordering");
     }
-    let rows: Vec<_> = if ordered.len() >= super::PARALLEL_THRESHOLD
-        && let Some(pool) = directory_pool()
-    {
-        pool.install(|| {
-            ordered
-                .into_par_iter()
-                .with_min_len(1_024)
-                .cloned()
-                .collect()
-        })
-    } else {
-        ordered.into_iter().cloned().collect()
-    };
-    #[cfg(test)]
-    if let Some(timing) = &mut timing {
-        timing.report("catalogue row cloning");
-    }
     progress.check()?;
+    let rows = Arc::new(OrderedRows::new(listings, positions));
     if let Some(started) = layout {
         eprintln!(
             "altove_perf search_catalogue_layout {:.3} {}",
@@ -2386,7 +2398,7 @@ fn directory_layout(
         );
     }
     Ok(DirectoryLayout {
-        rows: rows.into(),
+        rows,
         ranges: Arc::new(ranges),
         coverage: root_unavailable.map_or_else(
             || issues.finish(),
@@ -2546,7 +2558,7 @@ fn child_paths(entries: &[Entry]) -> impl Iterator<Item = PathBuf> + '_ {
 }
 
 fn directory_range_memory(path: &Path) -> usize {
-    size_of::<(PathBuf, Range<usize>)>() + path.as_os_str().len() + 8
+    size_of::<(PathBuf, Range<usize>)>() + size_of::<Arc<[Entry]>>() + path.as_os_str().len() + 8
 }
 
 fn can_descend(entry: &Entry) -> bool {
@@ -2763,7 +2775,11 @@ fn listing_can_contain_cache(path: &Path, cache: &Path) -> bool {
 }
 
 fn entry_memory(entry: &Entry) -> usize {
-    2 * (size_of::<Entry>() + entry.path.as_os_str().len() + entry.name.len()) + 32
+    size_of::<Entry>()
+        + size_of::<RowLocation>()
+        + entry.path.as_os_str().len()
+        + entry.name.len()
+        + 32
 }
 
 pub(super) fn cache_dir() -> Option<&'static Path> {
@@ -3074,7 +3090,7 @@ mod tests {
         let denied = root.join("denied");
         let broken = root.join("broken");
         let visible = root.join("visible.txt");
-        let opened = Directories::from([(
+        let mut opened = Directories::from([(
             root.clone(),
             Arc::from([
                 Entry::new(denied.clone(), "denied".into(), EntryKind::Directory),
@@ -3082,9 +3098,10 @@ mod tests {
                 Entry::new(visible.clone(), "visible.txt".into(), EntryKind::File),
             ]),
         )]);
+        let processed = AtomicUsize::new(3);
         let progress = ScanProgress {
             memory: AtomicUsize::new(0),
-            processed: &AtomicUsize::new(3),
+            processed: &processed,
             should_stop: &|| false,
             limit: &unbounded,
         };
@@ -3096,8 +3113,23 @@ mod tests {
         assert!(layout.coverage.warning.is_none());
         assert!(layout.coverage.is_partial());
 
-        incomplete.insert(broken, io::Error::other("directory read failed"));
+        let partial = broken.join("partial.txt");
+        opened.insert(
+            broken.clone(),
+            Arc::from([Entry::new(
+                partial.clone(),
+                "partial.txt".into(),
+                EntryKind::File,
+            )]),
+        );
+        incomplete.insert(broken.clone(), io::Error::other("directory read failed"));
+        processed.store(4, Ordering::Relaxed);
         let layout = directory_layout(&root, &opened, &incomplete, &progress).unwrap();
+        assert_eq!(layout.ranges[&broken], 2..3);
+        assert!(std::ptr::eq(&layout.rows[2], &opened[&broken][0]));
+        opened.remove(&broken);
+        assert_eq!(layout.rows[2].path, partial);
+        assert_eq!(layout.rows[3].path, visible);
         assert_eq!(layout.coverage.denied, 1);
         assert!(
             layout
@@ -3113,7 +3145,7 @@ mod tests {
             io::Error::from(io::ErrorKind::PermissionDenied),
         )]);
         let layout = directory_layout(&root, &unreadable_root, &incomplete, &progress).unwrap();
-        assert!(layout.rows.is_empty());
+        assert_eq!(layout.rows.len(), 0);
         assert_eq!(layout.coverage.denied, 0);
         assert!(
             layout
@@ -3367,7 +3399,7 @@ mod tests {
         )
         .unwrap();
         assert!(rebased.delta.added.is_empty() && rebased.delta.removed.is_empty());
-        assert_eq!(rebased.rows, actual.rows);
+        assert!(rebased.rows.iter().eq(actual.rows.iter()));
     }
 
     #[test]
@@ -3561,7 +3593,7 @@ mod tests {
             };
             let serial_schedule = run(false);
             let ranged_schedule = run(true);
-            assert_eq!(serial_schedule.rows, ranged_schedule.rows);
+            assert!(serial_schedule.rows.iter().eq(ranged_schedule.rows.iter()));
             assert_eq!(serial_schedule.ranges, ranged_schedule.ranges);
             assert_eq!(serial_schedule.coverage, ranged_schedule.coverage);
             assert_eq!(ranged_schedule.coverage.denied, 1);
@@ -3986,7 +4018,7 @@ mod tests {
             state.snapshot = Some(Snapshot {
                 directories: Arc::new(Directories::new()),
                 ranges: Arc::default(),
-                rows: Arc::from([]),
+                rows: Arc::default(),
                 metadata: Arc::default(),
                 metadata_memory: 0,
                 folder_deltas: Arc::default(),

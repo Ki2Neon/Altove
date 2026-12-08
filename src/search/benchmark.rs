@@ -1,6 +1,6 @@
 use super::{
     Event, Filter, Finished, Options, Search, Spec, Target, catalogue, flush_disk_index,
-    index_memory_limits, name_index, set_disk_index_gib, set_resident_watch, start,
+    index_memory_limits, name_index, rows::Rows, set_disk_index_gib, set_resident_watch, start,
 };
 use crate::browser::{EntryKind, ListingOptions, RequestKey};
 use serde::{Deserialize, Serialize};
@@ -158,7 +158,7 @@ fn wait_for_name_index(root: &Path, duration: Duration) -> bool {
     let deadline = Instant::now() + duration;
     loop {
         if let Some(entries) = catalogue::ready_entries(root, options)
-            && name_index::lookup(&entries, None).is_some()
+            && name_index::lookup(&Rows::Tree(entries.clone()), None).is_some()
             && catalogue::ready_entries(root, options)
                 .is_some_and(|current| Arc::ptr_eq(&entries, &current))
         {

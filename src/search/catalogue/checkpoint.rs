@@ -484,17 +484,30 @@ mod tests {
             memory: usize::MAX,
         };
         let processed = AtomicUsize::new(0);
-        let progress = ScanProgress {
+        let progress = || ScanProgress {
             memory: AtomicUsize::new(0),
             processed: &processed,
             should_stop: &|| false,
             limit: &|| usize::MAX,
         };
+        let decoding = progress();
         let pages = records(root, &directories, &file_identities)
-            .map(|record| vec![parse_page(root, &record, &progress).unwrap()])
+            .map(|record| vec![parse_page(root, &record, &decoding).unwrap()])
             .collect();
-        let restored = assemble(root, &stamp, pages, progress).unwrap();
+        let restored = assemble(root, &stamp, pages, decoding).unwrap();
         assert_eq!(restored.directories[root], listing);
+        let layout = super::super::directory_layout(
+            root,
+            &restored.directories,
+            &HashMap::new(),
+            &progress(),
+        )
+        .unwrap();
+        assert!(layout.rows.iter().eq(listing.iter()));
+        assert!(std::ptr::eq(
+            &layout.rows[PAGE_ROWS],
+            &restored.directories[root][PAGE_ROWS]
+        ));
         assert_eq!(restored.file_identities.unwrap().files[root], ids);
     }
 }

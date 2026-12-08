@@ -2,10 +2,10 @@ use super::catalogue::RowDelta;
 use crate::browser::Entry;
 
 pub(super) fn merged_rows<'a>(
-    entries: &'a [Entry],
+    entries: impl Iterator<Item = &'a Entry> + 'a,
     delta: &'a RowDelta,
 ) -> impl Iterator<Item = &'a Entry> {
-    let mut base = entries.iter().enumerate().peekable();
+    let mut base = entries.enumerate().peekable();
     let mut added = delta.added.iter().peekable();
     let mut removed = delta.removed.iter().map(|row| row as usize).peekable();
 
@@ -56,7 +56,7 @@ mod tests {
                 added(3, 1, 0, "end"),
             ],
         };
-        let actual: Vec<_> = merged_rows(&entries, &delta)
+        let actual: Vec<_> = merged_rows(entries.iter(), &delta)
             .map(|entry| entry.name.to_str().unwrap())
             .collect();
         assert_eq!(
@@ -75,14 +75,18 @@ mod tests {
 
     #[test]
     fn handles_empty_base_and_all_base_rows_removed() {
-        assert!(merged_rows(&[], &RowDelta::default()).next().is_none());
+        assert!(
+            merged_rows(std::iter::empty(), &RowDelta::default())
+                .next()
+                .is_none()
+        );
 
         let delta = RowDelta {
             added: vec![added(0, 1, 0, "only")],
             ..RowDelta::default()
         };
         assert_eq!(
-            merged_rows(&[], &delta)
+            merged_rows(std::iter::empty(), &delta)
                 .map(|row| row.name.to_str().unwrap())
                 .next(),
             Some("only")
@@ -93,6 +97,6 @@ mod tests {
             removed: [0].into_iter().collect(),
             ..RowDelta::default()
         };
-        assert!(merged_rows(&entries, &delta).next().is_none());
+        assert!(merged_rows(entries.iter(), &delta).next().is_none());
     }
 }
