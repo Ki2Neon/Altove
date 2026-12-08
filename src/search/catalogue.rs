@@ -234,7 +234,9 @@ struct Scope {
     waiters: AtomicUsize,
     processed: AtomicUsize,
     notification_sequence: AtomicU64,
-    watcher: Mutex<Option<RecommendedWatcher>>,
+    watcher: Mutex<Option<ScopeWatch>>,
+    #[cfg(windows)]
+    use_generic_watch: AtomicBool,
     preview_pending: AtomicBool,
     preview: Mutex<Weak<LiveSearchPreview>>,
 }
@@ -256,6 +258,8 @@ impl Scope {
             processed: AtomicUsize::new(0),
             notification_sequence: AtomicU64::new(0),
             watcher: Mutex::new(None),
+            #[cfg(windows)]
+            use_generic_watch: AtomicBool::new(false),
             preview_pending: AtomicBool::new(false),
             preview: Mutex::new(Weak::new()),
         }
@@ -709,7 +713,73 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-fn watch(scope: &Arc<Scope>) -> notify::Result<RecommendedWatcher> {
+enum ScopeWatch {
+    Generic {
+        _watch: RecommendedWatcher,
+    },
+    #[cfg(windows)]
+    Filtered {
+        watch: super::filtered_watch::Watch,
+        _parent: Option<RecommendedWatcher>,
+    },
+}
+
+fn watch(scope: &Arc<Scope>) -> notify::Result<ScopeWatch> {
+    #[cfg(windows)]
+    if !scope.use_generic_watch.load(Ordering::Relaxed) {
+        #[cfg(any(test, feature = "search-perf"))]
+        let override_watch = std::env::var_os("ALTOVE_TEST_GENERIC_SEARCH_WATCH").is_some();
+        #[cfg(not(any(test, feature = "search-perf")))]
+        let override_watch = false;
+        if !override_watch {
+            if let Some(watch) = filtered_watch(scope) {
+                return Ok(watch);
+            }
+            scope.use_generic_watch.store(true, Ordering::Relaxed);
+        }
+    }
+    notify_watch(scope, true).map(|watch| ScopeWatch::Generic { _watch: watch })
+}
+
+#[cfg(windows)]
+fn filtered_watch(scope: &Arc<Scope>) -> Option<ScopeWatch> {
+    let parent = if scope_parent(&scope.key.root).is_some() {
+        Some(notify_watch(scope, false).ok()?)
+    } else {
+        None
+    };
+    let weak = Arc::downgrade(scope);
+    let watch = super::filtered_watch::Watch::start(&scope.key.root, move |event| {
+        let Some(scope) = weak.upgrade() else { return };
+        let Some(event) = event else {
+            scope.use_generic_watch.store(true, Ordering::Relaxed);
+            mark_dirty(&scope, Dirty::all());
+            return;
+        };
+        let root = &scope.key.root;
+        if let Some(dirty) = classify_paths(
+            root,
+            event.paths.into_iter().map(|path| root.join(path)),
+            event.subtree,
+        ) {
+            mark_dirty(&scope, dirty);
+        }
+    })?;
+    if catalogue_timing().is_some() {
+        eprintln!("altove_perf search_catalogue_watch filtered");
+    }
+    Some(ScopeWatch::Filtered {
+        watch,
+        _parent: parent,
+    })
+}
+
+fn scope_parent(root: &Path) -> Option<&Path> {
+    root.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+}
+
+fn notify_watch(scope: &Arc<Scope>, recursive: bool) -> notify::Result<RecommendedWatcher> {
     let weak = Arc::downgrade(scope);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if let Some(scope) = weak.upgrade()
@@ -718,13 +788,28 @@ fn watch(scope: &Arc<Scope>) -> notify::Result<RecommendedWatcher> {
             mark_dirty(&scope, dirty);
         }
     })?;
-    watcher.watch(&scope.key.root, RecursiveMode::Recursive)?;
-    if let Some(parent) = scope.key.root.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+    if recursive {
+        watcher.watch(&scope.key.root, RecursiveMode::Recursive)?;
+    }
+    if let Some(parent) = scope_parent(&scope.key.root) {
+        let result = watcher.watch(parent, RecursiveMode::NonRecursive);
+        if !recursive {
+            result?;
+        }
     }
     Ok(watcher)
+}
+
+#[cfg(windows)]
+fn drain_filtered_watch(scope: &Arc<Scope>) {
+    let drained = match scope.watcher.lock().unwrap().as_ref() {
+        Some(ScopeWatch::Filtered { watch, .. }) => watch.drain(),
+        _ => true,
+    };
+    if !drained {
+        scope.use_generic_watch.store(true, Ordering::Relaxed);
+        mark_dirty(scope, Dirty::all());
+    }
 }
 
 fn close_limited_watcher(scope: &Scope) {
@@ -753,8 +838,16 @@ fn classify_change(root: &Path, event: notify::Result<notify::Event>) -> Option<
     if event.paths.is_empty() {
         return Some(Dirty::all());
     }
+    classify_paths(root, event.paths, true)
+}
+
+fn classify_paths(
+    root: &Path,
+    paths: impl IntoIterator<Item = PathBuf>,
+    verify_subtree: bool,
+) -> Option<Dirty> {
     let mut dirty = Dirty::default();
-    for path in event.paths {
+    for path in paths {
         if is_cache_path(&path) {
             continue;
         }
@@ -765,8 +858,10 @@ fn classify_change(root: &Path, event: notify::Result<notify::Event>) -> Option<
             if let Some(parent) = path.parent() {
                 dirty.dirs.insert(parent.to_owned());
             }
-            // A directory's attributes and ACL can change what is visible below it.
-            dirty.subtrees.insert(path);
+            if verify_subtree {
+                // Attributes, ACL and topology can change what is visible below it.
+                dirty.subtrees.insert(path);
+            }
         }
     }
     (!dirty.dirs.is_empty()).then_some(dirty)
@@ -1034,6 +1129,12 @@ fn rebuild_scope(
             confirm_notifications.then_some(&mut coverage),
         )
     });
+    // Drain both native streams before treating a shallow metadata pass as
+    // complete. Their callbacks must be able to acquire scope state here.
+    #[cfg(windows)]
+    if snapshot.as_ref().is_some_and(Result::is_ok) {
+        drain_filtered_watch(scope);
+    }
     let mut state = scope.state.lock().unwrap();
     state.running = false;
     let current_limit = limit();
@@ -1752,6 +1853,7 @@ fn reconcile_listings_with_pool(
     let mut verified_denials = HashSet::new();
     let mut directory_events = DirectoryEvents::default();
     let mut implied_listings = HashSet::new();
+    let mut verify_subtrees = HashSet::new();
     // A watched directory can have different ACLs even when its parent's
     // listing is unchanged. Verify its full known subtree before reuse.
     for subtree in &dirty.subtrees {
@@ -1803,8 +1905,16 @@ fn reconcile_listings_with_pool(
                         continue;
                     }
                 }
-                if let Err(reason) = directory_events.add(previous, subtree) {
-                    return reconcile_fallback(reason);
+                match directory_events.add(previous, subtree) {
+                    Ok(()) => {}
+                    Err("directory-event-capacity") => {
+                        let Some((canonical, _)) = previous.directories.get_key_value(subtree)
+                        else {
+                            return reconcile_fallback("directory-event-incomplete");
+                        };
+                        verify_subtrees.insert(canonical.as_path());
+                    }
+                    Err(reason) => return reconcile_fallback(reason),
                 }
                 continue;
             }
@@ -1821,6 +1931,16 @@ fn reconcile_listings_with_pool(
             }
         }
     }
+    let verify_subtrees: HashSet<_> = verify_subtrees
+        .iter()
+        .copied()
+        .filter(|path| {
+            !path
+                .ancestors()
+                .skip(1)
+                .any(|parent| verify_subtrees.contains(parent))
+        })
+        .collect();
     let mut snapshot = previous.clone();
     let mut delta_rows = previous.delta.row_count();
     let unique: HashSet<_> = dirty
@@ -1830,6 +1950,12 @@ fn reconcile_listings_with_pool(
         .chain(implied_listings)
         .chain(directory_events.paths.iter().copied())
         .map(|path| previous.branch_owner(path).unwrap_or(path))
+        .filter(|path| {
+            verify_subtrees.is_empty()
+                || !path
+                    .ancestors()
+                    .any(|ancestor| verify_subtrees.contains(ancestor))
+        })
         .collect();
     let mut listings: Vec<_> = unique.into_iter().collect();
     // Finish each dirty ancestor before starting its descendants. A failed
@@ -2049,6 +2175,27 @@ fn reconcile_listings_with_pool(
                 dirty.subtrees.insert(nearest_reachable_parent(key, path));
                 return reconcile_fallback("indexed-parent-unreachable");
             }
+        }
+    }
+
+    for subtree in verify_subtrees {
+        if subtree
+            .ancestors()
+            .any(|path| refreshed_branches.contains(path))
+        {
+            continue;
+        }
+        if let Some(ancestor) = subtree_ancestor_failure(key, subtree, &progress)? {
+            // The cached parent must also be read again if the branch's
+            // directory entry itself disappeared or became a reparse point.
+            dirty.subtrees.insert(ancestor.to_owned());
+            if let Some(parent) = ancestor.parent().filter(|path| path.starts_with(&key.root)) {
+                dirty.dirs.insert(parent.to_owned());
+            }
+            return reconcile_fallback("directory-event-subtree-ancestor");
+        }
+        if !verify_unchanged_subtree(key, previous, &mut snapshot, subtree, &progress, pool)? {
+            return reconcile_fallback("directory-event-subtree-changed");
         }
     }
 
@@ -2294,6 +2441,8 @@ impl<'a> DirectoryEvents<'a> {
             rows.filter(|entry| can_descend(entry))
                 .map(|entry| entry.path.as_path()),
         );
+        let mut added = Vec::new();
+        let mut prior_rows = self.prior_rows;
         for path in paths {
             let (canonical, listing) = snapshot
                 .directories
@@ -2302,15 +2451,267 @@ impl<'a> DirectoryEvents<'a> {
             if self.paths.contains(path) {
                 continue;
             }
-            self.prior_rows += listing.len();
-            if self.paths.len() >= MAX_DIRECTORY_EVENT_FOLDERS
-                || self.prior_rows > MAX_DIRECTORY_EVENT_ROWS
+            prior_rows += listing.len();
+            if self.paths.len() + added.len() >= MAX_DIRECTORY_EVENT_FOLDERS
+                || prior_rows > MAX_DIRECTORY_EVENT_ROWS
             {
                 return Err("directory-event-capacity");
             }
-            self.paths.insert(canonical.as_path());
+            added.push(canonical.as_path());
         }
+        self.paths.extend(added);
+        self.prior_rows = prior_rows;
         Ok(())
+    }
+}
+
+fn subtree_ancestor_failure<'a>(
+    key: &Key,
+    root: &'a Path,
+    progress: &ScanProgress<'_>,
+) -> Result<Option<&'a Path>, ScanAbort> {
+    let ancestors: Vec<_> = root
+        .ancestors()
+        .take_while(|path| path.starts_with(&key.root))
+        .collect();
+    // Traverse top down. The standard token may open a child without being
+    // able to list its parent, so recheck both visibility and list permission.
+    for path in ancestors.into_iter().rev() {
+        progress.check()?;
+        let visible = fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir()
+                && !is_reparse(&metadata)
+                && (path == key.root
+                    || (!is_cache_path(path) && directory_visible(&metadata, key.options())))
+        });
+        if !visible || (path != root && super::local_directory::read(path).is_err()) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn verify_unchanged_subtree(
+    key: &Key,
+    previous: &Snapshot,
+    current: &mut Snapshot,
+    root: &Path,
+    progress: &ScanProgress<'_>,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<bool, ScanAbort> {
+    let started = catalogue_timing();
+    if previous
+        .folder_deltas
+        .keys()
+        .any(|path| path.starts_with(root))
+        || previous
+            .branch_deltas
+            .keys()
+            .any(|path| paths_overlap(path, root))
+    {
+        return Ok(false);
+    }
+    let proof = SubtreeProof {
+        previous,
+        overrides: &current.metadata,
+        options: key.options(),
+        progress,
+        stopped: AtomicBool::new(false),
+        abort: Mutex::new(None),
+        changes: Mutex::default(),
+        metadata_bytes: AtomicUsize::new(0),
+        max_groups: pool.map_or(1, |pool| pool.current_num_threads() * 2),
+        timed: started.is_some(),
+        visited: AtomicUsize::new(0),
+        checked_rows: AtomicUsize::new(0),
+    };
+    if let Some(pool) = pool {
+        pool.scope(|scope| proof.visit_parallel(root, scope));
+    } else {
+        proof.visit_serial(root);
+    }
+    let SubtreeProof {
+        stopped,
+        abort,
+        changes,
+        visited,
+        checked_rows,
+        ..
+    } = proof;
+    if let Some(error) = abort.into_inner().unwrap() {
+        return Err(error);
+    }
+    progress.check()?;
+    if stopped.into_inner() {
+        return Ok(false);
+    }
+    for (saved, metadata) in changes.into_inner().unwrap() {
+        current.update_metadata(saved, metadata);
+    }
+    if current.metadata.len() > MAX_METADATA_OVERRIDES {
+        return Ok(false);
+    }
+    if let Some(started) = started {
+        eprintln!(
+            "altove_perf search_catalogue_subtree_verified {:.3} {} {}",
+            elapsed_ms(started),
+            visited.into_inner(),
+            checked_rows.into_inner(),
+        );
+    }
+    Ok(true)
+}
+
+struct SubtreeProof<'snapshot, 'work> {
+    previous: &'snapshot Snapshot,
+    overrides: &'work MetadataOverrides,
+    options: ListingOptions,
+    progress: &'work ScanProgress<'work>,
+    stopped: AtomicBool,
+    abort: Mutex<Option<ScanAbort>>,
+    changes: Mutex<Vec<(&'snapshot Entry, EntryMetadata)>>,
+    metadata_bytes: AtomicUsize,
+    max_groups: usize,
+    timed: bool,
+    visited: AtomicUsize,
+    checked_rows: AtomicUsize,
+}
+
+impl<'snapshot> SubtreeProof<'snapshot, '_> {
+    fn visit_parallel<'scope>(&'scope self, mut path: &'scope Path, scope: &rayon::Scope<'scope>) {
+        while let Some(entries) = self.verify_listing(path) {
+            let Some(first) = entries.iter().position(can_descend) else {
+                return;
+            };
+            let siblings = &entries[first + 1..];
+            let width = siblings.len().div_ceil(self.max_groups).max(1);
+            for group in siblings.chunks(width) {
+                if self.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                if group.iter().any(can_descend) {
+                    scope.spawn(move |scope| {
+                        for child in group.iter().filter(|entry| can_descend(entry)) {
+                            if self.stopped.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            self.visit_parallel(&child.path, scope);
+                        }
+                    });
+                }
+            }
+            path = &entries[first].path;
+        }
+    }
+
+    fn visit_serial(&self, root: &Path) {
+        let mut children: Vec<std::slice::Iter<'_, Entry>> = Vec::new();
+        let mut next = Some(root);
+        while let Some(entries) = next.and_then(|path| self.verify_listing(path)) {
+            children.push(entries.iter());
+            next = loop {
+                let Some(listing) = children.last_mut() else {
+                    break None;
+                };
+                if let Some(child) = listing.find(|entry| can_descend(entry)) {
+                    break Some(child.path.as_path());
+                }
+                children.pop();
+            };
+        }
+    }
+
+    fn verify_listing(&self, path: &Path) -> Option<&'snapshot [Entry]> {
+        if self.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+        match self.read_listing(path) {
+            Ok(Some(entries)) => Some(entries),
+            failure => {
+                self.stopped.store(true, Ordering::Relaxed);
+                if let Err(error) = failure {
+                    self.abort.lock().unwrap().get_or_insert(error);
+                }
+                None
+            }
+        }
+    }
+
+    fn read_listing(&self, path: &Path) -> Result<Option<&'snapshot [Entry]>, ScanAbort> {
+        self.progress.check()?;
+        let Some(expected) = self.previous.directories.get(path) else {
+            return Ok(None);
+        };
+        let ids = if let Some(identities) = self.previous.file_identities.as_ref() {
+            let Some(ids) = identities
+                .files
+                .get(path)
+                .filter(|ids| ids.len() == expected.len())
+            else {
+                return Ok(None);
+            };
+            Some(ids.as_ref())
+        } else {
+            None
+        };
+        let listing = if ids.is_some() {
+            super::local_directory::read_identified(path)
+        } else {
+            super::local_directory::read(path)
+        };
+        let Ok(mut listing) = listing else {
+            return Ok(None);
+        };
+        let cache = cache_dir().filter(|cache| listing_can_contain_cache(path, cache));
+        let mut base = expected.iter().enumerate();
+        let mut metadata = Vec::new();
+        for (index, item) in std::iter::from_fn(|| listing.next_identified()).enumerate() {
+            if index.is_multiple_of(256) {
+                self.progress.check()?;
+                if self.stopped.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+            }
+            let Ok((entry, id)) = item else {
+                return Ok(None);
+            };
+            if !self.options.is_visible(&entry)
+                || cache.is_some_and(|cache| entry.path.starts_with(cache))
+            {
+                continue;
+            }
+            let Some((index, saved)) = base.next() else {
+                return Ok(None);
+            };
+            if !delta::same_key(saved, &entry) || ids.is_some_and(|ids| Some(ids[index]) != id) {
+                return Ok(None);
+            }
+            if (saved.metadata != entry.metadata || !self.overrides.is_empty())
+                && self.overrides.get(&saved.path).unwrap_or(&saved.metadata) != &entry.metadata
+            {
+                let bytes =
+                    size_of::<(PathBuf, EntryMetadata)>() + saved.path.as_os_str().len() + 1;
+                let old = self.metadata_bytes.fetch_add(bytes, Ordering::Relaxed);
+                if old.saturating_add(bytes)
+                    > (self.progress.limit)().min(MAX_DIRECTORY_EVENT_MEMORY)
+                {
+                    return Ok(None);
+                }
+                metadata.push((saved, entry.metadata));
+            }
+        }
+        if base.next().is_some() {
+            return Ok(None);
+        }
+        if !metadata.is_empty() {
+            self.changes.lock().unwrap().extend(metadata);
+        }
+        if self.timed {
+            self.visited.fetch_add(1, Ordering::Relaxed);
+            self.checked_rows
+                .fetch_add(expected.len(), Ordering::Relaxed);
+        }
+        Ok(Some(expected))
     }
 }
 
@@ -3343,6 +3744,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filtered_data_events_relist_parent_and_preserve_structural_events() {
+        let root = PathBuf::from("scope");
+        let directory = root.join("dir");
+        let unrelated = PathBuf::from("neighbor").join("dir");
+        let data = classify_paths(&root, [directory.clone(), unrelated], false).unwrap();
+        assert_eq!(data.dirs, HashSet::from([root.clone()]));
+        assert!(data.subtrees.is_empty());
+
+        let mut merged = data;
+        let structural = classify_paths(&root, [directory.clone()], true).unwrap();
+        merged.merge(structural);
+        assert_eq!(merged.subtrees, HashSet::from([directory]));
+        assert!(classify_paths(&root, [root.clone()], true).unwrap().all);
+    }
+
+    #[test]
     fn restored_identity_fanout_matches_serial_for_hard_link_changes() {
         let root = PathBuf::from("scope");
         let left = root.join("left");
@@ -3831,6 +4248,8 @@ mod tests {
         for number in 0..MAX_DIRECTORY_EVENT_FOLDERS {
             fs::create_dir(branch.join(number.to_string())).unwrap();
         }
+        let existing = branch.join("0").join("existing.txt");
+        fs::write(&existing, b"old").unwrap();
         let key = Key::new(root.clone(), ListingOptions::default());
         let processed = AtomicUsize::new(0);
         let before = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
@@ -3839,7 +4258,51 @@ mod tests {
             events.add(&before, &branch),
             Err("directory-event-capacity")
         );
-        assert_eq!(events.paths.len(), MAX_DIRECTORY_EVENT_FOLDERS);
+        assert!(events.paths.is_empty());
+        assert_eq!(events.prior_rows, 0);
+
+        let dirty = || Dirty {
+            dirs: HashSet::from([root.clone()]),
+            subtrees: HashSet::from([branch.clone()]),
+            ..Dirty::default()
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        fs::write(&existing, b"updated file").unwrap();
+        for pool in [None, Some(&pool)] {
+            let reused = reconcile_listings_with_pool(
+                &key,
+                &before,
+                &mut dirty(),
+                &|| false,
+                &unbounded,
+                pool,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(Arc::ptr_eq(&before.rows, &reused.rows));
+            assert_eq!(reused.coverage, before.coverage);
+            assert_eq!(reused.metadata[&existing].size, Some(12));
+            assert_eq!(reused.delta.row_count(), 0);
+        }
+
+        fs::write(branch.join("0").join("new.txt"), b"new").unwrap();
+        let mut dirty = dirty();
+        assert!(
+            reconcile_listings_with_pool(
+                &key,
+                &before,
+                &mut dirty,
+                &|| false,
+                &unbounded,
+                Some(&pool)
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(dirty.subtrees.contains(&branch));
     }
 
     #[test]

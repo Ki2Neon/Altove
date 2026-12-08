@@ -29,6 +29,8 @@ mod benchmark;
 mod catalogue;
 mod content;
 mod disk_index;
+#[cfg(windows)]
+mod filtered_watch;
 mod journal;
 mod local_directory;
 mod merged_rows;

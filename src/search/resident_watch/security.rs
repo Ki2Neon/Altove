@@ -2,15 +2,13 @@
 //! combined modification signal of the ordinary directory watcher.
 
 use std::{
-    ffi::OsString,
     fs::{self, File},
     mem::size_of_val,
     os::windows::{
-        ffi::OsStringExt,
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::Duration,
@@ -20,11 +18,9 @@ use windows::{
     Win32::{
         Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0},
         Storage::FileSystem::{
-            FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
-            FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-            FILE_NOTIFY_CHANGE_SECURITY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            ReadDirectoryChangesW,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+            FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_SECURITY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, ReadDirectoryChangesW,
         },
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
@@ -36,7 +32,7 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::{Journal, relative, startup};
+use super::{Journal, startup};
 
 const DRAIN_TIMEOUT_MS: u32 = 350;
 
@@ -182,9 +178,11 @@ fn maintain(
         }
         // Every DWORD was initialized and the completed count is within this allocation.
         let data = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), bytes as usize) };
-        let Some(paths) = decode(data) else { return };
+        let Some(batch) = super::super::filtered_watch::decode(data, true) else {
+            return;
+        };
         let mut journal = journal.lock().unwrap();
-        for path in paths {
+        for path in batch.paths {
             if !super::super::catalogue::is_cache_path(&root.join(&path)) {
                 journal.push(path, true);
             }
@@ -192,53 +190,13 @@ fn maintain(
     }
 }
 
-fn decode(mut bytes: &[u8]) -> Option<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    loop {
-        let (header, tail) = bytes.split_first_chunk::<12>()?;
-        let next = u32::from_le_bytes(header[0..4].try_into().ok()?) as usize;
-        let action = u32::from_le_bytes(header[4..8].try_into().ok()?);
-        let size = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
-        if ![
-            FILE_ACTION_ADDED,
-            FILE_ACTION_MODIFIED,
-            FILE_ACTION_REMOVED,
-            FILE_ACTION_RENAMED_NEW_NAME,
-            FILE_ACTION_RENAMED_OLD_NAME,
-        ]
-        .into_iter()
-        .any(|known| known.0 == action)
-            || size == 0
-            || !size.is_multiple_of(2)
-        {
-            return None;
-        }
-        let wide: Vec<_> = tail
-            .get(..size)?
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        if wide.contains(&0) {
-            return None;
-        }
-        let path = PathBuf::from(OsString::from_wide(&wide));
-        if !relative(&path) {
-            return None;
-        }
-        paths.push(path);
-        if next == 0 {
-            return Some(paths);
-        }
-        if next < 12 + size || !next.is_multiple_of(4) {
-            return None;
-        }
-        bytes = bytes.get(next..)?;
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn security_records_reject_invalid_offsets_and_absolute_names() {
+    use super::super::filtered_watch::decode;
+    use std::path::PathBuf;
+    use windows::Win32::Storage::FileSystem::FILE_ACTION_MODIFIED;
+
     let record = |name: &str, next: u32| {
         let name: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
         [
@@ -249,7 +207,10 @@ fn security_records_reject_invalid_offsets_and_absolute_names() {
         ]
         .concat()
     };
-    assert_eq!(decode(&record("子", 0)), Some(vec![PathBuf::from("子")]));
-    assert!(decode(&record("子", 12)).is_none());
-    assert!(decode(&record(r"C:\other", 0)).is_none());
+    assert_eq!(
+        decode(&record("子", 0), true).unwrap().paths,
+        [PathBuf::from("子")]
+    );
+    assert!(decode(&record("子", 12), true).is_none());
+    assert!(decode(&record(r"C:\other", 0), true).is_none());
 }
