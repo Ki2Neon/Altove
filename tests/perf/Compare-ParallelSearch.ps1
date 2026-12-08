@@ -1,0 +1,258 @@
+#requires -Version 7.4
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string] $Binary,
+    [string] $Fixture,
+    [string] $SeedDatabase,
+    [string] $OutputRoot = 'target/parallel-search',
+    [ValidateRange(1, 99)][int] $Pairs = 11,
+    [ValidateRange(1, 999)][int] $StartPair = 1,
+    [ValidateSet('baseline', 'catalogue', 'vectors', 'both')][string[]] $Modes = @('baseline','catalogue','vectors'),
+    [ValidateSet('exact', 'partial', 'common', 'miss')][string[]] $Cases = @('exact','partial','common','miss'),
+    [ValidateSet('clean', 'restart', 'warm')][string[]] $Phases = @('clean','restart','warm'),
+    [ValidatePattern('^[a-zA-Z]$')][string] $CommonCharacter = 'q',
+    [switch] $GroupedRestart
+)
+
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows) { throw 'The private desktop benchmark needs Windows.' }
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Run from a standard, non-elevated Windows process.'
+    }
+} finally { $identity.Dispose() }
+if ($Modes -notcontains 'baseline' -or ($Modes | Select-Object -Unique).Count -ne $Modes.Count -or
+    ($Cases | Select-Object -Unique).Count -ne $Cases.Count -or ($Phases | Select-Object -Unique).Count -ne $Phases.Count) {
+    throw 'Include baseline and use unique modes, cases, and phases.'
+}
+if ($SeedDatabase -and $Phases -contains 'clean') { throw 'Use a seed with restart/warm only. Clean trials need an empty profile.' }
+if ($GroupedRestart -and ($Phases -contains 'clean' -or $Phases -notcontains 'restart')) {
+    throw 'Use -GroupedRestart with -Phases restart or -Phases restart,warm.'
+}
+$Modes = @('baseline','catalogue','vectors','both' | Where-Object { $Modes -contains $_ })
+$Cases = @('exact','partial','common','miss' | Where-Object { $Cases -contains $_ })
+$Phases = @('clean','restart','warm' | Where-Object { $Phases -contains $_ })
+$diskIndexGiB = if ($Phases.Count -eq 1 -and $Phases[0] -eq 'clean') { 0 } else { 4 }
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+$caseRunner = Join-Path $repo 'tests/ui/Run-Case.ps1'
+if (!$Fixture) { $Fixture = Join-Path $repo 'target/random-engine/fixture.json' }
+$manifest = Get-FileHash -LiteralPath $Fixture
+$data = Get-Content -LiteralPath $manifest.Path -Raw | ConvertFrom-Json -AsHashtable
+$exact = @($data.cases | Where-Object id -eq 'exact-a')
+$partial = @($data.cases | Where-Object id -eq 'partial-8')
+if ($data.root -cne 'C:\' -or $exact.Count -ne 1 -or $partial.Count -ne 1 -or
+    !$exact[0].regex -or !$partial[0].regex -or $exact[0].path -or $partial[0].path -or
+    $exact[0].expected.Count -ne 1 -or $partial[0].expected.Count -ne 8) {
+    throw 'Use the C:\ random-name fixture with exact-a and partial-8 cases.'
+}
+foreach ($path in ($exact[0].expected + $partial[0].expected)) {
+    if (!(Test-Path -LiteralPath (Join-Path $data.root $path) -PathType Leaf)) { throw "Missing fixture file: $path" }
+}
+$queries = [ordered]@{
+    exact = @{ query = '(?:' + $exact[0].query + ')'; regex = $true; rows = 1 }
+    partial = @{ query = '(?:' + $partial[0].query + ')'; regex = $true; rows = 8 }
+    common = @{ query = $CommonCharacter; regex = $false; rows = 100 }
+    miss = @{ query = '(?:^51fa5e2e538e4013ba5de212117209cb\.altove$)'; regex = $true; rows = 0 }
+}
+$original = Get-FileHash -LiteralPath $Binary
+$seed = if ($SeedDatabase) { Get-FileHash -LiteralPath $SeedDatabase }
+$output = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot))
+$run = $output.CreateSubdirectory((Get-Date -Format yyyyMMdd-HHmmss) + '-' + [guid]::NewGuid().ToString('N').Substring(0, 7))
+$pinned = Join-Path $run.FullName 'altove-benchmark.exe'
+Copy-Item -LiteralPath $original.Path -Destination $pinned
+if ((Get-FileHash -LiteralPath $pinned).Hash -cne $original.Hash) { throw 'The pinned benchmark copy differs.' }
+
+function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
+    $case = if ($GroupedRestart) { 'grouped' } else { $CaseOrder[0] }
+    $trial = $run.CreateSubdirectory(('{0:d2}-{1}-{2}' -f $Pair, $case, $Mode))
+    $profile = $trial.CreateSubdirectory('local')
+    $cache = $profile.CreateSubdirectory('Altove/search-cache')
+    $artifacts = $cache.CreateSubdirectory('ui')
+    if ($seed) {
+        $database = Join-Path $cache.FullName 'names-v2.redb'
+        Copy-Item -LiteralPath $seed.Path -Destination $database
+        if ((Get-FileHash -LiteralPath $database).Hash -cne $seed.Hash) { throw 'The trial seed copy differs.' }
+    }
+    $workload = Join-Path $artifacts.FullName 'workload.json'
+    $caseSpecifications = @(foreach ($caseId in $CaseOrder) {
+        $query = $queries[$caseId]
+        [ordered]@{ Id = $caseId; Query = $query.query; Regex = $query.regex; Rows = $query.rows }
+    })
+    $settings = [ordered]@{
+        Id = $caseSpecifications[0].Id; Mode = $Mode; Query = $caseSpecifications[0].Query
+        Regex = $caseSpecifications[0].Regex; Rows = $caseSpecifications[0].Rows
+        Phases = $Phases; Seeded = [bool]$seed
+    }
+    if ($GroupedRestart) { $settings.Queries = $caseSpecifications }
+    $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $workload -Encoding utf8NoBOM
+
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.WorkingDirectory = $repo
+    $start.Environment['ALTOVE_PARALLEL_RENDER_FIXTURE'] = $workload
+    $start.Environment['ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY'] = '1'
+    $null = $start.Environment.Remove('ALTOVE_CHECKPOINT_PROFILE_BRANCHES')
+    if ($Mode -eq 'baseline') { $null = $start.Environment.Remove('ALTOVE_TEST_PARALLEL_SEARCH') }
+    else { $start.Environment['ALTOVE_TEST_PARALLEL_SEARCH'] = $Mode }
+    foreach ($argument in @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $caseRunner,
+        '-Scenario', 'ParallelSearchRender', '-Binary', $pinned, '-Directory', $artifacts.FullName,
+        '-SearchProfile', $profile.FullName, '-SearchDiskIndexGiB', [string]$diskIndexGiB
+    )) { $start.ArgumentList.Add($argument) }
+
+    $problems = [Collections.Generic.List[string]]::new()
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $timeout = if ($GroupedRestart) { 180000 + 160000 * $CaseOrder.Count } else { 360000 }
+        $finished = $process.WaitForExit($timeout)
+        if (!$finished) { $process.Kill($true); $process.WaitForExit() }
+        Set-Content -LiteralPath (Join-Path $artifacts.FullName 'runner.out') $stdout.GetAwaiter().GetResult()
+        Set-Content -LiteralPath (Join-Path $artifacts.FullName 'runner.err') $stderr.GetAwaiter().GetResult()
+        if (!$finished -or $process.ExitCode -ne 0) {
+            $problems.Add("Private desktop failed; see $($artifacts.FullName).")
+        }
+    } finally { $process.Dispose() }
+
+    $seenGuiPids = [Collections.Generic.HashSet[long]]::new()
+    $watcherPid = $null
+    foreach ($query in $caseSpecifications) {
+        $directory = if ($GroupedRestart) { Join-Path $artifacts.FullName $query.Id } else { $artifacts.FullName }
+        $timingPath = Join-Path $directory 'parallel-search-timing.json'
+        if (!(Test-Path -LiteralPath $timingPath -PathType Leaf)) {
+            $problems.Add("Missing $($query.Id) timing at $timingPath")
+            continue
+        }
+        $timing = Get-Content -LiteralPath $timingPath -Raw | ConvertFrom-Json -AsHashtable
+        if ($timing.binary_sha256 -cne $original.Hash -or $timing.scope -cne $data.root -or
+            $timing.Id -cne $query.Id -or $timing.Mode -cne $Mode -or $timing.Seeded -ne [bool]$seed -or
+            [bool]$timing.grouped_restart -ne [bool]$GroupedRestart -or
+            ($Phases -contains 'restart' -and !$timing.watcher_pids.Count)) {
+            $problems.Add("Unexpected benchmark setup; see $timingPath.")
+            continue
+        }
+        if ($GroupedRestart) {
+            $guiPids = @($timing.samples | ForEach-Object gui_pid | Select-Object -Unique)
+            if (!$watcherPid) { $watcherPid = $timing.watcher_pids[0] }
+            if ($timing.watcher_pids.Count -ne 1 -or $timing.watcher_pids_after.Count -ne 1 -or
+                $watcherPid -ne $timing.watcher_pids[0] -or $watcherPid -ne $timing.watcher_pids_after[0] -or
+                ($guiPids.Count -gt 0 -and ($guiPids.Count -ne 1 -or !$guiPids[0] -or
+                    $guiPids[0] -eq $timing.prime_gui_pid -or !$seenGuiPids.Add($guiPids[0])))) {
+                $problems.Add("Unexpected watcher or GUI process reuse; see $timingPath.")
+                continue
+            }
+        }
+        $seenPhases = [Collections.Generic.HashSet[string]]::new()
+        foreach ($sample in $timing.samples) {
+            if ($Phases -cnotcontains $sample.phase -or !$seenPhases.Add($sample.phase) -or
+                $sample.rows -ne $query.Rows -or $sample.ordered_digest -cnotmatch '^[0-9a-f]{16}$' -or
+                !$sample.pipeline_ms -or ($sample.rows -gt 0 -and !$sample.viewport_rows) -or
+                !(Test-Path -LiteralPath (Join-Path $directory "$($sample.phase)-final.png") -PathType Leaf)) {
+                $problems.Add("Unverified benchmark result; see $timingPath.")
+                continue
+            }
+            $sample.pair = $Pair
+            $sample.mode = $Mode
+            $sample.case = $query.Id
+            $sample.artifacts = $directory
+            $sample.watcher_working_set_bytes = $timing.watcher_working_set_bytes
+            $sample.watcher_pids = $timing.watcher_pids
+            $sample.prime_gui_pid = $timing.prime_gui_pid
+            $sample
+        }
+        if ($seenPhases.Count -ne $Phases.Count) { $problems.Add("Incomplete timing at $timingPath") }
+    }
+    if ($problems.Count) { throw ($problems -join ' ') }
+}
+
+function Percentile([double[]] $Values, [double] $Quantile) {
+    $sorted = @($Values | Sort-Object)
+    if ($sorted.Count) { $sorted[[int][math]::Ceiling($Quantile * $sorted.Count) - 1] }
+}
+
+$samples = [Collections.Generic.List[object]]::new()
+$failures = [Collections.Generic.List[object]]::new()
+for ($pair = $StartPair; $pair -lt ($StartPair + $Pairs); $pair++) {
+    $offset = ($pair - 1) % $Modes.Count
+    $order = @(for ($position = 0; $position -lt $Modes.Count; $position++) {
+        $Modes[($offset + $position) % $Modes.Count]
+    })
+    if ([math]::Floor(($pair - 1) / $Modes.Count) % 2) { [array]::Reverse($order) }
+    $caseOrder = @(for ($index = 0; $index -lt $Cases.Count; $index++) {
+        $Cases[($index + $pair - 1) % $Cases.Count]
+    })
+    $groups = @(if ($GroupedRestart) { ,$caseOrder } else { $caseOrder })
+    foreach ($group in $groups) {
+        foreach ($mode in $order) {
+            try {
+                Measure-Trial $pair $mode $group | ForEach-Object {
+                    $samples.Add($_)
+                    Write-Host ('{0:d2}/{1}/{2}/{3}: first {4} ms, final {5:N2} ms, rows {6}' -f
+                        $pair,$_.case,$mode,$_.phase,$_.first_ms,$_.final_ms,$_.rows)
+                }
+            } catch {
+                $failures.Add([ordered]@{ pair = $pair; cases = @($group); mode = $mode; reason = $_.Exception.Message })
+                Write-Warning $_.Exception.Message
+            }
+        }
+    }
+}
+
+$summary = @(
+    foreach ($case in $Cases) {
+        foreach ($phase in $Phases) {
+            $before = @($samples.Where({ $_.case -eq $case -and $_.phase -eq $phase -and $_.mode -eq 'baseline' }))
+            foreach ($mode in $Modes) {
+                $rows = @($samples.Where({ $_.case -eq $case -and $_.phase -eq $phase -and $_.mode -eq $mode }))
+                $mismatches = @(foreach ($row in $rows) {
+                    $reference = $before.Where({ $_.pair -eq $row.pair }, 'First')
+                    if ($reference.Count -and $row.ordered_digest -cne $reference[0].ordered_digest) { $row.pair }
+                })
+                $final = @(foreach ($row in $rows) { $row.final_ms })
+                $final50 = Percentile $final 0.5
+                $final95 = Percentile $final 0.95
+                $first = @(foreach ($row in $rows) { if ($null -ne $row.first_ms) { $row.first_ms } })
+                $first50 = Percentile $first 0.5
+                $first95 = Percentile $first 0.95
+                $ordered = $rows.Count -eq $Pairs -and $before.Count -eq $Pairs -and !$mismatches.Count
+                $renderBudgetMet = if ($mode -ne 'baseline' -and $ordered) {
+                    $beforeFirst = @(foreach ($row in $before) { if ($null -ne $row.first_ms) { $row.first_ms } })
+                    $beforeFinal = @($before.final_ms)
+                    $firstWithinBudget = if ($queries[$case].rows -eq 0) {
+                        $true
+                    } else {
+                        $first.Count -eq $Pairs -and $beforeFirst.Count -eq $Pairs -and
+                            $first50 -le (Percentile $beforeFirst 0.5) * 1.05 -and
+                            $first95 -le (Percentile $beforeFirst 0.95) * 1.05
+                    }
+                    $firstWithinBudget -and
+                        $final50 -le (Percentile $beforeFinal 0.5) * 1.05 -and
+                        $final95 -le (Percentile $beforeFinal 0.95) * 1.05
+                }
+                [ordered]@{
+                    case = $case; phase = $phase; mode = $mode; samples = $rows.Count; baseline_samples = $before.Count
+                    first_p50_ms = $first50; first_p95_ms = $first95
+                    final_p50_ms = $final50; final_p95_ms = $final95
+                    restored_samples = @($rows.Where({ $null -ne $_.checkpoint_restore_ms })).Count
+                    ordered_results_verified = $ordered; digest_mismatch_pairs = $mismatches
+                    render_budget_met = $renderBudgetMet
+                    final_p95_faster = if ($mode -ne 'baseline' -and $ordered) { $final95 -lt (Percentile @($before.final_ms) 0.95) }
+                }
+            }
+        }
+    }
+)
+$report = Join-Path $run.FullName 'report.json'
+[ordered]@{
+    scope = $data.root; standard_user_token = $true; unlimited_search_memory = $true; search_disk_index_gib = $diskIndexGiB
+    binary = $original; pinned_binary = $pinned; fixture = $manifest; seed = $seed; pairs = $Pairs; start_pair = $StartPair
+    modes = $Modes; cases = $Cases; phases = $Phases; grouped_restart = [bool]$GroupedRestart; queries = $queries
+    summary = $summary; failures = $failures; samples = $samples
+} | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $report -Encoding utf8NoBOM
+Write-Output $report
+if ($failures.Count) { throw "$($failures.Count) benchmark trial(s) failed. Partial timing and artifacts are in $report." }

@@ -106,6 +106,31 @@ Windows 11 の実機上で、Altove Release の索引メモリ上限を解除し
 
 ディレクトリ列挙と候補索引の並列化を更新した後、同じ 16 論理プロセッサの PC で、OS のファイルキャッシュが温まった状態から旧版と改修版を各 2 回比較した。索引のメモリ上限は解除した。Altove の初回結果確定は中央値で 14.02 秒から 9.87 秒、CPU 時間を実時間で割った値は 6.18 から 7.15 論理プロセッサ相当になった。改修版の行の複製段階では 13.92〜15.24 相当だった。作成・削除を加えた別の試行では、初回のディレクトリ列挙に 16 ワーカーすべてが参加した。各試行で 6 条件の結果パス集合が Everything と一致した。
 
+### C:\ の並列化方式を比較
+
+標準権限の Windows で、計測用機能を有効にした同一の Release バイナリを使う。各方式を非表示デスクトップで順に実行する。既定は検索条件ごとに11組で、組ごとに方式の順序を変える。`-Fixture` には `Compare-SearchWatchRestart.ps1` と共通の既存マニフェストを指定できる。
+
+```powershell
+cargo build --locked --release --features search-perf --target-dir target/search-perf-build
+& ./tests/perf/Compare-ParallelSearch.ps1 -Binary ./target/search-perf-build/release/altove.exe -Fixture ./target/random-engine/fixture.json
+```
+
+- `clean` はディスク索引のない新規プロファイル、`restart` は監視プロセスを残した再起動、`warm` は同じアプリ内で入力を消して再検索。種索引を使う場合は `-Phases restart,warm -SeedDatabase <names-v2.redb>` を指定する。
+- 再起動とウォーム検索をまとめて測るには `-GroupedRestart -Phases restart,warm` を指定する。組と方式ごとに索引を一度準備し、同じ監視プロセスが生きた状態で検索条件ごとにアプリを起動し直す。検索条件の順序は組ごとに回し、各条件の再起動直後と直後の再検索を測る。画面、標準エラーログ、計測結果は条件別に記録する。報告には索引準備・検索・監視の各プロセス ID が残る。初期索引なしの計測は `-Phases clean` で別に実行する。
+- `-Modes` の既定は `baseline,catalogue,vectors`。両方の方式が基準を満たしたら `baseline,both` で併用を比較する。`-Cases` は `exact,partial,common,miss` から選ぶ。範囲を分ける場合は `-Pairs`、`-StartPair`、`-OutputRoot` を指定する。各呼び出しが指定場所の下に分離した結果とプロファイルを作る。
+- `report.json` に入力送信開始から画像確認までの生測定値と最近順位法の p50・p95 を記録する。100件のケースは論理上の上位100件確定をアプリの通知で確認し、画像ではその時点に画面に入る行を確認する。0件のケースは空の確定画像と確定時間を記録する。
+- 確定した全結果のパスと順位を同一バイナリのダイジェストで組ごとに比較する。ダイジェストの差や試行失敗も残す。`render_budget_met` は順位が一致し、その条件で先行・確定描画の p50 と p95 の悪化が5%以内だったことを示す。担当区間の p50 が10%以上短縮したことも採用に必要となる。
+- リリース用ビルドでは `search-perf` を外す。OS のファイルキャッシュは親テストが共有する。`clean` は Altove のディスク索引の状態を指す。
+
+```powershell
+& ./tests/perf/Compare-ParallelSearch.ps1 -Binary ./target/search-perf-build/release/altove.exe -GroupedRestart -Phases restart,warm -OutputRoot target/parallel-search-restart
+& ./tests/perf/Compare-ParallelSearch.ps1 -Binary ./target/search-perf-build/release/altove.exe -Modes baseline,catalogue -Phases clean -OutputRoot target/parallel-search-clean
+```
+
+`clean` だけを測る場合は保存索引を無効にする。初回列挙の順位と確定描画を、索引のない同じ条件で比較できる。独立した変更ディレクトリの再照合は `search::catalogue::tests::catalogue_directory_candidate_dirty_timing` を `--exact --ignored --nocapture` で実行すると比較できる。
+
+実機の11組では、再起動と再検索264試行、索引なし88試行の全組でパスと順位が一致した。同一の約322万件の保存索引で1文字の全候補を抽出する中央値は1,272 msから488 ms、独立した32フォルダーを再照合する中央値は3.58 msから1.90 msに短縮した。C:\ の初回列挙のみを測った中央値は4.23秒から4.18秒。再起動直後の完全一致の確定描画は現行2.61秒、列挙・照合案4.87秒、ベクトル案5.07秒で、両案とも描画時間の採用基準を満たさなかった。通常設定は現行方式を使う。
+
 ## Windows での測定例
 
 Ryzen 7 7800X3D（8 コア・16 論理プロセッサ）、NTFS、既定のメモリ上限を使った Altove Release と Everything 1.4.1.1028 の分離フォルダー索引。1 条件につき 60 回測定し、全試行で結果パスの集合が一致した。表の各範囲は 10 条件それぞれの p95 の最小値と最大値。

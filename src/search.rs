@@ -51,6 +51,78 @@ pub(crate) const DEFAULT_DISK_INDEX_GIB: u32 = 4;
 pub(crate) const MAX_DISK_INDEX_GIB: u32 = 32;
 static RESIDENT_WATCH_PREFERENCE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(test, feature = "search-perf"))]
+fn parallel_search_mode() -> &'static str {
+    static MODE: LazyLock<&'static str> = LazyLock::new(|| {
+        if std::env::var_os("ALTOVE_PERF").is_none() {
+            return "baseline";
+        }
+        match std::env::var("ALTOVE_TEST_PARALLEL_SEARCH").as_deref() {
+            Ok("catalogue") => "catalogue",
+            Ok("vectors") => "vectors",
+            Ok("both") => "both",
+            _ => "baseline",
+        }
+    });
+    *MODE
+}
+
+fn parallel_catalogue_enabled() -> bool {
+    #[cfg(any(test, feature = "search-perf"))]
+    return matches!(parallel_search_mode(), "catalogue" | "both");
+    #[cfg(not(any(test, feature = "search-perf")))]
+    false
+}
+
+fn parallel_vectors_enabled() -> bool {
+    #[cfg(any(test, feature = "search-perf"))]
+    return matches!(parallel_search_mode(), "vectors" | "both");
+    #[cfg(not(any(test, feature = "search-perf")))]
+    false
+}
+
+#[cfg(feature = "search-perf")]
+pub(crate) fn log_parallel_search_mode() {
+    if search_performance_trace() {
+        eprintln!(
+            "altove_perf search_parallel_mode {}",
+            parallel_search_mode()
+        );
+    }
+}
+
+#[cfg(feature = "search-perf")]
+pub(crate) fn perf_ordered_digest(entries: &[Entry]) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hash = DefaultHasher::new();
+    entries.len().hash(&mut hash);
+    for entry in entries {
+        entry.path.as_os_str().hash(&mut hash);
+    }
+    eprintln!(
+        "altove_perf search_ordered_digest {} {:016x}",
+        entries.len(),
+        hash.finish()
+    );
+}
+
+#[cfg(feature = "search-perf")]
+fn search_performance_trace() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var_os("ALTOVE_PERF").is_some());
+    *ENABLED
+}
+
+#[cfg(feature = "search-perf")]
+fn perf_lap(previous: &mut Option<Instant>) -> f64 {
+    previous.as_mut().map_or(0.0, |started| {
+        let next = Instant::now();
+        let elapsed = next.duration_since(*started).as_secs_f64() * 1_000.0;
+        *started = next;
+        elapsed
+    })
+}
+
 pub(crate) fn set_disk_index_gib(gib: u32) {
     disk_index::set_budget_mib(gib.min(MAX_DISK_INDEX_GIB) * 1_024);
     resident_watch::set_enabled(gib > 0 && RESIDENT_WATCH_PREFERENCE.load(Ordering::Acquire));
@@ -106,7 +178,7 @@ fn split_index_memory(mib: u32) -> IndexMemoryLimits {
 }
 
 fn index_memory_limits() -> IndexMemoryLimits {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "search-perf"))]
     {
         static UNLIMITED: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY").is_some());
@@ -745,6 +817,8 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
         let result = rank_tree(request, plan, Some(&path), false, report)?;
         return (!request.cancelled.load(Ordering::Relaxed)).then_some(result);
     }
+    #[cfg(feature = "search-perf")]
+    let mut phase = search_performance_trace().then(Instant::now);
     let input = match &request.source {
         Source::Listing(entries) => Some(CachedRows {
             entries: entries.clone(),
@@ -772,6 +846,8 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
         }
         Source::Tree { .. } => None,
     };
+    #[cfg(feature = "search-perf")]
+    let catalogue_ms = perf_lap(&mut phase);
     let restored = input.as_ref().is_some_and(|cached| cached.restored);
     let mut result = match (prepared, input) {
         (prepared, Some(cached)) => {
@@ -783,6 +859,12 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
             search.tree(report)?
         }
     };
+    #[cfg(feature = "search-perf")]
+    let ranking_ms = perf_lap(&mut phase);
+    #[cfg(feature = "search-perf")]
+    let mut verification_ms = 0.0;
+    #[cfg(feature = "search-perf")]
+    let mut fallback_ms = 0.0;
     if restored && let Source::Tree { root, options } = &request.source {
         let stop = || request.cancelled.load(Ordering::Relaxed);
         let verified = result.entries.iter_mut().all(|entry| {
@@ -803,11 +885,26 @@ fn execute(request: &Request, remote: bool, report: &mut Reporter<'_>) -> Option
             *entry = current;
             true
         });
+        #[cfg(feature = "search-perf")]
+        {
+            verification_ms = perf_lap(&mut phase);
+        }
         if !verified {
             catalogue::invalidate(root);
             let plan = MatchPlan::new(&query, request.options).ok()?;
             result = rank_tree(request, &plan, None, true, report)?;
+            #[cfg(feature = "search-perf")]
+            {
+                fallback_ms = perf_lap(&mut phase);
+            }
         }
+    }
+    #[cfg(feature = "search-perf")]
+    if phase.is_some() && !request.cancelled.load(Ordering::Relaxed) {
+        eprintln!(
+            "altove_perf search_pipeline {catalogue_ms:.3} {ranking_ms:.3} {verification_ms:.3} {fallback_ms:.3} {}",
+            result.entries.len()
+        );
     }
     (!request.cancelled.load(Ordering::Relaxed)).then_some(result)
 }

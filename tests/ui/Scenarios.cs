@@ -169,6 +169,9 @@ namespace Altove.UiTests
                 case "CDriveSearchRender":
                     CDriveSearchRender(executable, artifactDirectory, searchProfile, searchDiskIndexGiB);
                     break;
+                case "ParallelSearchRender":
+                    ParallelSearchRender(executable, artifactDirectory, searchProfile, searchDiskIndexGiB);
+                    break;
                 case "DetailsColumns":
                     DetailsColumns(executable, artifactDirectory);
                     break;

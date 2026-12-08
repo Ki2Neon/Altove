@@ -12,7 +12,8 @@ $ErrorActionPreference = 'Stop'
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $result = [ordered]@{ scenario = $Scenario; status = 'failed'; reason = $null }
 try {
-    $sources = @('PrivateDesktop.cs', 'VisualCapture.cs', 'NativeDropTarget.cs', 'Scenarios.cs', 'Scenarios.CDriveRender.cs') |
+    $sources = @('PrivateDesktop.cs', 'VisualCapture.cs', 'NativeDropTarget.cs', 'Scenarios.cs',
+        'Scenarios.CDriveRender.cs', 'Scenarios.ParallelSearch.cs') |
         ForEach-Object { Join-Path $PSScriptRoot $_ }
     Add-Type -LiteralPath $sources
     $result.input_desktop_before = [Altove.UiTests.PrivateDesktop]::ActiveInputDesktop()

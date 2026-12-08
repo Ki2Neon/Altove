@@ -1,7 +1,7 @@
 //! Shared, losslessly persisted directory snapshots for nested searches.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs, io,
     ops::Range,
     path::{Path, PathBuf},
@@ -29,6 +29,10 @@ const MAX_METADATA_OVERRIDES: usize = 65_536;
 const MAX_DIRECTORY_EVENT_ROWS: usize = 2_048;
 const MAX_DIRECTORY_EVENT_FOLDERS: usize = 64;
 const MAX_DIRECTORY_EVENT_MEMORY: usize = 4 * 1024 * 1024;
+const MIN_PARALLEL_DIRTY_LISTINGS: usize = 4;
+const PARALLEL_DIRTY_PRIOR_ROWS: usize = 8_192;
+const MAX_PARALLEL_DIRTY_MEMORY: usize = 4 * 1024 * 1024;
+const MIN_DIRECTORY_RANGE_CHILDREN: usize = 64;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEBOUNCE: Duration = Duration::from_millis(75);
 
@@ -1367,6 +1371,36 @@ fn reconcile_listings(
     preempt: &(dyn Fn() -> bool + Sync),
     limit: &(dyn Fn() -> usize + Sync),
 ) -> Result<Option<Snapshot>, ScanAbort> {
+    let started = catalogue_timing();
+    let pool = super::parallel_catalogue_enabled()
+        .then(directory_pool)
+        .flatten();
+    let result = reconcile_listings_with_pool(key, previous, dirty, preempt, limit, pool);
+    if let Some(started) = started {
+        let outcome = match &result {
+            Ok(Some(_)) => "updated",
+            Ok(None) => "walk",
+            Err(ScanAbort::Preempted) => "preempted",
+            Err(ScanAbort::MemoryLimit(_)) => "memory",
+        };
+        eprintln!(
+            "altove_perf search_catalogue_reconcile {:.3} {} {} {outcome}",
+            elapsed_ms(started),
+            dirty.dirs.len(),
+            dirty.subtrees.len(),
+        );
+    }
+    result
+}
+
+fn reconcile_listings_with_pool(
+    key: &Key,
+    previous: &Snapshot,
+    dirty: &mut Dirty,
+    preempt: &(dyn Fn() -> bool + Sync),
+    limit: &(dyn Fn() -> usize + Sync),
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<Option<Snapshot>, ScanAbort> {
     let processed = AtomicUsize::new(0);
     let progress = ScanProgress {
         memory: AtomicUsize::new(0),
@@ -1437,10 +1471,13 @@ fn reconcile_listings(
                 .copied()
                 .filter(|path| !dirty.dirs.contains(*path)),
         );
-        // Enumerate each known parent before probing descendants. In particular,
-        // a failed list permission check must stop work below that directory.
+        // Finish each dirty ancestor before starting its descendants. A failed
+        // list permission check must stop work below that directory.
         listings.sort_unstable_by_key(|path| path.components().count());
     }
+    let eligible = pool
+        .map(|_| eligible_dirty_listings(&listings, dirty, &directory_events, previous))
+        .unwrap_or_default();
     let event_limit = || limit().min(MAX_DIRECTORY_EVENT_MEMORY);
     let event_progress = ScanProgress {
         memory: AtomicUsize::new(0),
@@ -1448,8 +1485,37 @@ fn reconcile_listings(
         should_stop: preempt,
         limit: &event_limit,
     };
-    for path in listings {
+    let mut parallel_pool = pool;
+    let mut prefetched = VecDeque::new();
+    for (ordinal, &path) in listings.iter().enumerate() {
         progress.check()?;
+        if prefetched.is_empty()
+            && let Some(pool) = parallel_pool
+        {
+            let batch = parallel_dirty_batch(
+                &listings,
+                &eligible,
+                ordinal,
+                previous,
+                pool.current_num_threads(),
+            );
+            if !batch.is_empty() {
+                let started = catalogue_timing();
+                match prefetch_dirty_listings(pool, &batch, key, &progress)? {
+                    Some(reads) => prefetched = reads,
+                    // A folder can be much larger now than its previous listing.
+                    // From here, keep the ordinary one-listing memory behavior.
+                    None => parallel_pool = None,
+                }
+                if let Some(started) = started {
+                    eprintln!(
+                        "altove_perf search_catalogue_dirty_batch {:.3} {}",
+                        elapsed_ms(started),
+                        batch.len(),
+                    );
+                }
+            }
+        }
         let previous_listing = previous.directories.get(path);
         let denial = if previous_listing.is_none() {
             let denial =
@@ -1464,19 +1530,31 @@ fn reconcile_listings(
         } else {
             None
         };
-        let reachable = directory_reachable(key, path);
-        match previous_listing {
-            Some(expected) if matches!(reachable, Ok(true)) => {
-                let (current, error) = if directory_events.paths.contains(path) {
-                    match read_dir(path, key.options(), &event_progress) {
-                        Err(ScanAbort::MemoryLimit(_)) => {
-                            return reconcile_fallback("directory-event-live-capacity");
-                        }
-                        result => result?,
-                    }
+        let current = if previous_listing.is_some() {
+            let read = if prefetched
+                .front()
+                .is_some_and(|(index, _)| *index == ordinal)
+            {
+                prefetched.pop_front().unwrap().1
+            } else {
+                let budget = if directory_events.paths.contains(path) {
+                    &event_progress
                 } else {
-                    read_dir(path, key.options(), &progress)?
+                    &progress
                 };
+                read_known_listing(key, path, budget)
+            };
+            match read {
+                Err(ScanAbort::MemoryLimit(_)) if directory_events.paths.contains(path) => {
+                    return reconcile_fallback("directory-event-live-capacity");
+                }
+                result => result?,
+            }
+        } else {
+            None
+        };
+        match (previous_listing, current) {
+            (Some(expected), Some((current, error))) => {
                 if error.is_some() {
                     return reconcile_fallback("listing-error");
                 }
@@ -1531,7 +1609,7 @@ fn reconcile_listings(
                     return reconcile_fallback("metadata-capacity");
                 }
             }
-            None if matches!(reachable, Ok(false)) => {
+            (None, _) if matches!(directory_reachable(key, path), Ok(false)) => {
                 if let Some(ancestor) =
                     revalidate_exclusion(key, previous, path, &progress, &mut verified_ancestors)?
                 {
@@ -1542,7 +1620,7 @@ fn reconcile_listings(
                     return reconcile_fallback("excluded-ancestor-changed");
                 }
             }
-            None => {
+            (None, _) => {
                 if let Some(denial) = denial {
                     trace_denial(denial);
                 }
@@ -1561,7 +1639,7 @@ fn reconcile_listings(
                 }
                 return reconcile_fallback("missing-or-inaccessible-prior-listing");
             }
-            Some(_) => {
+            (Some(_), None) => {
                 dirty.subtrees.insert(nearest_reachable_parent(key, path));
                 return reconcile_fallback("indexed-parent-unreachable");
             }
@@ -1591,6 +1669,128 @@ fn reconcile_listings(
         return reconcile_fallback("memory-capacity");
     }
     Ok(Some(snapshot))
+}
+
+fn eligible_dirty_listings(
+    listings: &[&Path],
+    dirty: &Dirty,
+    events: &DirectoryEvents<'_>,
+    previous: &Snapshot,
+) -> Vec<bool> {
+    let watched: HashSet<_> = listings
+        .iter()
+        .copied()
+        .chain(dirty.subtrees.iter().map(PathBuf::as_path))
+        .collect();
+    let mut dependent = HashSet::new();
+    for &path in &watched {
+        for ancestor in path.ancestors().skip(1) {
+            if watched.contains(ancestor) {
+                dependent.insert(path);
+                dependent.insert(ancestor);
+            }
+        }
+    }
+    listings
+        .iter()
+        .map(|path| {
+            !dependent.contains(path)
+                && !events.paths.contains(path)
+                && !dirty.subtrees.contains(*path)
+                && previous.directories.contains_key(*path)
+        })
+        .collect()
+}
+
+fn parallel_dirty_batch<'path>(
+    listings: &[&'path Path],
+    eligible: &[bool],
+    start: usize,
+    previous: &Snapshot,
+    workers: usize,
+) -> Vec<(usize, &'path Path)> {
+    let Some((&first, &true)) = listings.get(start).zip(eligible.get(start)) else {
+        return Vec::new();
+    };
+    let depth = first.components().count();
+    let max_listings = workers * 2;
+    let mut rows = 0;
+    let mut batch = Vec::new();
+    for (ordinal, (&path, &can_prefetch)) in listings
+        .iter()
+        .zip(eligible)
+        .enumerate()
+        .skip(start)
+        .take(max_listings * 4)
+    {
+        if !can_prefetch {
+            break;
+        }
+        if path.components().count() != depth {
+            continue;
+        }
+        rows += previous.directories[path].len();
+        if rows > PARALLEL_DIRTY_PRIOR_ROWS {
+            break;
+        }
+        batch.push((ordinal, path));
+        if batch.len() == max_listings {
+            break;
+        }
+    }
+    if batch.len() < MIN_PARALLEL_DIRTY_LISTINGS {
+        batch.clear();
+    }
+    batch
+}
+
+type DirtyRead = Result<Option<(Vec<Entry>, Option<io::Error>)>, ScanAbort>;
+type DirtyPrefetch = VecDeque<(usize, DirtyRead)>;
+
+fn read_known_listing(key: &Key, path: &Path, progress: &ScanProgress<'_>) -> DirtyRead {
+    progress.check()?;
+    if !matches!(directory_reachable(key, path), Ok(true)) {
+        return Ok(None);
+    }
+    read_dir(path, key.options(), progress).map(Some)
+}
+
+fn prefetch_dirty_listings(
+    pool: &rayon::ThreadPool,
+    paths: &[(usize, &Path)],
+    key: &Key,
+    progress: &ScanProgress<'_>,
+) -> Result<Option<DirtyPrefetch>, ScanAbort> {
+    let prior_memory = progress.memory.load(Ordering::Relaxed);
+    let limit = || {
+        (progress.limit)()
+            .saturating_sub(prior_memory)
+            .min(MAX_PARALLEL_DIRTY_MEMORY)
+    };
+    let processed = AtomicUsize::new(0);
+    let batch = ScanProgress {
+        memory: AtomicUsize::new(0),
+        processed: &processed,
+        should_stop: progress.should_stop,
+        limit: &limit,
+    };
+    let reads = pool.install(|| {
+        paths
+            .par_iter()
+            .map(|&(index, path)| (index, read_known_listing(key, path, &batch)))
+            .collect::<Vec<_>>()
+    });
+    progress.check()?;
+    let memory = batch.memory.into_inner();
+    if memory > limit()
+        || reads
+            .iter()
+            .any(|(_, read)| matches!(read, Err(ScanAbort::MemoryLimit(_))))
+    {
+        return Ok(None);
+    }
+    progress.record(memory, processed.into_inner())?;
+    Ok(Some(reads.into()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1904,6 +2104,14 @@ struct PendingScanNotification {
     children: Vec<PathBuf>,
 }
 
+fn catalogue_timing() -> Option<Instant> {
+    std::env::var_os("ALTOVE_PERF").map(|_| Instant::now())
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1_000.0
+}
+
 fn scan_with_coverage(
     key: &Key,
     previous: Option<&Snapshot>,
@@ -1968,14 +2176,24 @@ fn scan_with_coverage(
         let ids = ids.map(Arc::<[u64]>::from);
         Ok((path, entries.into(), error, sequence, ids))
     };
-    let folders = open_directories(key.root.clone(), directory_pool(), &open_dir)?;
+    let enumeration = catalogue_timing();
+    let ranged = super::parallel_catalogue_enabled();
+    let folders = open_directories(key.root.clone(), directory_pool(), ranged, &open_dir)?;
+    let folder_count = folders.iter().map(Vec::len).sum::<usize>();
+    if let Some(started) = enumeration {
+        let active = folders.iter().filter(|worker| !worker.is_empty()).count();
+        eprintln!(
+            "altove_perf search_catalogue_enumeration {:.3} {folder_count} {active}",
+            elapsed_ms(started),
+        );
+    }
     #[cfg(test)]
     if let Some(timing) = &mut timing {
         timing.report("catalogue directory enumeration");
         let active = folders.iter().filter(|worker| !worker.is_empty()).count();
         eprintln!("catalogue directory workers: {active}/{}", folders.len());
     }
-    let mut opened = Directories::with_capacity(folders.iter().map(Vec::len).sum());
+    let mut opened = Directories::with_capacity(folder_count);
     let mut incomplete = HashMap::new();
     let pending = coverage.as_mut().and_then(|coverage| {
         let state = coverage.scope.state.lock().unwrap();
@@ -2092,6 +2310,7 @@ fn directory_layout(
     incomplete: &HashMap<PathBuf, io::Error>,
     progress: &ScanProgress<'_>,
 ) -> Result<DirectoryLayout, ScanAbort> {
+    let layout = catalogue_timing();
     #[cfg(test)]
     let mut timing = std::env::var_os("ALTOVE_TEST_TRACE_NAME_INDEX")
         .map(|_| super::benchmark::PhaseTiming::start());
@@ -2149,6 +2368,13 @@ fn directory_layout(
         timing.report("catalogue row cloning");
     }
     progress.check()?;
+    if let Some(started) = layout {
+        eprintln!(
+            "altove_perf search_catalogue_layout {:.3} {}",
+            elapsed_ms(started),
+            rows.len(),
+        );
+    }
     Ok(DirectoryLayout {
         rows: rows.into(),
         ranges: Arc::new(ranges),
@@ -2170,6 +2396,7 @@ type OpenedDirectory = (
 fn open_directories(
     root: PathBuf,
     pool: Option<&rayon::ThreadPool>,
+    ranged: bool,
     open: &(impl Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync),
 ) -> Result<Vec<Vec<OpenedDirectory>>, ScanAbort> {
     let Some(pool) = pool else {
@@ -2184,6 +2411,7 @@ fn open_directories(
     };
     let walk = DirectoryWalk {
         open,
+        ranged,
         completed: (0..pool.current_num_threads())
             .map(|_| Mutex::default())
             .collect(),
@@ -2203,6 +2431,7 @@ fn open_directories(
 
 struct DirectoryWalk<'a, F> {
     open: &'a F,
+    ranged: bool,
     completed: Vec<Mutex<Vec<OpenedDirectory>>>,
     stopped: AtomicBool,
     failure: Mutex<Option<ScanAbort>>,
@@ -2220,6 +2449,15 @@ impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<
                     return;
                 }
             };
+            if self.ranged && folder.1.len() >= MIN_DIRECTORY_RANGE_CHILDREN {
+                let entries = folder.1.clone();
+                self.completed[worker].lock().unwrap().push(folder);
+                let Some(next) = self.schedule_wide(entries, scope) else {
+                    return;
+                };
+                path = next;
+                continue;
+            }
             let mut children = child_paths(&folder.1);
             let next = children.next();
             for child in children {
@@ -2231,6 +2469,61 @@ impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<
             self.completed[worker].lock().unwrap().push(folder);
             let Some(next) = next else { return };
             path = next;
+        }
+    }
+
+    fn schedule_wide<'scope>(
+        &'scope self,
+        entries: Arc<[Entry]>,
+        scope: &rayon::Scope<'scope>,
+    ) -> Option<PathBuf> {
+        let children = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| can_descend(entry).then_some(index))
+            .collect::<Vec<_>>();
+        if children.len() < MIN_DIRECTORY_RANGE_CHILDREN {
+            let mut paths = children
+                .into_iter()
+                .map(|index| entries[index].path.clone());
+            let first = paths.next();
+            for path in paths {
+                if self.stopped.load(Ordering::Relaxed) {
+                    return None;
+                }
+                scope.spawn(move |scope| self.visit(path, scope));
+            }
+            return first;
+        }
+
+        // Share the listing and distribute contiguous ranges of directory rows.
+        // Each range can discover and schedule deeper work independently.
+        let children = Arc::<[usize]>::from(children);
+        let width = children.len().div_ceil(self.completed.len() * 2).max(4);
+        for start in (width..children.len()).step_by(width) {
+            let children = children.clone();
+            let entries = entries.clone();
+            scope.spawn(move |scope| {
+                let end = (start + width).min(children.len());
+                self.visit_range(&entries, &children[start..end], scope);
+            });
+        }
+        let first = entries[children[0]].path.clone();
+        scope.spawn(move |scope| self.visit_range(&entries, &children[1..width], scope));
+        Some(first)
+    }
+
+    fn visit_range<'scope>(
+        &'scope self,
+        entries: &[Entry],
+        children: &[usize],
+        scope: &rayon::Scope<'scope>,
+    ) {
+        for &index in children {
+            if self.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            self.visit(entries[index].path.clone(), scope);
         }
     }
 }
@@ -3177,7 +3470,7 @@ mod tests {
             .num_threads(2)
             .build()
             .unwrap();
-        let folders = open_directories(fixture.0.clone(), Some(&pool), &|path| {
+        let folders = open_directories(fixture.0.clone(), Some(&pool), false, &|path| {
             if path == slow {
                 descendant.recv_timeout(Duration::from_secs(5)).unwrap();
             } else if path == leaf {
@@ -3192,6 +3485,255 @@ mod tests {
         })
         .unwrap();
         assert_eq!(folders.iter().map(Vec::len).sum::<usize>(), 4);
+    }
+
+    #[test]
+    fn catalogue_directory_candidate_preserves_rows_across_range_boundary() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let root = PathBuf::from("scope");
+        let denied = root.join("00");
+        let nested = root.join("01").join("nested");
+        for count in [
+            MIN_DIRECTORY_RANGE_CHILDREN - 1,
+            MIN_DIRECTORY_RANGE_CHILDREN,
+        ] {
+            let open = |path: PathBuf| {
+                let entries = if path == root {
+                    (0..count)
+                        .map(|number| {
+                            let name = format!("{number:02}");
+                            Entry::new(root.join(&name), name.into(), EntryKind::Directory)
+                        })
+                        .collect::<Vec<_>>()
+                } else if path == nested.parent().unwrap() {
+                    vec![Entry::new(
+                        nested.clone(),
+                        "nested".into(),
+                        EntryKind::Directory,
+                    )]
+                } else if path == nested {
+                    vec![Entry::new(
+                        nested.join("result.txt"),
+                        "result.txt".into(),
+                        EntryKind::File,
+                    )]
+                } else {
+                    Vec::new()
+                };
+                let error = (path == denied).then(|| io::ErrorKind::PermissionDenied.into());
+                Ok((path, entries.into(), error, 0, None))
+            };
+            let run = |ranged| {
+                let mut opened = Directories::new();
+                let mut incomplete = HashMap::new();
+                for (path, entries, error, _, _) in
+                    open_directories(root.clone(), Some(&pool), ranged, &open)
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                {
+                    if let Some(error) = error {
+                        incomplete.insert(path.clone(), error);
+                    }
+                    assert!(opened.insert(path, entries).is_none());
+                }
+                assert_eq!(opened.len(), count + 2);
+                let progress = ScanProgress {
+                    memory: AtomicUsize::new(0),
+                    processed: &AtomicUsize::new(count + 2),
+                    should_stop: &|| false,
+                    limit: &unbounded,
+                };
+                directory_layout(&root, &opened, &incomplete, &progress).unwrap()
+            };
+            let serial_schedule = run(false);
+            let ranged_schedule = run(true);
+            assert_eq!(serial_schedule.rows, ranged_schedule.rows);
+            assert_eq!(serial_schedule.ranges, ranged_schedule.ranges);
+            assert_eq!(serial_schedule.coverage, ranged_schedule.coverage);
+            assert_eq!(ranged_schedule.coverage.denied, 1);
+        }
+    }
+
+    #[test]
+    fn catalogue_directory_candidate_matches_serial_dirty_delta_and_skips_unreachable_branch() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dirs = (0..5)
+            .map(|number| root.join(number.to_string()))
+            .collect::<Vec<_>>();
+        let child = dirs[0].join("child");
+        let independent = root.join("another").join("level");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&independent).unwrap();
+        for dir in &dirs[1..] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(dirs[0].join("old.txt"), b"rename").unwrap();
+        fs::write(dirs[1].join("delete.txt"), b"remove").unwrap();
+        fs::write(dirs[2].join("update.txt"), b"size").unwrap();
+        fs::write(child.join("nested.txt"), b"before").unwrap();
+        let key = Key::new(root.clone(), ListingOptions::default());
+        let before = scan(
+            &key,
+            None,
+            &Dirty::all(),
+            &AtomicUsize::new(0),
+            &|| false,
+            &unbounded,
+        )
+        .unwrap();
+        fs::rename(dirs[0].join("old.txt"), dirs[0].join("renamed.txt")).unwrap();
+        fs::remove_file(dirs[1].join("delete.txt")).unwrap();
+        fs::write(dirs[2].join("update.txt"), b"larger size").unwrap();
+        fs::write(dirs[4].join("created.txt"), b"new").unwrap();
+        fs::write(child.join("nested.txt"), b"new contents").unwrap();
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let paths = [
+            dirs[1].as_path(),
+            &independent,
+            &dirs[2],
+            &dirs[3],
+            &dirs[4],
+            &dirs[0],
+            &child,
+        ];
+        let dirty = Dirty {
+            dirs: paths.iter().map(|path| path.to_path_buf()).collect(),
+            ..Dirty::default()
+        };
+        let eligible =
+            eligible_dirty_listings(&paths, &dirty, &DirectoryEvents::default(), &before);
+        assert_eq!(eligible, [true, true, true, true, true, false, false]);
+        assert!(parallel_dirty_batch(&paths[..4], &eligible[..4], 0, &before, 2).is_empty());
+        assert_eq!(
+            parallel_dirty_batch(&paths, &eligible, 0, &before, 2),
+            [(0, paths[0]), (2, paths[2]), (3, paths[3]), (4, paths[4])]
+        );
+        let dirty_paths = || Dirty {
+            dirs: dirty.dirs.clone(),
+            ..Dirty::default()
+        };
+        let run = |pool, dirty: &mut Dirty| {
+            reconcile_listings_with_pool(&key, &before, dirty, &|| false, &unbounded, pool).unwrap()
+        };
+        let serial = run(None, &mut dirty_paths()).unwrap();
+        let parallel = run(Some(&pool), &mut dirty_paths()).unwrap();
+        assert!(Arc::ptr_eq(&serial.rows, &parallel.rows));
+        assert!(serial.delta == parallel.delta);
+        assert_eq!(parallel.metadata[&child.join("nested.txt")].size, Some(12));
+        assert_eq!(serial.metadata, parallel.metadata);
+
+        fs::rename(&dirs[0], root.join("moved")).unwrap();
+        let mut removed_parent = dirty_paths();
+        assert!(run(Some(&pool), &mut removed_parent).is_none());
+        assert_eq!(removed_parent.subtrees, HashSet::from([root.clone()]));
+    }
+
+    #[test]
+    #[ignore = "opt-in timing of live dirty-directory reads"]
+    fn catalogue_directory_candidate_dirty_timing() {
+        let fixture = Fixture::new();
+        let key = Key::new(fixture.0.clone(), ListingOptions::default());
+        let dirs: HashSet<_> = (0..32)
+            .map(|number| {
+                let dir = fixture.0.join(format!("directory-{number:02}"));
+                fs::create_dir(&dir).unwrap();
+                for row in 0..(32 + number % 4 * 32) {
+                    fs::write(dir.join(format!("{row:03}.txt")), b"before").unwrap();
+                }
+                dir
+            })
+            .collect();
+        let processed = AtomicUsize::new(0);
+        let before = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
+        for dir in &dirs {
+            fs::write(dir.join("000.txt"), b"modified metadata").unwrap();
+        }
+        let pool = directory_pool().expect("benchmark requires at least two directory workers");
+        let run = |parallel: bool| {
+            let mut dirty = Dirty {
+                dirs: dirs.clone(),
+                ..Dirty::default()
+            };
+            let started = Instant::now();
+            let snapshot = reconcile_listings_with_pool(
+                &key,
+                &before,
+                &mut dirty,
+                &|| false,
+                &unbounded,
+                parallel.then_some(pool),
+            )
+            .unwrap()
+            .expect("all dirty directories are independently listable");
+            (elapsed_ms(started), snapshot)
+        };
+        let (_, expected) = run(false);
+        let mut serial = Vec::new();
+        let mut parallel = Vec::new();
+        for pair in 0..11 {
+            for candidate in [pair % 2 != 0, pair % 2 == 0] {
+                let (ms, snapshot) = run(candidate);
+                assert!(Arc::ptr_eq(&snapshot.rows, &expected.rows));
+                assert!(snapshot.delta == expected.delta);
+                assert_eq!(snapshot.metadata, expected.metadata);
+                if candidate {
+                    parallel.push(ms);
+                } else {
+                    serial.push(ms);
+                }
+            }
+        }
+        serial.sort_by(f64::total_cmp);
+        parallel.sort_by(f64::total_cmp);
+        eprintln!(
+            "altove_perf search_catalogue_dirty_compare {} {:.3} {:.3} {:.3} {:.3}",
+            dirs.len(),
+            serial[5],
+            parallel[5],
+            serial[10],
+            parallel[10]
+        );
+    }
+
+    #[test]
+    fn catalogue_directory_candidate_discards_speculation_at_memory_and_cancel_boundaries() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        fs::write(root.join("entry.txt"), b"data").unwrap();
+        let key = Key::new(root.clone(), ListingOptions::default());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let processed = AtomicUsize::new(0);
+        let progress = ScanProgress {
+            memory: AtomicUsize::new(0),
+            processed: &processed,
+            should_stop: &|| cancelled.load(Ordering::Relaxed),
+            limit: &|| 1,
+        };
+        assert!(
+            prefetch_dirty_listings(&pool, &[(0, root)], &key, &progress)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(progress.memory.load(Ordering::Relaxed), 0);
+        assert_eq!(processed.load(Ordering::Relaxed), 0);
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            prefetch_dirty_listings(&pool, &[(0, root)], &key, &progress),
+            Err(ScanAbort::Preempted)
+        ));
     }
 
     #[cfg(windows)]

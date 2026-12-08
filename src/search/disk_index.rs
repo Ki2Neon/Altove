@@ -10,9 +10,10 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use rayon::prelude::*;
 use redb::{
     CompactionMode, Database, DatabaseError, ReadOnlyTable, ReadableDatabase, ReadableTable,
     StorageError, TableDefinition, TableError, WriteTransaction,
@@ -33,6 +34,8 @@ const FILTER_LANES: usize = 2 * FILTER_BYTES * 8;
 const VECTOR_BLOCKS: usize = 4_096;
 const VECTOR_WORDS: usize = VECTOR_BLOCKS / u64::BITS as usize;
 const MIN_VECTOR_BLOCKS: u64 = 256;
+const VECTOR_PREFETCH_BLOCKS: usize = 8;
+const VECTOR_PREFETCH_TASKS: usize = 4;
 const CHECKPOINT_LIMIT: usize = 256 * 1_024;
 const CATALOGUE_PAGE_LIMIT: usize = 4 * 1_024 * 1_024;
 const MIB: u64 = 1_024 * 1_024;
@@ -1124,7 +1127,7 @@ pub(super) fn candidates(
     options: ListingOptions,
     target: Target,
     literal: &str,
-    stop: impl Fn() -> bool,
+    stop: impl Fn() -> bool + Sync,
     visit: impl FnMut(PathBuf) -> bool,
 ) -> Result<bool> {
     if target == Target::Content || !enabled() || stop() {
@@ -1136,7 +1139,10 @@ pub(super) fn candidates(
     };
     let scope = key(root, options)?;
     let stop = || stop() || !enabled() || EPOCH.load(Ordering::Acquire) != epoch;
-    let found = query(&db, &scope, target, literal, stop, visit)?;
+    let pool = super::parallel_vectors_enabled()
+        .then(|| super::search_pool(super::PARALLEL_THRESHOLD))
+        .flatten();
+    let found = query(&db, &scope, target, literal, stop, visit, pool)?;
     if found {
         touch(&scope);
     }
@@ -1148,8 +1154,9 @@ fn query(
     scope: &[u8],
     target: Target,
     literal: &str,
-    stop: impl Fn() -> bool,
+    stop: impl Fn() -> bool + Sync,
     mut visit: impl FnMut(PathBuf) -> bool,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<bool> {
     let transaction = db.begin_read().map_err(message)?;
     let Some(saved) = manifest(&transaction, scope)?.filter(|record| record.1 <= budget()) else {
@@ -1178,62 +1185,22 @@ fn query(
         .collect();
     filter_bits.sort_unstable();
     filter_bits.dedup();
-    let mut visit_block = |data: &[u8]| -> Result<bool> {
-        let mut decoder = Decoder::new(data);
-        while let Some(path) = decoder.next()? {
-            if stop() {
-                return Ok(false);
-            }
-            if (literal.is_empty() || folded_path_text(&path, target).contains(&literal))
-                && !visit(path)
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
     let mut visited_blocks = 0_u64;
     if saved.4 & FILTER_VECTORS_VALID != 0
         && !filter_bits.is_empty()
         && let Ok(vectors) = transaction.open_table(FILTER_VECTORS)
     {
-        let mut row_key = block_key(scope, 0);
-        let mut lane_key = row_key.clone();
-        lane_key.extend_from_slice(&[0, 0]);
-        while visited_blocks < saved.3 {
-            if stop() {
-                return Ok(true);
-            }
-            let count = (saved.3 - visited_blocks).min(VECTOR_BLOCKS as u64) as usize;
-            set_block_key(&mut lane_key, scope.len(), visited_blocks);
-            let Ok(matching) = matching_blocks(&vectors, &mut lane_key, count, &filter_bits, &stop)
-            else {
-                // Resume with the v2 filters at this chunk's first block. No
-                // result from the invalid chunk has been delivered yet.
-                break;
-            };
-            for offset in vector_members(&matching) {
-                if stop() {
-                    return Ok(true);
-                }
-                set_block_key(
-                    &mut row_key,
-                    scope.len(),
-                    visited_blocks + u64::from(offset),
-                );
-                let value = rows
-                    .get(row_key.as_slice())
-                    .map_err(message)?
-                    .ok_or_else(invalid)?;
-                if !visit_block(value.value())? {
-                    return Ok(true);
-                }
-            }
-            visited_blocks += count as u64;
-        }
-        if visited_blocks == saved.3 {
+        let reader = VectorReader {
+            rows: &rows,
+            scope,
+            target,
+            literal: &literal,
+            stop: &stop,
+        };
+        let Some(resume) = reader.query(&vectors, saved.3, &filter_bits, pool, &mut visit)? else {
             return Ok(true);
-        }
+        };
+        visited_blocks = resume;
     }
 
     let filters = transaction.open_table(FILTERS).map_err(message)?;
@@ -1264,7 +1231,7 @@ fn query(
             .get(key.value())
             .map_err(message)?
             .ok_or_else(invalid)?;
-        if !visit_block(value.value())? {
+        if !scan_block(value.value(), target, &literal, &stop, &mut visit)? {
             return Ok(true);
         }
     }
@@ -1272,6 +1239,294 @@ fn query(
         return Err(invalid());
     }
     Ok(true)
+}
+
+fn scan_block(
+    data: &[u8],
+    target: Target,
+    literal: &str,
+    stop: &impl Fn() -> bool,
+    visit: &mut impl FnMut(PathBuf) -> bool,
+) -> Result<bool> {
+    let mut decoder = Decoder::new(data);
+    while let Some(path) = decoder.next()? {
+        if stop() {
+            return Ok(false);
+        }
+        if (literal.is_empty() || folded_path_text(&path, target).contains(literal)) && !visit(path)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+type ReadTable = ReadOnlyTable<&'static [u8], &'static [u8]>;
+
+struct VectorReader<'a, Stop> {
+    rows: &'a ReadTable,
+    scope: &'a [u8],
+    target: Target,
+    literal: &'a str,
+    stop: &'a Stop,
+}
+
+impl<Stop: Fn() -> bool + Sync> VectorReader<'_, Stop> {
+    // None means the vector scan is complete or stopped. Some resumes through
+    // the ordinary block filters, starting at the first unprocessed chunk.
+    fn query(
+        &self,
+        vectors: &ReadTable,
+        blocks: u64,
+        filter_bits: &[usize],
+        pool: Option<&rayon::ThreadPool>,
+        visit: &mut impl FnMut(PathBuf) -> bool,
+    ) -> Result<Option<u64>> {
+        let mut metrics = std::env::var_os("ALTOVE_PERF").map(|_| VectorMetrics::new());
+        let mut row_key = block_key(self.scope, 0);
+        let mut lane_key = row_key.clone();
+        lane_key.extend_from_slice(&[0, 0]);
+        let mut prefetched = Vec::new().into_iter();
+        let mut start = 0;
+        let mut dense_previous_chunk = false;
+        while start < blocks && !(self.stop)() {
+            let count = (blocks - start).min(VECTOR_BLOCKS as u64) as usize;
+            let matching = if let Some(vector) = prefetched.next() {
+                vector
+            } else {
+                let lane_start = metrics.as_ref().map(|_| Instant::now());
+                let pool =
+                    pool.filter(|_| dense_previous_chunk && blocks - start > VECTOR_BLOCKS as u64);
+                let matching = if let Some(pool) = pool {
+                    let remaining = (blocks - start).div_ceil(VECTOR_BLOCKS as u64);
+                    let window = remaining.min(VECTOR_PREFETCH_TASKS as u64) as usize;
+                    let vectors: Vec<_> = pool.install(|| {
+                        (0..window)
+                            .into_par_iter()
+                            .map(|offset| {
+                                let start = start + (offset * VECTOR_BLOCKS) as u64;
+                                let count = (blocks - start).min(VECTOR_BLOCKS as u64) as usize;
+                                let mut key = lane_key.clone();
+                                set_block_key(&mut key, self.scope.len(), start);
+                                matching_blocks(vectors, &mut key, count, filter_bits, self.stop)
+                            })
+                            .collect()
+                    });
+                    if let Some(metrics) = &mut metrics {
+                        metrics.lane_windows += 1;
+                    }
+                    prefetched = vectors.into_iter();
+                    prefetched.next().expect("non-empty vector window")
+                } else {
+                    set_block_key(&mut lane_key, self.scope.len(), start);
+                    matching_blocks(vectors, &mut lane_key, count, filter_bits, self.stop)
+                };
+                if let Some((metrics, started)) = metrics.as_mut().zip(lane_start) {
+                    metrics.lanes += started.elapsed();
+                }
+                matching
+            };
+            if let Some(metrics) = &mut metrics {
+                metrics.chunks += 1;
+                metrics.fallback = matching.is_err();
+            }
+            let Ok(matching) = matching else {
+                // No rows from this chunk have reached the visitor.
+                return Ok(Some(start));
+            };
+            let candidates = if pool.is_some() || metrics.is_some() {
+                matching.iter().map(|word| word.count_ones()).sum::<u32>() as usize
+            } else {
+                0
+            };
+            dense_previous_chunk = candidates >= VECTOR_PREFETCH_BLOCKS;
+            let pool = pool.filter(|_| dense_previous_chunk);
+            let row_start = metrics.as_ref().map(|_| Instant::now());
+            let scanned = self.chunk(start, &matching, &mut row_key, pool, &mut |path| {
+                if let Some(metrics) = &mut metrics {
+                    let now = Instant::now();
+                    metrics.first_candidate.get_or_insert(now - metrics.started);
+                    let keep_going = visit(path);
+                    metrics.visitor += now.elapsed();
+                    keep_going
+                } else {
+                    visit(path)
+                }
+            });
+            if let Some((metrics, started)) = metrics.as_mut().zip(row_start) {
+                metrics.rows += started.elapsed();
+                metrics.candidates += candidates;
+                metrics.parallel_chunks += usize::from(pool.is_some());
+            }
+            if !scanned? {
+                break;
+            }
+            start += count as u64;
+        }
+        Ok(None)
+    }
+
+    fn chunk(
+        &self,
+        start: u64,
+        matching: &[u64],
+        row_key: &mut [u8],
+        pool: Option<&rayon::ThreadPool>,
+        visit: &mut impl FnMut(PathBuf) -> bool,
+    ) -> Result<bool> {
+        let mut offsets = vector_members(matching);
+        // Deliver the first candidate block directly, before scheduling more
+        // reads. This also lets an early stop avoid launching any workers.
+        for offset in offsets.by_ref() {
+            if (self.stop)() {
+                return Ok(false);
+            }
+            set_block_key(row_key, self.scope.len(), start + u64::from(offset));
+            if !self.scan(row_key, self.stop, visit)? {
+                return Ok(false);
+            }
+            if pool.is_some() {
+                break;
+            }
+        }
+        let Some(pool) = pool else {
+            return Ok(true);
+        };
+        let mut batch = [0; VECTOR_PREFETCH_BLOCKS];
+        while !(self.stop)() {
+            let count = batch
+                .iter_mut()
+                .zip(offsets.by_ref())
+                .fold(0, |n, (slot, offset)| {
+                    *slot = offset;
+                    n + 1
+                });
+            if count == 0 {
+                return Ok(true);
+            }
+            if !self.prefetch(pool, start, &batch[..count], visit)? {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    fn scan(
+        &self,
+        key: &[u8],
+        stop: &impl Fn() -> bool,
+        visit: &mut impl FnMut(PathBuf) -> bool,
+    ) -> Result<bool> {
+        let value = self.rows.get(key).map_err(message)?.ok_or_else(invalid)?;
+        scan_block(value.value(), self.target, self.literal, stop, visit)
+    }
+
+    fn prefetch(
+        &self,
+        pool: &rayon::ThreadPool,
+        start: u64,
+        offsets: &[u32],
+        visit: &mut impl FnMut(PathBuf) -> bool,
+    ) -> Result<bool> {
+        let tasks = pool.current_num_threads().min(VECTOR_PREFETCH_TASKS);
+        let abandoned = AtomicBool::new(false);
+        pool.in_place_scope(|scope| {
+            let mut pending = Vec::with_capacity(tasks);
+            for offsets in offsets.chunks(offsets.len().div_ceil(tasks)) {
+                let (send, receive) = flume::bounded(offsets.len());
+                let abandoned = &abandoned;
+                scope.spawn(move |_| {
+                    // The consumer checks the request before each delivery.
+                    // Workers poll it per block and use a local stop flag
+                    // inside the decoder to avoid locking the live job per row.
+                    let stop = || abandoned.load(Ordering::Relaxed);
+                    let mut key = block_key(self.scope, start);
+                    for &offset in offsets {
+                        if stop() || (self.stop)() {
+                            break;
+                        }
+                        set_block_key(&mut key, self.scope.len(), start + u64::from(offset));
+                        let mut paths = Vec::new();
+                        let result = self.scan(&key, &stop, &mut |path| {
+                            paths.push(path);
+                            true
+                        });
+                        let complete = matches!(result, Ok(true));
+                        if send.send((paths, result)).is_err() || !complete {
+                            break;
+                        }
+                    }
+                });
+                pending.push(receive);
+            }
+            let result = (|| {
+                for receive in pending {
+                    for (paths, result) in receive {
+                        for path in paths {
+                            if (self.stop)() || !visit(path) {
+                                return Ok(false);
+                            }
+                        }
+                        if !result? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(!(self.stop)())
+            })();
+            abandoned.store(true, Ordering::Relaxed);
+            result
+        })
+    }
+}
+
+struct VectorMetrics {
+    started: Instant,
+    lanes: Duration,
+    rows: Duration,
+    visitor: Duration,
+    first_candidate: Option<Duration>,
+    chunks: usize,
+    candidates: usize,
+    lane_windows: usize,
+    parallel_chunks: usize,
+    fallback: bool,
+}
+
+impl VectorMetrics {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            lanes: Duration::ZERO,
+            rows: Duration::ZERO,
+            visitor: Duration::ZERO,
+            first_candidate: None,
+            chunks: 0,
+            candidates: 0,
+            lane_windows: 0,
+            parallel_chunks: 0,
+            fallback: false,
+        }
+    }
+}
+
+impl Drop for VectorMetrics {
+    fn drop(&mut self) {
+        let ms = |duration: Duration| duration.as_secs_f64() * 1_000.0;
+        eprintln!(
+            "altove_perf search_filter_vectors_query {:.3} {:.3} {:.3} {:.3} {:.3} {} {} {} {} {}",
+            ms(self.started.elapsed()),
+            ms(self.lanes),
+            ms(self.rows),
+            ms(self.visitor),
+            self.first_candidate.map_or(-1.0, ms),
+            self.chunks,
+            self.candidates,
+            self.lane_windows,
+            self.parallel_chunks,
+            u8::from(self.fallback),
+        );
+    }
 }
 
 fn matching_blocks(
@@ -1620,6 +1875,7 @@ mod tests {
                 hits.push(path);
                 true
             },
+            None,
         )
         .unwrap();
         assert!(found);
@@ -1637,6 +1893,7 @@ mod tests {
                 count += 1;
                 false
             },
+            None,
         )
         .unwrap();
         assert_eq!(count, 1);
@@ -1647,7 +1904,8 @@ mod tests {
                 Target::Name,
                 "",
                 || true,
-                |_| panic!("stopped query delivered rows")
+                |_| panic!("stopped query delivered rows"),
+                None,
             )
             .unwrap()
         );
@@ -1658,7 +1916,8 @@ mod tests {
                 Target::Name,
                 "",
                 || false,
-                |_| panic!("unknown scope delivered rows")
+                |_| panic!("unknown scope delivered rows"),
+                None,
             )
             .unwrap()
         );
@@ -1689,8 +1948,13 @@ mod tests {
             had_preview: false,
             started: None,
         };
-        let paths = ["東京-a.txt", "unrelated", "東京-b.txt"];
-        for name in paths {
+        let mut paths = vec![
+            "東京-a.txt".to_owned(),
+            "unrelated".into(),
+            "東京-b.txt".into(),
+        ];
+        paths.extend((3..VECTOR_PREFETCH_BLOCKS + 4).map(|index| format!("東京-{index}.txt")));
+        for name in &paths {
             build
                 .push(&[Entry::new(folder.join(name), name.into(), EntryKind::File)])
                 .unwrap();
@@ -1707,7 +1971,11 @@ mod tests {
         }
         transaction.commit().unwrap();
 
-        let read = |target: Target, literal: &str| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let read = |target: Target, literal: &str, pool: Option<&rayon::ThreadPool>| {
             let mut found = Vec::new();
             assert!(
                 query(
@@ -1719,20 +1987,54 @@ mod tests {
                     |path| {
                         found.push(path);
                         true
-                    }
+                    },
+                    pool,
                 )
                 .unwrap()
             );
             found
         };
-        let expected = [PathBuf::from(paths[0]), PathBuf::from(paths[2])];
-        assert_eq!(read(Target::Name, "東京"), expected);
-        assert_eq!(read(Target::Path, "東京"), expected);
+        let expected: Vec<_> = paths
+            .iter()
+            .filter(|name| name.contains("東京"))
+            .map(PathBuf::from)
+            .collect();
+        for pool in [None, Some(&pool)] {
+            assert_eq!(read(Target::Name, "東京", pool), expected);
+            assert_eq!(read(Target::Path, "東京", pool), expected);
+        }
         assert_eq!(
-            read(Target::Name, "a"),
-            [PathBuf::from(paths[0]), PathBuf::from(paths[1])]
+            read(Target::Name, "a", Some(&pool)),
+            [PathBuf::from(&paths[0]), PathBuf::from(&paths[1])]
         );
-        assert_eq!(read(Target::Name, ""), paths.map(PathBuf::from));
+        assert_eq!(
+            read(Target::Name, "", Some(&pool)),
+            paths.iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
+
+        for limit in [1, VECTOR_PREFETCH_BLOCKS + 1] {
+            let cancelled = AtomicBool::new(false);
+            let mut found = Vec::new();
+            assert!(
+                query(
+                    &db,
+                    &scope,
+                    Target::Name,
+                    "東京",
+                    || cancelled.load(Ordering::Relaxed),
+                    |path| {
+                        found.push(path);
+                        if found.len() == limit {
+                            cancelled.store(true, Ordering::Relaxed);
+                        }
+                        true
+                    },
+                    Some(&pool),
+                )
+                .unwrap()
+            );
+            assert_eq!(found, expected[..limit]);
+        }
 
         let first = "東京"
             .as_bytes()
@@ -1751,7 +2053,118 @@ mod tests {
                 .unwrap();
         }
         transaction.commit().unwrap();
-        assert_eq!(read(Target::Name, "東京"), expected);
+        assert_eq!(read(Target::Name, "東京", Some(&pool)), expected);
+        drop(db);
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn parallel_vector_chunk_lookahead_resumes_fallback_at_invalid_chunk() {
+        let folder = std::env::temp_dir().join(format!(
+            "altove-vector-chunk-lookahead-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("names-v2.redb");
+        let db = Database::create(&file).unwrap();
+        let scope = key(&folder, ListingOptions::default()).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let transaction = db.begin_write().unwrap();
+        let mut paths: Vec<_> = (0..VECTOR_PREFETCH_BLOCKS - 1)
+            .map(|index| PathBuf::from(format!("qz-first-{index}")))
+            .collect();
+        paths.extend(["q-first-extra", "qz-second", "qz-last"].map(PathBuf::from));
+        {
+            let mut rows = transaction.open_table(ROWS).unwrap();
+            let mut vectors = transaction.open_table(FILTER_VECTORS).unwrap();
+            let mut filters = transaction.open_table(FILTERS).unwrap();
+            let last = (2 * VECTOR_BLOCKS) as u64;
+            transaction
+                .open_table(SCOPES)
+                .unwrap()
+                .insert(
+                    scope.as_slice(),
+                    (0, 0, paths.len() as u64, last + 1, FILTER_VECTORS_VALID, 0),
+                )
+                .unwrap();
+            let mut posting = [0; VECTOR_WORDS];
+            let mut encoded = Vec::new();
+            for (index, path) in paths.iter().enumerate() {
+                let mut block = Block::new();
+                block.push(path, &path_units(path));
+                let block_id = match index {
+                    VECTOR_PREFETCH_BLOCKS => VECTOR_BLOCKS as u64,
+                    index if index < VECTOR_PREFETCH_BLOCKS => index as u64,
+                    _ => last,
+                };
+                let key = block_key(&scope, block_id);
+                rows.insert(key.as_slice(), block.data.as_slice()).unwrap();
+                if block_id == last {
+                    // Simulate a missing or corrupt final vector chunk. Only
+                    // the final block is present in the legacy filter table.
+                    filters
+                        .insert(key.as_slice(), block.filters.as_slice())
+                        .unwrap();
+                }
+            }
+            for (literal, first_count) in [
+                (b"q", VECTOR_PREFETCH_BLOCKS),
+                (b"z", VECTOR_PREFETCH_BLOCKS - 1),
+            ] {
+                for (start, count) in [(0, first_count), (VECTOR_BLOCKS as u64, 1)] {
+                    posting[0] = (1 << count) - 1;
+                    encode_vector(&posting, VECTOR_BLOCKS, &mut encoded).unwrap();
+                    for lane in bit_positions(gram(literal)) {
+                        let mut key = block_key(&scope, start);
+                        key.extend_from_slice(&(lane as u16).to_be_bytes());
+                        vectors.insert(key.as_slice(), encoded.as_slice()).unwrap();
+                    }
+                }
+            }
+        }
+        transaction.commit().unwrap();
+        for (literal, first_count, expect_lookahead) in [
+            ("q", VECTOR_PREFETCH_BLOCKS, true),
+            ("z", VECTOR_PREFETCH_BLOCKS - 1, false),
+        ] {
+            let delivered = AtomicU32::new(0);
+            let lookahead = AtomicBool::new(false);
+            let mut hits = Vec::new();
+            assert!(
+                query(
+                    &db,
+                    &scope,
+                    Target::Name,
+                    literal,
+                    || {
+                        if delivered.load(Ordering::Relaxed) == first_count as u32
+                            && pool.current_thread_index().is_some()
+                        {
+                            lookahead.store(true, Ordering::Relaxed);
+                        }
+                        false
+                    },
+                    |path| {
+                        hits.push(path);
+                        delivered.fetch_add(1, Ordering::Relaxed);
+                        true
+                    },
+                    Some(&pool),
+                )
+                .unwrap()
+            );
+            let expected: Vec<_> = paths
+                .iter()
+                .filter(|path| path.to_string_lossy().contains(literal))
+                .cloned()
+                .collect();
+            assert_eq!(hits, expected);
+            assert_eq!(lookahead.load(Ordering::Relaxed), expect_lookahead);
+        }
         drop(db);
         fs::remove_file(&file).unwrap();
         fs::remove_dir(&folder).unwrap();
@@ -1815,6 +2228,7 @@ mod tests {
                 hits.push(path);
                 true
             },
+            None,
         )
         .unwrap();
         assert_eq!(hits, [PathBuf::from("earliest.txt")]);

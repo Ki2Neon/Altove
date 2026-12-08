@@ -104,6 +104,8 @@ impl Settings {
 
 pub fn start(target: Target, home: PathBuf, app: &mut App) -> gpui::Result<()> {
     let (prefs, store) = PrefsStore::open();
+    #[cfg(feature = "search-perf")]
+    search::log_parallel_search_mode();
     search::set_index_memory_mib(prefs.search_index_memory_mib);
     search::set_disk_index_gib(prefs.search_index_disk_gib);
     search::set_resident_watch(prefs.watch_search_after_exit);
@@ -1563,6 +1565,8 @@ impl Explorer {
                     }
                     if finished {
                         perf_sample("search_final_frame", run.started, tab.results.len());
+                        #[cfg(feature = "search-perf")]
+                        search::perf_ordered_digest(&tab.ranked_results);
                     }
                 });
             }
