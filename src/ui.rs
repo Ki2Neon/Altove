@@ -35,7 +35,14 @@ use gpui::{
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowOptions, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::ClientToScreen,
+    UI::{
+        Input::KeyboardAndMouse::GetCapture,
+        WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
+    },
+};
 
 use crate::{
     browser::{self, Browser, Entry, ListingOptions, RequestKey},
@@ -2219,12 +2226,17 @@ impl Explorer {
         }
     }
 
-    fn native_drag(&mut self, paths: Vec<PathBuf>, window: &Window, cx: &mut Context<Self>) {
-        if paths.is_empty() || self.operation.is_some() || self.current().pending.is_some() {
+    fn native_drag(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty()
+            || self.operation.is_some()
+            || self.current().pending.is_some()
+            || !cx.stop_active_drag(window)
+        {
             return;
         }
         let owner = owner_hwnd(window);
         cx.spawn(async move |view, app| {
+            // The Shell pumps window messages without holding a GPUI context borrow.
             if let Err(error) = shell::drag_files(&paths, owner) {
                 let _ = view.update(app, |this, cx| {
                     this.status = Some(error);
@@ -2889,6 +2901,22 @@ impl Explorer {
         cx.notify();
         false
     }
+}
+
+fn should_start_native_drag(window: &Window) -> bool {
+    let owner = HWND(owner_hwnd(window) as *mut _);
+    if owner.is_invalid() || unsafe { GetCapture() } != owner {
+        return false;
+    }
+    let position = window.mouse_position();
+    let scale = window.scale_factor();
+    let mut pointer = POINT {
+        x: (f32::from(position.x) * scale).round() as i32,
+        y: (f32::from(position.y) * scale).round() as i32,
+    };
+    window.modifiers().alt
+        || (unsafe { ClientToScreen(owner, &mut pointer) }.as_bool()
+            && unsafe { GetAncestor(WindowFromPoint(pointer), GA_ROOT) } != owner)
 }
 
 fn owner_hwnd(window: &Window) -> isize {

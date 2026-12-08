@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, ExternalPaths, FontWeight, MouseButton,
-    MouseDownEvent, NavigationDirection, ObjectFit, Pixels, Render, RenderImage, Rgba,
-    SharedString, Stateful, TextRun, UniformList, UniformListScrollHandle, Window,
-    WindowControlArea, canvas, deferred, div, fill, img, point, prelude::*, px, relative, size,
-    uniform_list,
+    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Div, DragMoveEvent,
+    ExternalPaths, FontWeight, MouseButton, MouseDownEvent, NavigationDirection, ObjectFit, Pixels,
+    Render, RenderImage, Rgba, SharedString, Stateful, TextRun, UniformList,
+    UniformListScrollHandle, Window, WindowControlArea, canvas, deferred, div, fill, img, point,
+    prelude::*, px, relative, size, uniform_list,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -32,7 +32,7 @@ use super::loading::{Kind as LoadingKind, ThumbnailProgress, ThumbnailView, Work
 use super::marquee::FileLayout;
 use super::{
     Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TabDrag, action_style,
-    model::ItemId, window_chrome,
+    model::ItemId, should_start_native_drag, window_chrome,
 };
 
 const ASSET_LIMIT: usize = 16 * 1024 * 1024;
@@ -262,6 +262,7 @@ impl Render for DragLabel {
 pub(super) struct FileDrag(OnceCell<DraggedPaths>);
 
 struct DraggedPaths {
+    source: AnyWindowHandle,
     paths: Vec<PathBuf>,
     folders: Vec<PathBuf>,
 }
@@ -1726,11 +1727,16 @@ impl Explorer {
                             directory.then(|| path.clone()).into_iter().collect(),
                         )
                     };
-                    DraggedPaths { paths, folders }
+                    DraggedPaths {
+                        source: window.window_handle(),
+                        paths,
+                        folders,
+                    }
                 });
-                if window.modifiers().alt {
+                if should_start_native_drag(window) {
                     let entity = entity.clone();
                     let paths = paths.paths.clone();
+                    // GPUI registers the active drag after this callback returns.
                     window.defer(app, move |window, app| {
                         entity.update(app, |this, cx| this.native_drag(paths, window, cx));
                     });
@@ -2558,6 +2564,18 @@ impl Render for Explorer {
                     cx.stop_propagation();
                 }
             }))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<FileDrag>, window, cx| {
+                    let drag = event.drag(cx);
+                    if let Some(items) = drag.0.get()
+                        && items.source == window.window_handle()
+                        && event.event.pressed_button == Some(MouseButton::Left)
+                        && should_start_native_drag(window)
+                    {
+                        this.native_drag(drag.paths(), window, cx);
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.dragging() && this.layout.move_splitter(event.position) {
                     cx.notify();

@@ -114,6 +114,9 @@ namespace Altove.UiTests
                 case "MarqueeSelection":
                     MarqueeSelection(executable, artifactDirectory);
                     break;
+                case "OutboundFileDrag":
+                    OutboundFileDrag(executable, artifactDirectory);
+                    break;
                 case "DescendantAddress":
                     DescendantAddress(executable, artifactDirectory);
                     break;
@@ -1262,6 +1265,65 @@ namespace Altove.UiTests
             WaitForFrame(owner, artifacts, "blank-settings-unchanged", frame =>
                 settingsQuery.CountDifferent(settingsFocused, frame, 8) < scale.Pixels(10)
                     ? null : "Blank click removed the settings search value.");
+            RequireCleanExit(desktop);
+        }
+
+        private static void OutboundFileDrag(string executable, string artifacts)
+        {
+            const string title = "outbound-file-drag";
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, title)).FullName;
+            string folder = Directory.CreateDirectory(Path.Combine(root, "フォルダー fixture")).FullName;
+            string file = Path.Combine(root, "ファイル fixture.txt");
+            File.WriteAllText(file, "Outbound OLE fixture");
+            using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
+            IntPtr owner = desktop.WaitForWindow(title);
+            WaitForWatchedListing(desktop);
+            var bounds = desktop.Bounds(owner);
+            if (bounds.X < 160 && bounds.Y < 120)
+                desktop.OffsetWindow(owner, 160 - bounds.X, 0);
+
+            // On a non-input desktop OLE has no live pointer position. Place the independent
+            // receiver at the origin and send the gesture to a point inside it.
+            using var target = new NativeDropTarget(desktop.DesktopHandle, new WindowBounds(-10, -10, 150, 110));
+            var scale = new Scale(desktop.Client(owner).Dpi);
+            const int firstRow = 173;
+            const int rowPitch = 31;
+            int rowX = scale.Pixels(116);
+            Region Cell(int row) => new Region(scale.Pixels(248), scale.Pixels(168 + row * rowPitch),
+                scale.Pixels(34), scale.Pixels(12));
+            bool Selected(VisualFrame frame, int row) => Cell(row).Count(frame, DraculaSelected, 12) > Cell(row).Area / 2;
+            var transfers = new List<string[]>();
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (attempt != 0)
+                {
+                    // Break the first drag's click sequence by clearing the selection elsewhere.
+                    desktop.Click(owner, scale.Pixels(350), scale.Pixels(270));
+                    WaitForFrame(owner, artifacts, "outbound-clear-after-drop", frame =>
+                        !Selected(frame, 0) && !Selected(frame, 1) ? null : "A blank click did not clear the selection after OLE drop.");
+                }
+                desktop.Click(owner, rowX, scale.Pixels(firstRow));
+                WaitForFrame(owner, artifacts, $"outbound-first-selection-{attempt}", frame =>
+                    Selected(frame, 0) && !Selected(frame, 1) ? null : "The first fixture row was not selected.");
+                desktop.ShiftClick(owner, rowX, scale.Pixels(firstRow + rowPitch));
+                WaitForFrame(owner, artifacts, $"outbound-mixed-selection-{attempt}", frame =>
+                    Selected(frame, 0) && Selected(frame, 1) ? null : "The mixed selection did not include both rows.");
+                desktop.DragToNativeTarget(owner, rowX, scale.Pixels(firstRow), target, 20, 20,
+                    outsideImmediately: attempt == 1);
+                var delivered = target.Paths;
+                if (target.DropError != null || delivered == null ||
+                    !new HashSet<string>(new[] { folder, file }, StringComparer.OrdinalIgnoreCase).SetEquals(delivered)
+                    || delivered.Length != 2 || target.DropCount != attempt + 1)
+                    throw new InvalidOperationException("The external OLE target did not receive one mixed CF_HDROP payload. " + target.DropError);
+                transfers.Add(delivered);
+            }
+
+            desktop.Click(owner, rowX, scale.Pixels(firstRow + rowPitch));
+            WaitForFrame(owner, artifacts, "outbound-follow-up-selection", frame =>
+                !Selected(frame, 0) && Selected(frame, 1) ? null : "The source did not resume ordinary selection after OLE drop.");
+            if (!File.Exists(file) || !Directory.Exists(folder))
+                throw new InvalidOperationException("The copy-only receiver altered one of the source items.");
+            File.WriteAllText(Path.Combine(artifacts, "outbound-drops.json"), JsonSerializer.Serialize(transfers));
             RequireCleanExit(desktop);
         }
 

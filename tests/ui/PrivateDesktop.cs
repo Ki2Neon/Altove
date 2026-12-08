@@ -503,6 +503,84 @@ public sealed class PrivateDesktop : IDisposable
         Drag(from, fromX, fromY, target.X, target.Y);
     }
 
+    public void DragToNativeTarget(IntPtr source, int fromX, int fromY,
+        NativeDropTarget target, int screenX, int screenY, bool outsideImmediately = false)
+    {
+        RequireClientPoint(source, fromX, fromY);
+        GetWindowThreadProcessId(target.Window, out uint ownerPid);
+        if (ownerPid == 0 || ownerPid == ProcessId)
+            throw new InvalidOperationException("The OLE receiver must belong to a different process.");
+        var sourceBounds = Bounds(source);
+        if (screenX >= sourceBounds.X && screenX < sourceBounds.X + sourceBounds.Width
+            && screenY >= sourceBounds.Y && screenY < sourceBounds.Y + sourceBounds.Height)
+            throw new InvalidOperationException("The OLE drop point must be outside Altove.");
+        var inside = new Point { X = fromX + 20, Y = fromY };
+        RequireClientPoint(source, inside.X, inside.Y);
+        int PointIn(IntPtr window) => WithPhysicalCoordinates(() =>
+        {
+            var point = new Point { X = screenX, Y = screenY };
+            if (!ScreenToClient(window, ref point)) throw LastError("ScreenToClient");
+            return PackedPoint(point.X, point.Y);
+        });
+        uint sourceThread = GetWindowThreadProcessId(source, out _);
+        int previousEnters = target.EnterCount;
+        int previousDrops = target.DropCount;
+        WithPrivateModifier(source, 0x01, 0x01, () => // VK_LBUTTON in the shared private input queue
+        {
+            var capture = IntPtr.Zero;
+            bool released = false;
+            int start = PackedPoint(fromX, fromY);
+            Send(source, 0x0200, start);
+            Send(source, 0x0201, start, 1);
+            try
+            {
+                if (!outsideImmediately) Send(source, 0x0200, PackedPoint(inside.X, inside.Y), 1);
+                Post(source, 0x0200, 1, PointIn(source));
+                var timer = Stopwatch.StartNew();
+                do
+                {
+                    var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+                    if (GetGUIThreadInfo(sourceThread, ref info) && info.Capture != source && info.Capture != IntPtr.Zero)
+                    {
+                        capture = info.Capture;
+                        break;
+                    }
+                    Thread.Sleep(15);
+                } while (timer.ElapsedMilliseconds < 1800);
+                if (capture == IntPtr.Zero) throw new InvalidOperationException("Dragging outside Altove did not start native OLE capture.");
+
+                // OLE's modal capture window receives the rest of the gesture. The private desktop
+                // cannot feed physical input, so post the same messages to that window directly.
+                int destination = PointIn(capture);
+                Post(capture, 0x0200, 1, destination);
+                WaitForReceiver(() => target.EnterCount > previousEnters, "OLE did not enter the external target.");
+                Post(capture, 0x0202, 0, destination);
+                released = true;
+                WaitForReceiver(() => target.DropCount > previousDrops, "OLE did not drop onto the external target.");
+            }
+            finally
+            {
+                if (!released)
+                {
+                    IntPtr receiver = capture == IntPtr.Zero ? source : capture;
+                    try { Post(receiver, 0x0202, 0, PointIn(receiver)); }
+                    catch (Win32Exception) { }
+                }
+            }
+        });
+
+        static void WaitForReceiver(Func<bool> received, string error)
+        {
+            var timer = Stopwatch.StartNew();
+            do
+            {
+                if (received()) return;
+                Thread.Sleep(15);
+            } while (timer.ElapsedMilliseconds < 1000);
+            throw new InvalidOperationException(error);
+        }
+    }
+
     public void NavigationButton(IntPtr window, int x, int y, bool forward)
     {
         RequireClientPoint(window, x, y);
@@ -906,6 +984,13 @@ public sealed class PrivateDesktop : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { internal int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
+    {
+        internal uint Size, Flags;
+        internal IntPtr Active, Focus, Capture, Menu, Move, Caret;
+        internal Rect CaretBounds;
+    }
+    [StructLayout(LayoutKind.Sequential)]
     private struct MonitorInfo { internal int Size; internal Rect Monitor, Work; internal uint Flags; }
     [StructLayout(LayoutKind.Sequential)]
     private struct SecurityAttributes
@@ -1004,6 +1089,8 @@ public sealed class PrivateDesktop : IDisposable
     private static extern bool EnumDesktopWindows(IntPtr desktop, EnumWindow callback, IntPtr parameter);
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll")]
     private static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")]

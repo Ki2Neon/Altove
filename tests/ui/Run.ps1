@@ -6,7 +6,7 @@ param(
         'WorkspaceLayout', 'ColumnInsertion', 'QuickAccess', 'WindowAndAddress', 'StartupSelection', 'TitleBar',
         'QuickAccessMenu', 'QuickAccessPins', 'MenuCascade', 'MenuTiming', 'WindowDrag', 'FolderSizes',
         'ItemDisplayModes', 'JapaneseInput', 'ExplorerMouse', 'MenuKeyboard', 'MenuEditing',
-        'MarqueeSelection', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
+        'MarqueeSelection', 'OutboundFileDrag', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
         'BlankClick', 'SettingsFolderPicker', 'KeyboardShortcuts', 'ActionHighlight', 'NestedSearch',
         'SearchHistory', 'SearchOptions', 'DetailsColumns', 'DetailsGrid', 'ExplorerMigration', 'ToolbarDropdown',
         'AddressClickMode', 'LoadingProgress', 'AppIcon', 'SearchTargets', 'SearchIndexMemory', IgnoreCase = $false)]
@@ -55,6 +55,7 @@ if ($List) {
     'JapaneseInput       IME キャンセル境界と日本語・サロゲートペアの入力を検証'
     'ExplorerMouse      Ctrl ホイール、中クリック、フォルダーのシングルクリックを検証'
     'MarqueeSelection   矩形選択の逆方向ドラッグと Esc 復元を検証'
+    'OutboundFileDrag   選択したファイル・フォルダーを外部 OLE ウィンドウへドロップし、その後の一覧操作を検証'
     'DescendantAddress  配下の候補とファイル候補からの親フォルダー移動を検証'
     'PaneToolbar        狭幅でのナビゲーション・詳細・プレビュー切替と区切り線を検証'
     'IconLabels         日本語・長い名前を含む4サイズのアイコン表示を検証'

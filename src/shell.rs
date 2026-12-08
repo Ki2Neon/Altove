@@ -46,6 +46,7 @@ use windows::{
             Threading::{CreateEventW, INFINITE, SetEvent},
         },
         UI::{
+            Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, VK_LBUTTON},
             Shell::{
                 CIDLData_CreateFromIDArray, CMINVOKECOMMANDINFO, COPYENGINE_E_CANCELLED,
                 COPYENGINE_E_USER_CANCELLED, COPYENGINE_S_ALREADY_DONE,
@@ -726,11 +727,14 @@ fn show_properties(owner: HWND, items: &[PropertyItem]) -> Result<(), String> {
 /// Runs the Shell drag loop on the UI thread. Returns false if the drag was canceled.
 pub fn drag_files(paths: &[PathBuf], owner: isize) -> Result<bool, String> {
     let owner = HWND(owner as *mut _);
-    let ids = paths
-        .iter()
-        .map(|path| NativePidl::from_path(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    let data: IDataObject = shell_ui_object(owner, &ids)?;
+    let data = drag_file_data(owner, paths)?;
+    // The Shell takes capture only while the initiating logical button is still held.
+    if unsafe { GetCapture() } != owner
+        || unsafe { GetKeyState(i32::from(VK_LBUTTON.0)) } >= 0
+        || unsafe { ReleaseCapture() }.is_err()
+    {
+        return Ok(false);
+    }
     let mut effect = DROPEFFECT_NONE;
     // The generated wrapper discards the success HRESULT. DRAGDROP_S_DROP also
     // covers optimized Shell moves that return DROPEFFECT_NONE to the source.
@@ -758,6 +762,28 @@ pub fn drag_files(paths: &[PathBuf], owner: isize) -> Result<bool, String> {
     Ok(result == DRAGDROP_S_DROP)
 }
 
+fn drag_file_data(owner: HWND, paths: &[PathBuf]) -> Result<IDataObject, String> {
+    let first = paths.first().ok_or("項目を選択")?;
+    let ids = paths
+        .iter()
+        .map(|path| NativePidl::from_path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    if paths.iter().any(|path| path.parent() != first.parent()) {
+        return mixed_file_data(paths, &ids);
+    }
+    let Ok(data) = shell_ui_object::<IDataObject>(owner, &ids) else {
+        return mixed_file_data(paths, &ids);
+    };
+    let format = clipboard_format(CF_HDROP.0);
+    if unsafe { data.QueryGetData(&format) } != S_OK {
+        let hdrop = serialize_hdrop(paths)?;
+        if set_global_medium(&data, &format, &hdrop).is_err() {
+            return mixed_file_data(paths, &ids);
+        }
+    }
+    Ok(data)
+}
+
 fn publish_clipboard(owner: HWND, paths: &[PathBuf], cut: bool) -> Result<(), String> {
     let first = paths.first().ok_or("項目を選択")?;
     let ids = paths
@@ -771,25 +797,29 @@ fn publish_clipboard(owner: HWND, paths: &[PathBuf], cut: bool) -> Result<(), St
     invoke_verb(owner, &menu, if cut { s!("cut") } else { s!("copy") })
 }
 
-fn publish_mixed_clipboard(paths: &[PathBuf], ids: &[NativePidl], cut: bool) -> Result<(), String> {
+fn mixed_file_data(paths: &[PathBuf], ids: &[NativePidl]) -> Result<IDataObject, String> {
     let hdrop = serialize_hdrop(paths)?;
+    let absolute: Vec<_> = ids.iter().map(NativePidl::as_ptr).collect();
+    // A null parent identifies Desktop and permits fully qualified PIDLs.
+    let data = unsafe { CIDLData_CreateFromIDArray(ptr::null(), Some(&absolute)) }
+        .map_err(|error| error.to_string())?;
+    set_global_medium(&data, &clipboard_format(CF_HDROP.0), &hdrop)
+        .map_err(|error| error.to_string())?;
+    Ok(data)
+}
+
+fn publish_mixed_clipboard(paths: &[PathBuf], ids: &[NativePidl], cut: bool) -> Result<(), String> {
+    let data = mixed_file_data(paths, ids)?;
     let preferred_format = clipboard_format(shell_format(w!("Preferred DropEffect"))?);
     let preferred = if cut {
         DROPEFFECT_MOVE
     } else {
         DROPEFFECT_COPY
     };
-    let absolute: Vec<_> = ids.iter().map(NativePidl::as_ptr).collect();
-    // A null parent identifies Desktop and permits fully qualified PIDLs.
-    let data = unsafe { CIDLData_CreateFromIDArray(ptr::null(), Some(&absolute)) }
+    set_global_medium(&data, &preferred_format, &preferred.0.to_le_bytes())
         .map_err(|error| error.to_string())?;
-    let result = (|| {
-        set_global_medium(&data, &clipboard_format(CF_HDROP.0), &hdrop)?;
-        set_global_medium(&data, &preferred_format, &preferred.0.to_le_bytes())?;
-        // The complete object replaces the previous clipboard in one OLE call.
-        unsafe { OleSetClipboard(&data) }
-    })();
-    result.map_err(|error| error.to_string())?;
+    // The complete object replaces the previous clipboard in one OLE call.
+    unsafe { OleSetClipboard(&data) }.map_err(|error| error.to_string())?;
     // Persist the formats if this window closes before a paste. On failure OLE
     // still owns the complete live object previously published by OleSetClipboard.
     let _ = unsafe { OleFlushClipboard() };
@@ -959,7 +989,7 @@ fn parse_hdrop(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
 
 fn serialize_hdrop(paths: &[PathBuf]) -> Result<Vec<u8>, String> {
     if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
-        return Err("クリップボードには完全修飾されたパスが必要".into());
+        return Err("ファイル転送には完全修飾されたパスが必要".into());
     }
     let header_size = size_of::<DROPFILES>();
     let mut bytes = vec![0; header_size];
@@ -1437,6 +1467,31 @@ impl IFileOperationProgressSink_Impl for ItemSink_Impl {
 mod tests {
     use super::*;
     use windows::Win32::UI::Shell::COPYENGINE_S_USER_IGNORED;
+
+    #[test]
+    fn drag_data_offers_drop_paths_for_file_and_mixed_parent_folder() {
+        let _apartment = OleApartment::initialize().unwrap();
+        let file = std::env::current_exe().unwrap();
+        let folder = file.parent().unwrap().to_path_buf();
+        assert_ne!(file.parent(), folder.parent());
+
+        for paths in [vec![file.clone()], vec![file, folder]] {
+            let data = drag_file_data(HWND::default(), &paths).unwrap();
+            let format = clipboard_format(CF_HDROP.0);
+            assert_eq!(unsafe { data.QueryGetData(&format) }, S_OK);
+            let medium = ClipboardMedium(unsafe { data.GetData(&format) }.unwrap());
+            let dropped = parse_hdrop(medium.bytes().unwrap().bytes).unwrap();
+            if paths.len() == 1 {
+                assert_eq!(dropped.len(), 1);
+                assert_eq!(
+                    fs::canonicalize(&dropped[0]).unwrap(),
+                    fs::canonicalize(&paths[0]).unwrap()
+                );
+            } else {
+                assert_eq!(dropped, paths);
+            }
+        }
+    }
 
     #[test]
     fn shell_hdrop_roundtrips_unicode_paths_from_different_parents() {
