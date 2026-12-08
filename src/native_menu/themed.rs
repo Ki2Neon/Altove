@@ -231,6 +231,9 @@ pub(super) fn wait(
                 continue;
             }
             WireEvent::Invoked => return Ok(NativeOutcome::Invoked),
+            WireEvent::AppAction(MenuAction::Properties) if authorized => {
+                return Ok(NativeOutcome::AppAction(MenuAction::Properties));
+            }
             WireEvent::Dismissed => return Ok(NativeOutcome::Dismissed),
             WireEvent::Failed(error) => return Err(error),
             _ => return Err("Windows メニューの応答が無効".into()),
@@ -425,7 +428,7 @@ impl<'a> Session<'a> {
             {
                 nodes.push((position, node));
             }
-            if row.kind != ThemedRowKind::Separator && bitmap.0 as isize > 32 {
+            if row.kind != ThemedRowKind::Separator && is_transferable_bitmap(bitmap) {
                 bitmaps.push((rows.len(), bitmap));
             }
             rows.push(row);
@@ -679,6 +682,12 @@ pub(super) fn worker(
                 {
                     return Err("Windows の項目が変更された".into());
                 }
+                if command_action(&request.target, command_verb(&context, ordinal).as_deref())
+                    == Some(MenuAction::Properties)
+                {
+                    // Property sheets can outlive the one-shot menu helper.
+                    return Ok(WireEvent::AppAction(MenuAction::Properties));
+                }
                 invoke(
                     &context,
                     parent,
@@ -842,10 +851,13 @@ fn display_label(label: &str) -> Option<(String, Option<String>, Option<usize>)>
     })
 }
 
-fn copy_bitmap(bitmap: HBITMAP, budget: usize) -> Option<MenuBitmap> {
+fn is_transferable_bitmap(bitmap: HBITMAP) -> bool {
     // Small pseudo-handles describe system art and callback drawing, not transferable bitmaps.
-    let value = bitmap.0 as isize;
-    if value <= 32 || budget < 4 {
+    !bitmap.is_invalid() && bitmap.0.addr() > 32
+}
+
+fn copy_bitmap(bitmap: HBITMAP, budget: usize) -> Option<MenuBitmap> {
+    if !is_transferable_bitmap(bitmap) || budget < 4 {
         return None;
     }
     let mut object = BITMAP::default();
@@ -1118,6 +1130,16 @@ mod tests {
         assert_eq!(parent.branch, root_content.branch);
         assert!(parent.title.is_none());
         assert!(session.branch_index(sibling.branch).is_err());
+    }
+
+    #[test]
+    fn bitmap_filter_keeps_sign_extended_gdi_handles() {
+        use windows::Win32::UI::WindowsAndMessaging::{HBMMENU_CALLBACK, HBMMENU_SYSTEM};
+
+        let bitmap = HBITMAP(std::ptr::without_provenance_mut(usize::MAX - 0x1000));
+        assert!(is_transferable_bitmap(bitmap));
+        assert!(!is_transferable_bitmap(HBMMENU_CALLBACK));
+        assert!(!is_transferable_bitmap(HBMMENU_SYSTEM));
     }
 
     #[test]

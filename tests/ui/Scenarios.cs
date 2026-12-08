@@ -926,14 +926,20 @@ namespace Altove.UiTests
                 desktop.TypeText(owner, path);
                 desktop.Key(owner, 0x0d);
             }
-            void Bar(IntPtr owner, Scale scale, string name, bool visible)
+            void Bar(IntPtr owner, Scale scale, string name, bool visible, double? expectedFill = null)
             {
                 WaitForFrame(owner, artifacts, name, frame =>
                 {
-                    var right = new Region(frame.Width - scale.Pixels(92), frame.Height - scale.Pixels(30),
-                        scale.Pixels(89), scale.Pixels(28));
-                    return (right.Count(frame, DraculaAccent, 8) > scale.Pixels(14)) == visible
-                        ? null : $"The status progress bar should be {(visible ? "visible" : "hidden")}.";
+                    var right = new Region(frame.Width - scale.Pixels(92), frame.Height - scale.Pixels(24),
+                        scale.Pixels(89), scale.Pixels(17));
+                    int filled = right.Count(frame, DraculaAccent, 8);
+                    int track = right.Count(frame, DraculaBorder, 8);
+                    int bar = filled + track;
+                    if ((bar > scale.Pixels(28) * scale.Pixels(3)) != visible)
+                        return $"The status progress bar should be {(visible ? "visible" : "hidden")}.";
+                    if (expectedFill is double fraction && Math.Abs((double)filled / bar - fraction) > 0.1)
+                        return $"The filled area should be near {fraction:P0}.";
+                    return null;
                 });
             }
 
@@ -954,7 +960,7 @@ namespace Altove.UiTests
                 Bar(owner, scale, "folder-finished", false);
                 desktop.Chord(owner, ConsoleModifiers.Control, 'F');
                 desktop.TypeText(owner, query);
-                Bar(owner, scale, "search-progress", true);
+                Bar(owner, scale, "search-progress", true, 0.5);
                 WaitForState(() => SearchResultCount(desktop, 1) > 0, "The delayed search did not find its item.");
                 Bar(owner, scale, "search-finished", false);
                 RequireCleanExit(desktop);
@@ -962,6 +968,8 @@ namespace Altove.UiTests
 
             foreach (bool preview in new[] { true, false })
             {
+                if (!preview)
+                    File.Copy(image, Path.Combine(images, "00-ready.png"), overwrite: true);
                 string name = preview ? "preview" : "thumbnail";
                 string imageCase = Directory.CreateDirectory(Path.Combine(artifacts, name)).FullName;
                 string settings = preview
@@ -976,7 +984,7 @@ namespace Altove.UiTests
                     desktop.Click(owner, scale.Pixels(114), scale.Pixels(180));
                 else
                     Navigate(desktop, owner, images);
-                Bar(owner, scale, name + "-progress", true);
+                Bar(owner, scale, name + "-progress", true, preview ? 0.0 : 0.5);
                 Bar(owner, scale, name + "-finished", false);
                 RequireCleanExit(desktop);
             }
@@ -2650,41 +2658,37 @@ namespace Altove.UiTests
             string pinned = Directory.CreateDirectory(Path.Combine(artifacts, pinnedName)).FullName;
             string pin = string.Join(",", Array.ConvertAll(pinned.ToCharArray(), character => (int)character));
             string settings = WorkspaceSettings.Remove(WorkspaceSettings.Length - 1)
+                + ",\"context_menu\":\"altove\",\"explorer_navigation\":true"
                 + ",\"quick_access\":{\"entries\":[{\"id\":8,\"kind\":\"folder\",\"path\":[" + pin
                 + "]}],\"next_id\":9}}";
             using var desktop = new PrivateDesktop(executable, null, artifacts, settings);
             IntPtr window = desktop.WaitForWindow("ホーム");
             var scale = new Scale(desktop.Client(window).Dpi);
             int sidebarX = scale.Pixels(54);
-            int pcY = scale.Pixels(195);
+            int pcY = scale.Pixels(182);
+            int shortcutY = scale.Pixels(311);
             var pcRow = new Region(scale.Pixels(20), pcY - scale.Pixels(12), scale.Pixels(96), scale.Pixels(24));
+            var shortcutRow = new Region(scale.Pixels(30), shortcutY - scale.Pixels(12), scale.Pixels(125), scale.Pixels(24));
             WaitForFrame(window, artifacts, "quick-access-before", frame =>
-                pcRow.Count(frame, DraculaInk, 24) > 6 ? null : "The PC navigation row was not ready.");
+                pcRow.Count(frame, DraculaInk, 24) > 6 && shortcutRow.Count(frame, DraculaInk, 24) > 16
+                    ? null : "The PC navigation row and the pinned sidebar folder were not ready.");
 
-            desktop.Click(window, sidebarX, pcY, right: true);
-            IntPtr pcMenu = WaitForThemedMenu(desktop, window);
-            WaitForFrame(pcMenu, artifacts, "sidebar-pc-menu", frame =>
+            void ExpectNativeSidebarMenu(int y, string captureName)
             {
-                var area = new Region(0, 0, frame.Width, frame.Height);
-                return area.Count(frame, DraculaSurface) > area.Area * 3 / 4
-                    ? null : "Right-click did not open the PC menu.";
-            });
-            int actionX = scale.Pixels(48);
-            int actionY = scale.Pixels(44);
-            var hoveredAction = new Region(actionX - scale.Pixels(16), actionY - scale.Pixels(8),
-                scale.Pixels(32), scale.Pixels(16));
-            desktop.MovePointer(pcMenu, actionX, actionY);
-            WaitForFrame(pcMenu, artifacts, "sidebar-pc-menu-hover", frame =>
-                hoveredAction.Count(frame, DraculaHover) > hoveredAction.Area / 2
-                    ? null : "The new-tab action did not receive a pointer hover.");
-            desktop.Click(pcMenu, actionX, actionY);
-            var secondTab = new Region(scale.Pixels(164), scale.Pixels(7), scale.Pixels(70), scale.Pixels(5));
-            WaitForFrame(window, artifacts, "sidebar-pc-new-tab", frame =>
-                secondTab.Count(frame, DraculaAccent, 12) >= scale.Pixels(40)
-                    ? null : "Clicking the PC menu did not select a newly opened tab.");
-            desktop.WaitForWindow("PC");
-            desktop.Click(window, scale.Pixels(55), scale.Pixels(TabCenterY));
-            desktop.WaitForWindow("ホーム");
+                desktop.Click(window, sidebarX, y, right: true);
+                IntPtr menu = IntPtr.Zero;
+                WaitForState(() => (menu = desktop.FindNativeMenu()) != IntPtr.Zero,
+                    "The sidebar row did not display a native Windows menu with the Altove menu selected in settings.");
+                WaitForFrame(menu, artifacts, captureName, frame =>
+                    frame.Width > scale.Pixels(48) && frame.Height > scale.Pixels(18)
+                        ? null : "The native sidebar menu did not draw.");
+                desktop.DismissNativeMenu(menu);
+                WaitForState(() => desktop.FindNativeMenu() == IntPtr.Zero,
+                    "The native sidebar menu did not close.");
+            }
+
+            ExpectNativeSidebarMenu(pcY, "sidebar-pc-menu");
+            ExpectNativeSidebarMenu(shortcutY, "sidebar-pinned-menu");
 
             int pinnedX = scale.Pixels(262);
             int pinnedY = scale.Pixels(181);

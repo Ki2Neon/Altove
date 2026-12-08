@@ -432,6 +432,7 @@ impl Explorer {
             extended: false,
             windows_only: true,
             surface,
+            sidebar: None,
         };
         if let Some(token) = self.start_windows_menu(
             &fallback,

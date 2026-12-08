@@ -27,7 +27,6 @@ const RESULT_LIMIT: usize = 100;
 const QUEUE_CAPACITY: usize = 16;
 const DELIVERY_INTERVAL: Duration = Duration::from_millis(25);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-const PROGRESS_BATCH: usize = 128;
 
 pub enum Event {
     Progress {
@@ -292,13 +291,13 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
         #[cfg(feature = "ui-test-visuals")]
         let mut pause_after = match &request.source {
             Source::Listing(entries) if crate::loading_test::pause_search(&request.query) => {
-                Some(entries.len().clamp(1, 4))
+                Some((entries.len() / 2).max(1))
             }
             _ => None,
         };
         let Some(outcome) = perform(&request, &mut matcher, |processed| {
-            let report = processed.is_multiple_of(PROGRESS_BATCH)
-                && last_progress.elapsed() >= PROGRESS_INTERVAL;
+            let now = Instant::now();
+            let report = now.duration_since(last_progress) >= PROGRESS_INTERVAL;
             #[cfg(feature = "ui-test-visuals")]
             let pause = pause_after == Some(processed);
             #[cfg(feature = "ui-test-visuals")]
@@ -309,7 +308,7 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
                     query_generation: request.query_generation,
                     processed,
                 });
-                last_progress = Instant::now();
+                last_progress = now;
             }
             #[cfg(feature = "ui-test-visuals")]
             if pause {
@@ -378,7 +377,9 @@ fn perform(
             rank_listing(entries, mode, &request.cancelled, &mut progress)?,
             None,
         ),
-        Source::Tree { root, options } => walk_tree(root, *options, mode, &request.cancelled)?,
+        Source::Tree { root, options } => {
+            walk_tree(root, *options, mode, &request.cancelled, &mut progress)?
+        }
     };
     (!request.cancelled.load(Ordering::Relaxed)).then_some(Outcome {
         entries,
@@ -416,6 +417,7 @@ fn walk_tree(
     options: ListingOptions,
     mode: MatchMode<'_>,
     cancelled: &AtomicBool,
+    progress: &mut impl FnMut(usize),
 ) -> Option<(Vec<Entry>, Option<String>)> {
     let open_root = || {
         let metadata = fs::symlink_metadata(root)?;
@@ -475,6 +477,7 @@ fn walk_tree(
             ranking.insert(rank, entry);
         }
         order += 1;
+        progress(order);
     }
     let warning =
         first_error.map(|error| format!("{failures} 件の項目を検索できませんでした: {error}"));
@@ -813,6 +816,20 @@ mod tests {
             view: 3,
             generation: 1,
         };
+        let request = Request {
+            key,
+            query_generation: 5,
+            query: "report".into(),
+            options: Options::default(),
+            source: Source::Tree {
+                root: root.clone(),
+                options: ListingOptions::default(),
+            },
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let mut processed = Vec::new();
+        perform(&request, &mut matcher, |count| processed.push(count)).unwrap();
         search.request_recursive(key, 5, "report".into(), root.clone());
         let event = finished(&results);
         assert_eq!(event.key, key);
@@ -825,6 +842,7 @@ mod tests {
         fs::remove_file(nested).unwrap();
         fs::remove_dir(child).unwrap();
         fs::remove_dir(root).unwrap();
+        assert_eq!(processed, [1, 2]);
         assert_eq!(event.query_generation, 6);
         assert!(event.warning.is_some());
         assert!(event.entries.is_empty());

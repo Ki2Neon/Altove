@@ -92,7 +92,9 @@ fn publish(rows: Vec<ShellRow>) {
 
 fn scan(shell_ready: bool) {
     let mut rows = local_volumes();
-    if shell_ready && let Ok(items) = namespace::list(&Place::ThisPc, &AtomicBool::new(false)) {
+    if shell_ready
+        && let Ok(items) = namespace::list(&Place::ThisPc, &AtomicBool::new(false), |_| {})
+    {
         let portable_ids = portable_ids();
         let mut portable = Vec::new();
         for item in items {

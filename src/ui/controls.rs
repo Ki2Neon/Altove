@@ -64,6 +64,17 @@ fn uses_altove_to_reveal() -> bool {
     )
 }
 
+fn sidebar_menu_target(location: &Location) -> MenuTarget {
+    match location {
+        Location::Folder(path) => MenuTarget::Paths(vec![path.clone()]),
+        Location::Shell { pidl, .. } => MenuTarget::Shell(vec![pidl.clone()]),
+        Location::Home => MenuTarget::Root(shell::ShellRoot::Home),
+        Location::ThisPc => MenuTarget::Root(shell::ShellRoot::ThisPc),
+        Location::Network => MenuTarget::Root(shell::ShellRoot::Network),
+        Location::RecycleBin => MenuTarget::Root(shell::ShellRoot::RecycleBin),
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct MenuFallback {
     at: Point<Pixels>,
@@ -75,11 +86,15 @@ pub(super) struct MenuFallback {
     extended: bool,
     windows_only: bool,
     surface: MenuSurface,
+    sidebar: Option<Location>,
 }
 
 impl MenuFallback {
     fn accepts(&self, explorer: &Explorer) -> bool {
         let tab = explorer.current();
+        if self.sidebar.is_some() {
+            return tab.accepts(self.key);
+        }
         tab.accepts_search(self.key, self.query)
             && tab.pending.is_none()
             && self.selected == tab.selected
@@ -239,11 +254,6 @@ enum PopupKind {
     Context(MenuFallback),
     Options(Options, MenuAnchor),
     Tab(u64, Point<Pixels>),
-    Sidebar {
-        location: Location,
-        shortcut_id: Option<u64>,
-        at: Point<Pixels>,
-    },
 }
 
 impl PopupKind {
@@ -251,7 +261,7 @@ impl PopupKind {
         match self {
             Self::Context(fallback) => MenuAnchor::Pointer(fallback.at),
             Self::Options(_, anchor) => *anchor,
-            Self::Tab(_, at) | Self::Sidebar { at, .. } => MenuAnchor::Pointer(*at),
+            Self::Tab(_, at) => MenuAnchor::Pointer(*at),
         }
     }
 }
@@ -397,7 +407,6 @@ enum Control {
     OpenParent,
     Reveal(PathBuf),
     OpenTab(Location),
-    OpenLocation(Location),
     CopyPath,
     PasteInto(PathBuf),
     QuickAccessAdd(PathBuf),
@@ -429,7 +438,7 @@ impl Control {
             Self::Command(Cmd::Refresh) => Icon::Refresh,
             Self::Command(Cmd::NewFolder) => Icon::FolderAdd,
             Self::Command(Cmd::Properties) => Icon::Info,
-            Self::Command(Cmd::Activate) | Self::OpenLocation(_) => Icon::FolderOpen,
+            Self::Command(Cmd::Activate) => Icon::FolderOpen,
             Self::Command(Cmd::Copy) => Icon::Copy,
             Self::Command(Cmd::Cut) => Icon::Cut,
             Self::Command(Cmd::Paste) | Self::PasteInto(_) => Icon::Paste,
@@ -714,6 +723,7 @@ impl Explorer {
             extended,
             windows_only,
             surface,
+            sidebar: None,
         };
         if classic
             && self
@@ -966,6 +976,25 @@ impl Explorer {
                     self.refresh_current(cx);
                 }
             }
+            Ok(NativeOutcome::Properties(items)) if in_scope => {
+                self.submit(shell::Action::Properties(items), window, cx);
+            }
+            Ok(NativeOutcome::AppAction(action)) if in_scope && fallback.sidebar.is_some() => {
+                if let Some(path) = fallback.sidebar.as_ref().and_then(Location::path) {
+                    match action {
+                        MenuAction::Copy | MenuAction::Cut => self.submit(
+                            shell::Action::Clipboard {
+                                paths: vec![path.to_path_buf()],
+                                cut: action == MenuAction::Cut,
+                            },
+                            window,
+                            cx,
+                        ),
+                        MenuAction::Paste => self.paste_into(path.to_path_buf(), window, cx),
+                        _ => {}
+                    }
+                }
+            }
             Ok(NativeOutcome::AppAction(action)) if in_scope => match action {
                 MenuAction::View | MenuAction::Sort | MenuAction::Group => {
                     self.options_menu(action, MenuAnchor::Pointer(fallback.at), cx);
@@ -988,10 +1017,10 @@ impl Explorer {
                     }
                 }
                 MenuAction::Rename => self.dispatch(Command::Rename, window, cx),
-                MenuAction::Properties => self.properties(window, cx),
+                MenuAction::Properties => unreachable!("properties carry the original menu target"),
                 MenuAction::OpenParent => self.open_selection_parent(window, cx),
             },
-            Ok(NativeOutcome::AppAction(_)) => {
+            Ok(NativeOutcome::AppAction(_) | NativeOutcome::Properties(_)) => {
                 self.status = Some("表示先が変わったため操作を取り消した".into());
             }
             Err(error) if fallback.confirmed => {
@@ -1071,18 +1100,43 @@ impl Explorer {
     pub(super) fn sidebar_menu(
         &mut self,
         location: Location,
-        shortcut_id: Option<u64>,
         at: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_settings || self.operation.is_some() || self.native_command_running() {
+            return;
+        }
         self.dismiss_menu();
+        let owner = owner_hwnd(window);
+        if owner == 0 {
+            return;
+        }
+        let Some(position) = screen_position(owner, at, window) else {
+            return;
+        };
         window.focus(&self.list_focus);
-        self.popup = Some(Popup::new(PopupKind::Sidebar {
-            location,
-            shortcut_id,
+        let target = sidebar_menu_target(&location);
+        let tab = self.current();
+        let fallback = MenuFallback {
             at,
-        }));
+            key: tab.key(),
+            query: tab.query_generation,
+            selected: Default::default(),
+            confirmed: false,
+            themed: false,
+            extended: window.modifiers().shift,
+            windows_only: true,
+            surface: MenuSurface::Selection,
+            sidebar: Some(location),
+        };
+        self.start_windows_menu(
+            &fallback,
+            MenuPresentation::Sidebar,
+            owner,
+            position,
+            target,
+        );
         cx.notify();
     }
 
@@ -1272,20 +1326,6 @@ impl Explorer {
                 {
                     choices.push(Self::popup_divider());
                     choices.push(self.quick_access_choice(path, None));
-                }
-                choices
-            }
-            PopupKind::Sidebar {
-                location,
-                shortcut_id,
-                ..
-            } => {
-                let mut choices = vec![
-                    Choice::new("開く", Control::OpenLocation(location.clone())),
-                    Choice::new("新しいタブで開く", Control::OpenTab(location.clone())),
-                ];
-                if let Some(path) = location.path() {
-                    choices.push(self.quick_access_choice(path, *shortcut_id));
                 }
                 choices
             }
@@ -2238,7 +2278,6 @@ impl Explorer {
                 }
             }
             Control::OpenTab(location) => self.add_tab(location, window, cx),
-            Control::OpenLocation(location) => self.visit_location(location, cx),
             Control::CopyPath => {
                 let mut paths = self.current().selected_paths();
                 paths.sort();
@@ -2420,6 +2459,7 @@ mod tests {
             extended: false,
             windows_only: true,
             surface: MenuSurface::Background,
+            sidebar: None,
         };
         let live = ShellContent {
             branch: 7,

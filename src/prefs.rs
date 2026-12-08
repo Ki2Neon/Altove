@@ -484,7 +484,6 @@ pub struct Preferences {
     pub preview: bool,
     pub show_recents: bool,
     pub(crate) explorer_migration: ExplorerMigrationPrefs,
-    pub(crate) explorer_navigation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quick_access: Option<QuickAccess>,
     #[serde(rename = "pins", skip_serializing)]
@@ -545,7 +544,6 @@ impl Default for Preferences {
             preview: false,
             show_recents: true,
             explorer_migration: ExplorerMigrationPrefs::default(),
-            explorer_navigation: false,
             quick_access: Some(QuickAccess::default()),
             legacy_pins: Vec::new(),
             recents: Vec::new(),
@@ -555,13 +553,6 @@ impl Default for Preferences {
 }
 
 impl Preferences {
-    fn new_profile() -> Self {
-        Self {
-            explorer_navigation: true,
-            ..Self::default()
-        }
-    }
-
     pub fn open_click(&self, directory: bool) -> OpenClick {
         let option = if directory {
             self.folder_open_click
@@ -717,7 +708,7 @@ impl PrefsStore {
     pub fn open() -> (Preferences, Self) {
         let path = env::var_os("LOCALAPPDATA")
             .map(|root| PathBuf::from(root).join("Altove").join("settings.json"));
-        let preferences = path.as_deref().map_or_else(Preferences::new_profile, read);
+        let preferences = path.as_deref().map_or_else(Preferences::default, read);
         (preferences, Self::for_path(path))
     }
 
@@ -760,7 +751,7 @@ impl Drop for Writer {
 fn read(path: &Path) -> Preferences {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Preferences::new_profile(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Preferences::default(),
         Err(error) => {
             eprintln!("Could not open Altove settings: {error}");
             return Preferences::default();

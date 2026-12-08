@@ -269,7 +269,7 @@ struct Pending {
     location: Location,
     navigation: Navigation,
     preview: Option<Arc<[Entry]>>,
-    started: Instant,
+    progress: loading::Work,
     changed: bool,
     search_departure: Option<SearchCheckpoint>,
     reveal: Option<PathBuf>,
@@ -332,7 +332,7 @@ struct Tab {
     search_error: Option<String>,
     search_viewport: Option<SearchViewport>,
     query_generation: u64,
-    search_run: Option<loading::SearchRun>,
+    search_run: Option<loading::Work>,
     results: Arc<[Entry]>,
     recursive: bool,
     selected: HashSet<ItemId>,
@@ -940,7 +940,7 @@ impl Explorer {
             location: location.clone(),
             navigation,
             preview: None,
-            started: Instant::now(),
+            progress: loading::Work::new(loading::Kind::Folder, Instant::now(), None),
             changed: false,
             search_departure,
             reveal: None,
@@ -1043,12 +1043,16 @@ impl Explorer {
             }
             return;
         }
+        if let browser::Event::Progress { key, processed } = event {
+            self.record_listing_progress(key, processed, cx);
+            return;
+        }
         let key = match &event {
             browser::Event::Preview { key, .. }
             | browser::Event::Finished { key, .. }
             | browser::Event::FolderSizes { key, .. }
             | browser::Event::Failed { key, .. } => *key,
-            browser::Event::Changed { .. } => unreachable!(),
+            browser::Event::Changed { .. } | browser::Event::Progress { .. } => unreachable!(),
         };
         if key.view == folder_picker::VIEW_ID {
             self.folder_picker_event(event, key, cx);
@@ -1071,7 +1075,7 @@ impl Explorer {
                     && !matches!(pending.navigation, Navigation::Refresh)
                 {
                     if self.perf {
-                        perf_sample("browse_preview", pending.started, entries.len());
+                        perf_sample("browse_preview", pending.progress.started, entries.len());
                     }
                     pending.preview = Some(entries);
                 }
@@ -1108,7 +1112,23 @@ impl Explorer {
                     cx,
                 );
             }
-            browser::Event::Changed { .. } => unreachable!(),
+            browser::Event::Changed { .. } | browser::Event::Progress { .. } => unreachable!(),
+        }
+    }
+
+    fn record_listing_progress(
+        &mut self,
+        key: RequestKey,
+        processed: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.find_tab(key.view)
+            && self.tabs[index].accepts(key)
+            && let Some(pending) = &mut self.tabs[index].pending
+            && pending.progress.record(processed)
+            && index == self.active
+        {
+            cx.notify();
         }
     }
 
@@ -1162,7 +1182,7 @@ impl Explorer {
             .and_then(|row| tab.displayed().get(row))
             .map(Item::id);
         if self.perf && location.path().is_some() {
-            perf_sample("browse_sorted", pending.started, entries.len());
+            perf_sample("browse_sorted", pending.progress.started, entries.len());
         }
         if moved && let Some(previous) = tab.history.get_mut(tab.position) {
             previous.search = pending.search_departure;
@@ -1297,7 +1317,11 @@ impl Explorer {
             if tab.recursive
                 && let Some(options) = options
             {
-                tab.search_run = Some(loading::SearchRun::new(None));
+                tab.search_run = Some(loading::Work::new(
+                    loading::Kind::Search,
+                    Instant::now(),
+                    None,
+                ));
                 self.search.request_recursive_filtered(
                     tab.key(),
                     tab.query_generation,
@@ -1307,7 +1331,11 @@ impl Explorer {
                     options,
                 );
             } else {
-                tab.search_run = Some(loading::SearchRun::new(Some(tab.entries.len())));
+                tab.search_run = Some(loading::Work::new(
+                    loading::Kind::Search,
+                    Instant::now(),
+                    Some(tab.entries.len()),
+                ));
                 self.search.request(
                     tab.key(),
                     tab.query_generation,
@@ -1329,10 +1357,11 @@ impl Explorer {
                 query_generation,
                 processed,
             } => {
-                let tab = self.current_mut();
-                if tab.accepts_search(key, query_generation)
-                    && let Some(run) = &mut tab.search_run
+                if let Some(index) = self.find_tab(key.view)
+                    && self.tabs[index].accepts_search(key, query_generation)
+                    && let Some(run) = &mut self.tabs[index].search_run
                     && run.record(processed)
+                    && index == self.active
                 {
                     cx.notify();
                 }
@@ -1388,6 +1417,11 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         match event {
+            presentation::Event::ListProgress { token, processed } => {
+                if let Some(&key) = self.shell_lists.get(&token) {
+                    self.record_listing_progress(key, processed, cx);
+                }
+            }
             presentation::Event::List { token, result } => {
                 let Some(key) = self.shell_lists.remove(&token) else {
                     return;
@@ -1947,8 +1981,8 @@ impl Explorer {
             .current()
             .selected_entry()
             .map(|entry| match entry.id() {
-                ItemId::File(path) => shell::Action::Properties(path),
-                ItemId::Shell(pidl) => shell::Action::ShellProperties(pidl),
+                ItemId::File(path) => shell::PropertyItem::File(path),
+                ItemId::Shell(pidl) => shell::PropertyItem::Shell(pidl),
             })
             .or_else(|| {
                 self.current()
@@ -1956,10 +1990,10 @@ impl Explorer {
                     .is_empty()
                     .then(|| self.current().path())
                     .flatten()
-                    .map(|path| shell::Action::Properties(path.to_path_buf()))
+                    .map(|path| shell::PropertyItem::File(path.to_path_buf()))
             });
-        if let Some(action) = action {
-            self.submit(action, window, cx);
+        if let Some(item) = action {
+            self.submit(shell::Action::Properties(vec![item]), window, cx);
         }
     }
 
@@ -2695,7 +2729,7 @@ mod tests {
             location: Location::Home,
             navigation: Navigation::History(0),
             preview: Some(Arc::from([])),
-            started: Instant::now(),
+            progress: loading::Work::new(loading::Kind::Folder, Instant::now(), None),
             changed: false,
             search_departure: None,
             reveal: None,

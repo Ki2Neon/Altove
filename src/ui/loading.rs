@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use gpui::{Context, IntoElement, Render, Rgba, Window, div, prelude::*, px};
 
@@ -22,7 +25,7 @@ impl Kind {
         match self {
             Self::Folder => "フォルダーを読み込み中",
             Self::Search => "検索中",
-            Self::Preview => "画像を読み込み中",
+            Self::Preview => "プレビューを読み込み中",
             Self::Thumbnails => "サムネイルを読み込み中",
         }
     }
@@ -31,16 +34,34 @@ impl Kind {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Work {
     kind: Kind,
-    started: Instant,
-    fraction: Option<f32>,
+    pub(super) started: Instant,
+    processed: usize,
+    total: Option<usize>,
 }
 
 impl Work {
-    pub(super) fn indeterminate(kind: Kind, started: Instant) -> Self {
+    pub(super) fn new(kind: Kind, started: Instant, total: Option<usize>) -> Self {
         Self {
             kind,
             started,
-            fraction: None,
+            processed: 0,
+            total,
+        }
+    }
+
+    pub(super) fn record(&mut self, processed: usize) -> bool {
+        let current = self.total.map_or(processed, |total| processed.min(total));
+        if current <= self.processed {
+            return false;
+        }
+        self.processed = current;
+        true
+    }
+
+    fn count_label(self) -> String {
+        match self.total {
+            Some(total) => format!("{} / {total} 件", self.processed),
+            None => format!("{} / — 件", self.processed),
         }
     }
 
@@ -49,7 +70,8 @@ impl Work {
     }
 
     fn fill(self, elapsed: Duration) -> (f32, f32) {
-        if let Some(fraction) = self.fraction {
+        if let Some(total) = self.total {
+            let fraction = self.processed as f32 / total.max(1) as f32;
             (0., TRACK_WIDTH * fraction)
         } else {
             let phase = (elapsed.as_secs_f32() / 0.65) % 2.;
@@ -61,54 +83,23 @@ impl Work {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct SearchRun {
-    pub(super) started: Instant,
-    counts: Option<(usize, usize)>,
-}
-
-impl SearchRun {
-    pub(super) fn new(total: Option<usize>) -> Self {
-        Self {
-            started: Instant::now(),
-            counts: total.map(|total| (0, total)),
-        }
-    }
-
-    pub(super) fn record(&mut self, processed: usize) -> bool {
-        let Some((previous, total)) = &mut self.counts else {
-            return false;
-        };
-        let current = processed.min(*total);
-        if current <= *previous {
-            return false;
-        }
-        *previous = current;
-        true
-    }
-
-    pub(super) fn work(self) -> Work {
-        Work {
-            kind: Kind::Search,
-            started: self.started,
-            fraction: self
-                .counts
-                .map(|(processed, total)| processed as f32 / total.max(1) as f32),
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ThumbnailView {
     pub(super) projection: u64,
     pub(super) size: u32,
 }
 
+#[derive(PartialEq)]
+pub(super) struct ThumbnailProgress {
+    pub(super) rows: Range<usize>,
+    pub(super) work: Work,
+}
+
 #[derive(Default)]
 pub(super) struct Indicator {
     primary: Option<Work>,
     viewport: Option<ThumbnailView>,
-    thumbnail_started: Option<Instant>,
+    thumbnails: Option<ThumbnailProgress>,
     colors: Option<(Rgba, Rgba)>,
     redraw_at: Option<Instant>,
 }
@@ -123,7 +114,7 @@ impl Indicator {
         let colors = (color(Role::Border), color(Role::Accent));
         if self.primary != work || self.viewport != viewport || self.colors != Some(colors) {
             if self.viewport != viewport {
-                self.thumbnail_started = None;
+                self.thumbnails = None;
             }
             self.primary = work;
             self.viewport = viewport;
@@ -135,20 +126,27 @@ impl Indicator {
     pub(super) fn update_thumbnails(
         &mut self,
         viewport: ThumbnailView,
-        first_started: Option<Instant>,
+        mut progress: Option<ThumbnailProgress>,
     ) -> bool {
-        if self.viewport == Some(viewport) && self.thumbnail_started != first_started {
-            self.thumbnail_started = first_started;
-            return true;
+        if self.viewport != Some(viewport) {
+            return false;
         }
-        false
+        if let (Some(next), Some(previous)) = (&mut progress, &self.thumbnails)
+            && next.rows == previous.rows
+            && next.work.total == previous.work.total
+        {
+            next.work.started = next.work.started.min(previous.work.started);
+        }
+        if self.thumbnails == progress {
+            return false;
+        }
+        self.thumbnails = progress;
+        true
     }
 
     fn work(&self) -> Option<Work> {
-        self.primary.or_else(|| {
-            self.thumbnail_started
-                .map(|started| Work::indeterminate(Kind::Thumbnails, started))
-        })
+        self.primary
+            .or_else(|| self.thumbnails.as_ref().map(|progress| progress.work))
     }
 
     fn wake_at(&mut self, redraw_at: Instant, cx: &mut Context<Self>) {
@@ -182,7 +180,7 @@ impl Render for Indicator {
             self.wake_at(work.reveal_at(), cx);
             return div().into_any_element();
         }
-        if work.fraction.is_none() {
+        if work.total.is_none() {
             self.wake_at(now + ANIMATION_INTERVAL, cx);
         } else {
             self.redraw_at = None;
@@ -196,6 +194,7 @@ impl Render for Indicator {
             .gap_2()
             .pl_4()
             .child(work.kind.label())
+            .child(work.count_label())
             .child(
                 div()
                     .relative()
@@ -223,31 +222,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_progress_handles_empty_stale_and_complete_counts() {
-        let mut empty = SearchRun::new(Some(0));
+    fn progress_displays_actual_counts_and_clamps_to_a_known_total() {
+        let now = Instant::now();
+        let mut empty = Work::new(Kind::Search, now, Some(0));
         assert!(!empty.record(1));
-        assert_eq!(empty.work().fill(Duration::ZERO), (0., 0.));
+        assert_eq!(empty.count_label(), "0 / 0 件");
+        assert_eq!(empty.fill(Duration::ZERO), (0., 0.));
 
-        let mut listing = SearchRun::new(Some(4));
+        let mut listing = Work::new(Kind::Search, now, Some(4));
         assert!(listing.record(1));
         assert!(!listing.record(0));
-        assert_eq!(listing.work().fill(Duration::ZERO), (0., 20.));
+        assert_eq!(listing.count_label(), "1 / 4 件");
+        assert_eq!(listing.fill(Duration::ZERO), (0., 20.));
         assert!(listing.record(5));
         assert!(!listing.record(4));
-        assert_eq!(listing.work().fill(Duration::ZERO), (0., TRACK_WIDTH));
+        assert_eq!(listing.count_label(), "4 / 4 件");
+        assert_eq!(listing.fill(Duration::ZERO), (0., TRACK_WIDTH));
 
-        let mut recursive = SearchRun::new(None);
-        assert!(!recursive.record(1));
-        assert_eq!(recursive.work().fill(Duration::ZERO), (0., SEGMENT_WIDTH));
+        let mut recursive = Work::new(Kind::Search, now, None);
+        assert!(recursive.record(3));
+        assert!(!recursive.record(2));
+        assert_eq!(recursive.count_label(), "3 / — 件");
+        assert_eq!(recursive.fill(Duration::ZERO), (0., SEGMENT_WIDTH));
     }
 
     #[test]
     fn primary_progress_takes_precedence_and_unknown_work_stays_in_the_track() {
         let now = Instant::now();
-        let folder = Work::indeterminate(Kind::Folder, now);
+        let folder = Work::new(Kind::Folder, now, None);
         let mut indicator = Indicator {
             primary: Some(folder),
-            thumbnail_started: Some(now),
+            thumbnails: Some(ThumbnailProgress {
+                rows: 0..1,
+                work: Work::new(Kind::Thumbnails, now, Some(1)),
+            }),
             ..Indicator::default()
         };
         assert_eq!(indicator.work().unwrap().kind, Kind::Folder);
@@ -259,7 +267,34 @@ mod tests {
         );
         indicator.primary = None;
         assert_eq!(indicator.work().unwrap().kind, Kind::Thumbnails);
-        indicator.thumbnail_started = None;
+        indicator.thumbnails = None;
+        assert!(indicator.work().is_none());
+    }
+
+    #[test]
+    fn thumbnail_updates_keep_the_timer_for_the_same_visible_rows() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let viewport = ThumbnailView {
+            projection: 1,
+            size: 84,
+        };
+        let mut indicator = Indicator {
+            viewport: Some(viewport),
+            ..Indicator::default()
+        };
+        let batch = |rows, started, completed| {
+            let mut work = Work::new(Kind::Thumbnails, started, Some(2));
+            work.record(completed);
+            Some(ThumbnailProgress { rows, work })
+        };
+        assert!(indicator.update_thumbnails(viewport, batch(0..2, now, 0)));
+        assert!(indicator.update_thumbnails(viewport, batch(0..2, later, 1)));
+        assert_eq!(indicator.work().unwrap().started, now);
+        assert_eq!(indicator.work().unwrap().count_label(), "1 / 2 件");
+        assert!(indicator.update_thumbnails(viewport, batch(2..4, later, 0)));
+        assert_eq!(indicator.work().unwrap().started, later);
+        assert!(indicator.update_thumbnails(viewport, None));
         assert!(indicator.work().is_none());
     }
 }

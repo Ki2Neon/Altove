@@ -130,10 +130,6 @@ pub(super) fn preview(path: &Path, page: u32) -> Result<Preview, String> {
     }
 }
 
-pub(crate) fn is_image_preview(path: &Path) -> bool {
-    image_extension(&extension(path))
-}
-
 fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|ext| ext.to_str())

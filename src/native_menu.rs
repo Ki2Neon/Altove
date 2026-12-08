@@ -45,7 +45,7 @@ use windows::{
     core::{Error, Interface, PCSTR, PCWSTR, PSTR, w},
 };
 
-use crate::shell::{NativePidl, item_context_menu};
+use crate::shell::{NativePidl, PropertyItem, ShellRoot, item_context_menu};
 
 #[path = "native_menu/icons.rs"]
 mod icons;
@@ -77,6 +77,7 @@ pub struct MenuRequest {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum MenuPresentation {
     Classic { include_altove_items: bool },
+    Sidebar,
     Themed { canonical_verbs: bool },
 }
 
@@ -84,6 +85,7 @@ pub enum MenuTarget {
     Paths(Vec<PathBuf>),
     Shell(Vec<Vec<u8>>),
     Background(PathBuf),
+    Root(ShellRoot),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -106,6 +108,7 @@ pub enum NativeOutcome {
     Selected,
     Invoked,
     AppAction(MenuAction),
+    Properties(Vec<PropertyItem>),
     Themed(ThemedContent),
     ThemedIcons(ThemedIcons),
     ThemedRejected { request: u64, message: String },
@@ -275,6 +278,21 @@ enum WireTarget {
     Paths(Vec<Vec<u16>>),
     Shell(Vec<Vec<u8>>),
     Background(Vec<u16>),
+    Root(ShellRoot),
+}
+
+impl WireTarget {
+    fn property_items(self) -> Vec<PropertyItem> {
+        match self {
+            Self::Paths(paths) => paths
+                .into_iter()
+                .map(|path| PropertyItem::File(OsString::from_wide(&path).into()))
+                .collect(),
+            Self::Shell(ids) => ids.into_iter().map(PropertyItem::Shell).collect(),
+            Self::Background(path) => vec![PropertyItem::File(OsString::from_wide(&path).into())],
+            Self::Root(root) => vec![PropertyItem::Root(root)],
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -503,6 +521,7 @@ fn run_menu(
             MenuTarget::Background(path) => {
                 WireTarget::Background(path.as_os_str().encode_wide().collect())
             }
+            MenuTarget::Root(root) => WireTarget::Root(root),
         },
     };
     let (mut helper, warm) = helpers.dispatch(&wire)?;
@@ -544,7 +563,12 @@ fn run_menu(
         popup_window,
         result.is_ok() && menu_phase(state, request.token).is_some(),
     );
-    result
+    match result {
+        Ok(NativeOutcome::AppAction(MenuAction::Properties)) => {
+            Ok(NativeOutcome::Properties(wire.target.property_items()))
+        }
+        other => other,
+    }
 }
 
 fn wait_for_menu(
@@ -663,7 +687,7 @@ pub fn try_worker() -> bool {
                 MenuPresentation::Themed { canonical_verbs } => {
                     themed::worker(request, canonical_verbs, &mut output)
                 }
-                MenuPresentation::Classic { .. } => {
+                MenuPresentation::Classic { .. } | MenuPresentation::Sidebar => {
                     worker_menu(request, &mut io::stdin().lock(), &mut output)
                 }
             },
@@ -802,7 +826,7 @@ fn worker_menu(
                 (4, "再読み込み", ICON_REFRESH),
             ],
             WireTarget::Paths(_) => &[(6, "親フォルダーを開く", ICON_DRIVE_FOLDER_UPLOAD)],
-            WireTarget::Shell(_) => &[],
+            WireTarget::Shell(_) | WireTarget::Root(_) => &[],
         };
         if !altove_items.is_empty() {
             icons::BitmapItems::share_check_and_icon_column(popup.0)?;
@@ -889,7 +913,10 @@ fn worker_menu(
         return Err("Windows のメニュー項目が範囲外".into());
     }
     write_message(&mut *output, &WireEvent::Choosing).map_err(|error| error.to_string())?;
-    if let Some(action) = command_action(&request.target, command_verb(&menu, ordinal).as_deref()) {
+    if let Some(action) = command_action(&request.target, command_verb(&menu, ordinal).as_deref())
+        && (!matches!(request.presentation, MenuPresentation::Sidebar)
+            || action != MenuAction::Rename)
+    {
         return finish_menu(WireEvent::AppAction(action));
     }
     let _ = unsafe { ShowWindow(host.0, SW_HIDE) };
@@ -958,7 +985,9 @@ fn menu_flags(request: &WireRequest) -> u32 {
     } else {
         0
     };
-    if matches!(&request.target, WireTarget::Paths(paths) if paths.len() == 1) {
+    if !matches!(request.presentation, MenuPresentation::Sidebar)
+        && matches!(&request.target, WireTarget::Paths(paths) if paths.len() == 1)
+    {
         flags |= CMF_CANRENAME;
     }
     flags
@@ -970,10 +999,13 @@ fn command_action(target: &WireTarget, verb: Option<&str>) -> Option<MenuAction>
         (WireTarget::Paths(_), "copy") => Some(MenuAction::Copy),
         (WireTarget::Paths(_), "cut") => Some(MenuAction::Cut),
         (WireTarget::Paths(_) | WireTarget::Background(_), "paste") => Some(MenuAction::Paste),
-        (WireTarget::Paths(items), "properties") if items.len() == 1 => {
+        (WireTarget::Paths(items), "properties") if !items.is_empty() => {
             Some(MenuAction::Properties)
         }
         (WireTarget::Shell(items), "properties") if items.len() == 1 => {
+            Some(MenuAction::Properties)
+        }
+        (WireTarget::Background(_) | WireTarget::Root(_), "properties") => {
             Some(MenuAction::Properties)
         }
         (WireTarget::Paths(items), "rename") if items.len() == 1 => Some(MenuAction::Rename),
@@ -994,6 +1026,7 @@ fn create_menu(
             .iter()
             .map(|id| NativePidl::from_bytes(id))
             .collect::<Result<Vec<_>, _>>()?,
+        WireTarget::Root(root) => vec![NativePidl::from_root(*root)?],
         WireTarget::Background(path) => {
             let id = NativePidl::from_path(&PathBuf::from(OsString::from_wide(path)))?;
             let desktop = unsafe { SHGetDesktopFolder() }.map_err(|error| error.to_string())?;
@@ -1162,5 +1195,59 @@ mod tests {
         );
         assert_eq!(command_action(&background, Some("copy")), None);
         assert_eq!(command_action(&item, Some("openwith")), None);
+    }
+
+    #[test]
+    fn properties_handoff_keeps_the_original_menu_targets() {
+        let paths = [r"C:\資料\作業 1.txt", r"C:\資料\作業 2.txt"];
+        let target = WireTarget::Paths(paths.map(|path| path.encode_utf16().collect()).to_vec());
+        assert_eq!(
+            command_action(&target, Some("Properties")),
+            Some(MenuAction::Properties)
+        );
+        let items = target.property_items();
+        assert_eq!(items.len(), paths.len());
+        for (item, path) in items.iter().zip(paths) {
+            assert!(
+                matches!(item, PropertyItem::File(actual) if actual == std::path::Path::new(path))
+            );
+        }
+        let target = WireTarget::Background(r"C:\資料".encode_utf16().collect());
+        assert_eq!(
+            command_action(&target, Some("properties")),
+            Some(MenuAction::Properties)
+        );
+        assert!(
+            matches!(target.property_items().as_slice(), [PropertyItem::File(path)] if path == std::path::Path::new(r"C:\資料"))
+        );
+        let target = WireTarget::Root(ShellRoot::ThisPc);
+        assert_eq!(
+            command_action(&target, Some("properties")),
+            Some(MenuAction::Properties)
+        );
+        assert!(matches!(
+            target.property_items().as_slice(),
+            [PropertyItem::Root(ShellRoot::ThisPc)]
+        ));
+    }
+
+    #[test]
+    fn navigation_shell_roots_provide_native_context_menu_items() {
+        unsafe { OleInitialize(None) }.unwrap();
+        let _apartment = Apartment;
+        for root in [
+            ShellRoot::Home,
+            ShellRoot::ThisPc,
+            ShellRoot::Network,
+            ShellRoot::RecycleBin,
+        ] {
+            let (menu, _ids) = create_menu(HWND::default(), &WireTarget::Root(root))
+                .unwrap_or_else(|error| panic!("{root:?}: {error}"));
+            let popup = Popup(unsafe { CreatePopupMenu() }.unwrap());
+            unsafe { menu.QueryContextMenu(popup.0, 0, FIRST_NATIVE_ID, LAST_NATIVE_ID, 0) }
+                .ok()
+                .unwrap_or_else(|error| panic!("{root:?}: {error}"));
+            assert!(unsafe { GetMenuItemCount(Some(popup.0)) } > 0, "{root:?}");
+        }
     }
 }

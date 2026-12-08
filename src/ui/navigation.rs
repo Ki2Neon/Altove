@@ -523,12 +523,11 @@ impl Explorer {
 
     pub(super) fn sidebar(&mut self, cx: &Context<Self>, _: &mut Window) -> impl IntoElement {
         let fit = self.layout.sidebar;
-        let (items, smooth, explorer_navigation) = {
+        let (items, smooth) = {
             let prefs = self.settings.0.0.borrow();
             (
                 prefs.quick_access().entries.clone(),
                 prefs.appearance.smooth_wheel,
-                prefs.explorer_navigation,
             )
         };
         self.navigation.wheel.set_smooth(smooth);
@@ -552,13 +551,14 @@ impl Explorer {
             .flex_col()
             .gap(px(2.))
             .text_size(px(fit.size));
-        let destinations = fixed_destinations();
-        let (top, places) = destinations.split_at(if explorer_navigation {
-            1
-        } else {
-            destinations.len()
-        });
-        panel = self.sidebar_destinations(panel, top, None, cx);
+        for (key, label, location, symbol) in fixed_destinations() {
+            let mode = self.navigation_mode(key);
+            if mode == DisplayMode::Hidden {
+                continue;
+            }
+            panel =
+                panel.child(self.destination_row(key, label.into(), location, symbol, mode, cx));
+        }
         let edit = nav_action("quick-edit", "クイックアクセスを編集", Icon::Settings)
             .px(fit.space(4., 1.))
             .on_click(cx.listener(|this, _, window, cx| this.open_navigation_settings(window, cx)));
@@ -607,7 +607,6 @@ impl Explorer {
             Role::Hover,
             cx,
         ));
-        panel = self.sidebar_destinations(panel, places, Some("場所"), cx);
         panel = panel.child(section_label("デバイス", fit));
         for device in devices::snapshot().iter() {
             if let Some(location) = Item::Shell(device).location() {
@@ -620,7 +619,7 @@ impl Explorer {
                 panel = panel.child(self.destination_row(
                     ("storage-device", id.finish() as usize),
                     device.name.to_string_lossy().into_owned(),
-                    (location, None),
+                    location,
                     Icon::Computer,
                     self.navigation_mode("nav:device"),
                     cx,
@@ -637,33 +636,6 @@ impl Explorer {
             .flex_col()
             .child(panel.child(workspace_blank("sidebar-empty", cx).min_h_0().flex_1()))
             .child(scrollbars(Some(self.sidebar_scroll.clone()), None))
-    }
-
-    fn sidebar_destinations(
-        &mut self,
-        mut panel: Stateful<Div>,
-        destinations: &[(&'static str, &str, Location, Icon)],
-        mut heading: Option<&'static str>,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        for (key, label, location, symbol) in destinations.iter().cloned() {
-            let mode = self.navigation_mode(key);
-            if mode == DisplayMode::Hidden {
-                continue;
-            }
-            if let Some(heading) = heading.take() {
-                panel = panel.child(section_label(heading, self.layout.sidebar));
-            }
-            panel = panel.child(self.destination_row(
-                key,
-                label.into(),
-                (location, None),
-                symbol,
-                mode,
-                cx,
-            ));
-        }
-        panel
     }
 
     fn navigation_rows(
@@ -692,7 +664,7 @@ impl Explorer {
                 self.destination_row(
                     ("shortcut", id as usize),
                     label,
-                    (Location::Folder(path), Some(id)),
+                    Location::Folder(path),
                     icon,
                     mode,
                     cx,
@@ -779,12 +751,11 @@ impl Explorer {
         &mut self,
         id: impl Into<ElementId>,
         label: String,
-        destination: (Location, Option<u64>),
+        location: Location,
         fallback: Icon,
         mode: DisplayMode,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let (location, shortcut_id) = destination;
         let active = self.current().destination() == Some(&location);
         let target = location
             .path()
@@ -823,13 +794,7 @@ impl Explorer {
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                this.sidebar_menu(
-                    menu_location.clone(),
-                    shortcut_id,
-                    event.position,
-                    window,
-                    cx,
-                );
+                this.sidebar_menu(menu_location.clone(), event.position, window, cx);
             }),
         )
     }

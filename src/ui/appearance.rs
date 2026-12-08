@@ -8,7 +8,7 @@ use super::{Choice, Command, Control, Explorer, Location, MenuAnchor, Options, T
 impl Control {
     pub(super) fn display_key(&self) -> Option<String> {
         let key = match self {
-            Self::Command(Command::Activate) | Self::OpenLocation(_) => "open",
+            Self::Command(Command::Activate) => "open",
             Self::Command(Command::Properties) => "properties",
             Self::Command(Command::DeletePermanently) => "delete-permanently",
             Self::Command(command) => TOOLBAR_COMMANDS

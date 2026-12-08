@@ -165,7 +165,11 @@ fn place_pidl(place: &Place) -> Result<Pidl, String> {
     Pidl::new(root)
 }
 
-pub(super) fn list(place: &Place, canceled: &AtomicBool) -> Result<Vec<ShellRow>, String> {
+pub(super) fn list(
+    place: &Place,
+    canceled: &AtomicBool,
+    mut progress: impl FnMut(usize),
+) -> Result<Vec<ShellRow>, String> {
     let root = place_pidl(place)?;
     let recycled = matches!(place, Place::RecycleBin);
     let read_properties = recycled || matches!(place, Place::Shell(_));
@@ -251,6 +255,7 @@ pub(super) fn list(place: &Place, canceled: &AtomicBool) -> Result<Vec<ShellRow>
                 modified,
                 original,
             });
+            progress(rows.len());
         }
         Ok(rows)
     }

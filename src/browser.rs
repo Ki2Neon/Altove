@@ -17,6 +17,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use crate::prefs::Column;
 
 const PREVIEW_ROWS: usize = 128;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const EVENT_CAPACITY: usize = 32;
 const DELIVERY_INTERVAL: Duration = Duration::from_millis(25);
 const WATCH_RETRY: Duration = Duration::from_millis(75);
@@ -128,6 +129,10 @@ pub struct RequestKey {
 
 #[derive(Debug)]
 pub enum Event {
+    Progress {
+        key: RequestKey,
+        processed: usize,
+    },
     Preview {
         key: RequestKey,
         path: PathBuf,
@@ -489,12 +494,19 @@ fn list_directories(shared: Arc<Shared>, lane: Lane, sender: flume::Sender<Event
             options,
             folders_only,
         } = &request;
-        let result = read_entries(path, *options, *folders_only, cancelled, |entries| {
-            let _ = sender.try_send(Event::Preview {
-                key: *key,
-                path: path.clone(),
-                entries: entries.into(),
-            });
+        let result = read_entries(path, *options, *folders_only, cancelled, |update| {
+            let event = match update {
+                ListingUpdate::Progress(processed) => Event::Progress {
+                    key: *key,
+                    processed,
+                },
+                ListingUpdate::Preview(entries) => Event::Preview {
+                    key: *key,
+                    path: path.clone(),
+                    entries: entries.into(),
+                },
+            };
+            let _ = sender.try_send(event);
         });
         #[cfg(feature = "ui-test-visuals")]
         if !*folders_only {
@@ -698,12 +710,17 @@ struct Listing {
     warning: Option<String>,
 }
 
+enum ListingUpdate {
+    Progress(usize),
+    Preview(Vec<Entry>),
+}
+
 fn read_entries(
     path: &Path,
     options: ListingOptions,
     folders_only: bool,
     cancelled: &AtomicBool,
-    mut publish_preview: impl FnMut(Vec<Entry>),
+    mut publish: impl FnMut(ListingUpdate),
 ) -> std::io::Result<Option<Listing>> {
     if cancelled.load(Ordering::Relaxed) {
         return Ok(None);
@@ -713,6 +730,8 @@ fn read_entries(
     let mut first_error = None;
     let mut error_count = 0;
     let started = Instant::now();
+    let mut last_progress = started;
+    let mut reported_count = 0;
     let mut preview_sent = false;
     while !cancelled.load(Ordering::Relaxed) {
         let Some(result) = directory.next() else {
@@ -732,6 +751,14 @@ fn read_entries(
                     && options.is_visible(&entry)
                 {
                     entries.push(entry);
+                    if !folders_only
+                        && last_progress.elapsed() >= PROGRESS_INTERVAL
+                        && !cancelled.load(Ordering::Relaxed)
+                    {
+                        reported_count = entries.len();
+                        publish(ListingUpdate::Progress(reported_count));
+                        last_progress = Instant::now();
+                    }
                 }
             }
             Err(error) => {
@@ -747,12 +774,16 @@ fn read_entries(
         {
             let mut preview = entries.clone();
             sort_entries(&mut preview, options);
-            publish_preview(preview);
+            publish(ListingUpdate::Preview(preview));
             preview_sent = true;
         }
     }
     if cancelled.load(Ordering::Relaxed) {
         return Ok(None);
+    }
+    // Report the observed count before sorting potentially large listings.
+    if !folders_only && reported_count < entries.len() {
+        publish(ListingUpdate::Progress(entries.len()));
     }
     sort_entries(&mut entries, options);
     let warning = first_error.map(|error| format!("Failed to read {error_count} item(s): {error}"));
@@ -1074,13 +1105,24 @@ mod tests {
             fs::write(root.join("alpha.txt"), b"a")?;
             let cancelled = AtomicBool::new(false);
             let options = ListingOptions::default();
+            let mut progress = Vec::new();
             let Listing { entries, warning } =
-                read_entries(&root, options, false, &cancelled, |_| {})?.unwrap();
+                read_entries(&root, options, false, &cancelled, |update| {
+                    if let ListingUpdate::Progress(processed) = update {
+                        progress.push(processed);
+                    }
+                })?
+                .unwrap();
             assert!(warning.is_none());
             let names: Vec<_> = entries.iter().map(|entry| entry.name.as_os_str()).collect();
             assert_eq!(names, ["folder", "alpha.txt", "zeta.txt"]);
             assert_eq!(entries[0].kind, EntryKind::Directory);
-            let folders = read_entries(&root, options, true, &cancelled, |_| {})?.unwrap();
+            assert_eq!(progress.last(), Some(&entries.len()));
+            assert!(progress.windows(2).all(|pair| pair[0] < pair[1]));
+            let folders = read_entries(&root, options, true, &cancelled, |update| {
+                assert!(!matches!(update, ListingUpdate::Progress(_)));
+            })?
+            .unwrap();
             assert_eq!(folders.entries, [entries[0].clone()]);
             let file = root.join("alpha.txt");
             let error = fs::read_dir(&file).unwrap_err();
@@ -1089,7 +1131,12 @@ mod tests {
                 read_entries(&root.join("missing"), options, false, &cancelled, |_| {}).is_err()
             );
             cancelled.store(true, Ordering::Relaxed);
-            assert!(read_entries(&root, options, false, &cancelled, |_| {})?.is_none());
+            assert!(
+                read_entries(&root, options, false, &cancelled, |_| {
+                    panic!("canceled listing must not report progress");
+                })?
+                .is_none()
+            );
             Ok::<_, std::io::Error>(())
         })();
         fs::remove_file(root.join("zeta.txt")).unwrap();
@@ -1126,7 +1173,7 @@ mod tests {
         );
         let receive_final = || loop {
             let event = receiver.recv_timeout(Duration::from_secs(5)).ok()?;
-            if !matches!(event, Event::Preview { .. }) {
+            if !matches!(event, Event::Preview { .. } | Event::Progress { .. }) {
                 return Some(event);
             }
         };

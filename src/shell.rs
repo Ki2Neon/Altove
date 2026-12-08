@@ -19,6 +19,7 @@ use std::{
 };
 
 use flume::{Receiver, Sender, TryRecvError, TrySendError};
+use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
         Foundation::{
@@ -51,13 +52,14 @@ use windows::{
                 COPYENGINE_S_COLLISIONRESOLVED, COPYENGINE_S_DONT_PROCESS_CHILDREN,
                 COPYENGINE_S_KEEP_BOTH, COPYENGINE_S_MERGE, Common::ITEMIDLIST, DROPFILES,
                 FILEOPERATION_FLAGS, FOF_NORECURSEREPARSE, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD,
-                FOFX_RECYCLEONDELETE, FileOperation, IContextMenu, IFileOperation,
+                FOFX_RECYCLEONDELETE, FOLDERID_ComputerFolder, FOLDERID_NetworkFolder,
+                FOLDERID_RecycleBinFolder, FileOperation, IContextMenu, IFileOperation,
                 IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILClone, ILFree,
                 ILIsParent, ILRemoveLastID, IShellFolder, IShellItem, SEE_MASK_FLAG_NO_UI,
                 SEE_MASK_IDLIST, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHBindToParent,
                 SHCreateItemFromIDList, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
-                SHEmptyRecycleBinW, SHGetIDListFromObject, SHOpenFolderAndSelectItems,
-                ShellExecuteExW,
+                SHEmptyRecycleBinW, SHGetIDListFromObject, SHGetKnownFolderIDList,
+                SHMultiFileProperties, SHOpenFolderAndSelectItems, ShellExecuteExW,
             },
             WindowsAndMessaging::{
                 DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
@@ -69,6 +71,21 @@ use windows::{
 };
 
 const CAPACITY: usize = 16;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) enum ShellRoot {
+    Home,
+    ThisPc,
+    Network,
+    RecycleBin,
+}
+
+#[derive(Debug)]
+pub(crate) enum PropertyItem {
+    File(PathBuf),
+    Shell(Vec<u8>),
+    Root(ShellRoot),
+}
 
 pub enum Action {
     Open(PathBuf),
@@ -97,8 +114,7 @@ pub enum Action {
         destination: PathBuf,
         sequence: u32,
     },
-    Properties(PathBuf),
-    ShellProperties(Vec<u8>),
+    Properties(Vec<PropertyItem>),
     Restore(Vec<Vec<u8>>),
     DeletePermanently(Vec<Vec<u8>>),
     EmptyRecycleBin,
@@ -407,17 +423,8 @@ fn execute(owner: HWND, action: Action) -> (Report, Vec<PathBuf>) {
             destination,
             sequence,
         } => return paste(owner, destination, sequence),
-        Action::Properties(path) => {
-            let report = NativePidl::from_path(&path)
-                .and_then(|id| execute_pidl(owner, &id, w!("properties")));
-            return (
-                report_at("プロパティ", "プロパティを開いた", report),
-                Vec::new(),
-            );
-        }
-        Action::ShellProperties(bytes) => {
-            let report = NativePidl::from_bytes(&bytes)
-                .and_then(|id| execute_pidl(owner, &id, w!("properties")));
+        Action::Properties(items) => {
+            let report = show_properties(owner, &items);
             return (
                 report_at("プロパティ", "プロパティを開いた", report),
                 Vec::new(),
@@ -571,8 +578,39 @@ enum PidlData {
 
 impl NativePidl {
     pub(crate) fn from_path(path: &Path) -> Result<Self, String> {
-        let item = shell_item(path)?;
-        unsafe { SHGetIDListFromObject(&item) }
+        Self::from_item(&shell_item(path)?)
+    }
+
+    fn from_item(item: &IShellItem) -> Result<Self, String> {
+        unsafe { SHGetIDListFromObject(item) }
+            .map(|id| Self(PidlData::Shell(Pidl(id))))
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn from_root(root: ShellRoot) -> Result<Self, String> {
+        let folder = match root {
+            ShellRoot::Home => {
+                // Earlier Windows 11 builds expose the same destination as Quick Access.
+                let item = unsafe {
+                    SHCreateItemFromParsingName(
+                        w!("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"),
+                        None,
+                    )
+                    .or_else(|_| {
+                        SHCreateItemFromParsingName(
+                            w!("::{679f85cb-0220-4080-b29b-5540cc05aab6}"),
+                            None,
+                        )
+                    })
+                }
+                .map_err(|error| error.to_string())?;
+                return Self::from_item(&item);
+            }
+            ShellRoot::ThisPc => &FOLDERID_ComputerFolder,
+            ShellRoot::Network => &FOLDERID_NetworkFolder,
+            ShellRoot::RecycleBin => &FOLDERID_RecycleBinFolder,
+        };
+        unsafe { SHGetKnownFolderIDList(folder, 0, None) }
             .map(|id| Self(PidlData::Shell(Pidl(id))))
             .map_err(|error| error.to_string())
     }
@@ -667,6 +705,22 @@ fn execute_pidl(owner: HWND, id: &NativePidl, verb: PCWSTR) -> Result<(), String
         ..Default::default()
     };
     unsafe { ShellExecuteExW(&mut info) }.map_err(|error| error.to_string())
+}
+
+fn show_properties(owner: HWND, items: &[PropertyItem]) -> Result<(), String> {
+    let ids = items
+        .iter()
+        .map(|item| match item {
+            PropertyItem::File(path) => NativePidl::from_path(path),
+            PropertyItem::Shell(pidl) => NativePidl::from_bytes(pidl),
+            PropertyItem::Root(root) => NativePidl::from_root(*root),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if let [id] = ids.as_slice() {
+        return execute_pidl(owner, id, w!("properties"));
+    }
+    let data: IDataObject = shell_ui_object(owner, &ids)?;
+    unsafe { SHMultiFileProperties(&data, 0) }.map_err(|error| error.to_string())
 }
 
 /// Runs the Shell drag loop on the UI thread. Returns false if the drag was canceled.

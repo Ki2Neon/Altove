@@ -3,15 +3,16 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[path = "presentation/assets.rs"]
 mod assets;
-pub(crate) use assets::is_image_preview;
 pub(crate) mod devices;
 pub(crate) mod explorer_migration;
 #[path = "presentation/namespace.rs"]
 mod namespace;
+
+const LIST_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Place {
@@ -98,6 +99,10 @@ pub enum Request {
 }
 
 pub enum Event {
+    ListProgress {
+        token: u64,
+        processed: usize,
+    },
     List {
         token: u64,
         result: Result<Vec<ShellRow>, String>,
@@ -135,11 +140,26 @@ impl Request {
         }
     }
 
-    fn run(self, ready: Result<(), String>, canceled: &AtomicBool) -> Event {
+    fn run(
+        self,
+        ready: Result<(), String>,
+        canceled: &AtomicBool,
+        events: &flume::Sender<Event>,
+    ) -> Event {
         match self {
             Self::List { token, place } => Event::List {
                 token,
-                result: ready.and_then(|()| namespace::list(&place, canceled)),
+                result: ready.and_then(|()| {
+                    let mut last_progress = Instant::now();
+                    namespace::list(&place, canceled, |processed| {
+                        if last_progress.elapsed() >= LIST_PROGRESS_INTERVAL
+                            && !canceled.load(Ordering::Relaxed)
+                        {
+                            last_progress = Instant::now();
+                            let _ = events.try_send(Event::ListProgress { token, processed });
+                        }
+                    })
+                }),
             },
             Self::KnownFolders => Event::KnownFolders {
                 result: ready.and_then(|()| namespace::known_folders()),
@@ -343,7 +363,7 @@ fn worker(
                 };
                 let token = request.token();
                 let event = (!canceled.load(Ordering::Relaxed))
-                    .then(|| request.run(ready.clone(), &canceled));
+                    .then(|| request.run(ready.clone(), &canceled, &events));
                 forget(&pending, token, &canceled);
                 if let Some(event) = event
                     && !canceled.load(Ordering::Relaxed)

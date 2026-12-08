@@ -28,7 +28,7 @@ use super::layout::{
     FittedText, LabelTooltip, NESTED_SEARCH, Splitter, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, TextFit,
     font_family, measure_text,
 };
-use super::loading::{Kind as LoadingKind, ThumbnailView, Work};
+use super::loading::{Kind as LoadingKind, ThumbnailProgress, ThumbnailView, Work};
 use super::marquee::FileLayout;
 use super::{
     Command, Explorer, Item, Items, Location, NameEdit, Shortcut, TabDrag, action_style,
@@ -188,16 +188,16 @@ impl gpui::UniformListDecoration for VisibleThumbnails {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        if let Ok(Some((indicator, started))) = self.explorer.read_with(cx, |this, _| {
+        if let Ok(Some((indicator, progress))) = self.explorer.read_with(cx, |this, _| {
             (this.assets.projection.revision() == self.viewport.projection).then(|| {
                 (
                     this.loading_progress.clone(),
-                    this.visible_thumbnail_start(rows, self.viewport.size),
+                    this.visible_thumbnail_progress(rows, self.viewport.size),
                 )
             })
         }) {
             let changed = indicator.update(cx, |indicator, _| {
-                indicator.update_thumbnails(self.viewport, started)
+                indicator.update_thumbnails(self.viewport, progress)
             });
             if changed {
                 let id = indicator.entity_id();
@@ -225,7 +225,7 @@ pub(super) struct Panes {
 
 struct PreviewWork {
     token: u64,
-    image_started: Option<Instant>,
+    progress: Work,
 }
 
 enum PreviewDisplay {
@@ -467,26 +467,42 @@ impl Explorer {
         })
     }
 
-    fn visible_thumbnail_start(&self, rows: Range<usize>, size: u32) -> Option<Instant> {
+    fn visible_thumbnail_progress(
+        &self,
+        rows: Range<usize>,
+        size: u32,
+    ) -> Option<ThumbnailProgress> {
         if !self.assets.pending.keys().any(|key| key.thumbnail) {
             return None;
         }
         let items = self.current().displayed();
         let projection = &self.assets.projection;
-        rows.filter_map(|row| projection.item_slots(row, items.len()))
+        let mut processed = 0;
+        let mut total = 0;
+        let mut started: Option<Instant> = None;
+        for item in rows
+            .clone()
+            .filter_map(|row| projection.item_slots(row, items.len()))
             .flatten()
             .filter_map(|slot| items.get(projection.item_index(slot)))
             .filter(|item| !item.directory())
-            .filter_map(|item| {
-                let key = AssetKey {
-                    target: item.id().asset(),
-                    size,
-                    thumbnail: true,
-                    version: item.modified(),
-                };
-                self.assets.pending.get(&key).map(|(_, started)| *started)
-            })
-            .min()
+        {
+            total += 1;
+            let key = AssetKey {
+                target: item.id().asset(),
+                size,
+                thumbnail: true,
+                version: item.modified(),
+            };
+            if self.assets.images.contains_key(&key) {
+                processed += 1;
+            } else if let Some((_, queued_at)) = self.assets.pending.get(&key) {
+                started = Some(started.map_or(*queued_at, |first| first.min(*queued_at)));
+            }
+        }
+        let mut work = Work::new(LoadingKind::Thumbnails, started?, Some(total));
+        work.record(processed);
+        Some(ThumbnailProgress { rows, work })
     }
 
     pub(super) fn visible_selection_rows(&self) -> Vec<usize> {
@@ -683,7 +699,7 @@ impl Explorer {
             self.presentation.cancel(previous.token);
         }
         let token = self.request_id();
-        let image_started = crate::presentation::is_image_preview(&path).then(Instant::now);
+        let progress = Work::new(LoadingKind::Preview, Instant::now(), Some(1));
         self.panes.page = page;
         self.retire_preview_image();
         match self
@@ -691,10 +707,7 @@ impl Explorer {
             .try_send(Request::Preview { token, path, page })
         {
             Ok(()) => {
-                self.panes.preview_work = Some(PreviewWork {
-                    token,
-                    image_started,
-                });
+                self.panes.preview_work = Some(PreviewWork { token, progress });
             }
             Err(err) => self.panes.preview = Some(Err(err)),
         }
@@ -2386,15 +2399,9 @@ impl Render for Explorer {
         let loading = tab
             .pending
             .as_ref()
-            .map(|pending| Work::indeterminate(LoadingKind::Folder, pending.started))
-            .or_else(|| tab.search_run.map(super::loading::SearchRun::work))
-            .or_else(|| {
-                self.panes
-                    .preview_work
-                    .as_ref()
-                    .and_then(|work| work.image_started)
-                    .map(|started| Work::indeterminate(LoadingKind::Preview, started))
-            });
+            .map(|pending| pending.progress)
+            .or(tab.search_run)
+            .or_else(|| self.panes.preview_work.as_ref().map(|work| work.progress));
         self.loading_progress.update(cx, |progress, cx| {
             progress.update(loading, self.thumbnail_view(metrics), cx);
         });

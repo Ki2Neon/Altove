@@ -18,7 +18,7 @@ const COMMANDS: &[(Command, char)] = &[
 
 fn local_shortcut(control: &Control) -> (Option<char>, Option<Command>) {
     match control {
-        Control::Command(Command::Activate) | Control::OpenLocation(_) => (Some('O'), None),
+        Control::Command(Command::Activate) => (Some('O'), None),
         Control::Command(command) => COMMANDS
             .iter()
             .find(|(candidate, _)| candidate == command)
