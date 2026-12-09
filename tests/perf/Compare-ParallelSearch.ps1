@@ -16,7 +16,8 @@ param(
     [switch] $CompareMftFinal,
     [switch] $CompareMftPrepared,
     [switch] $MftHardLink,
-    [switch] $MftMultiple
+    [switch] $MftMultiple,
+    [switch] $DirectoryIoProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -185,6 +186,8 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
     $start.WorkingDirectory = $repo
     $start.Environment['ALTOVE_PARALLEL_RENDER_FIXTURE'] = $workload
     $start.Environment['ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY'] = '1'
+    if ($DirectoryIoProfile) { $start.Environment['ALTOVE_TEST_DIRECTORY_IO_PROFILE'] = '1' }
+    else { $null = $start.Environment.Remove('ALTOVE_TEST_DIRECTORY_IO_PROFILE') }
     $null = $start.Environment.Remove('ALTOVE_CHECKPOINT_PROFILE_BRANCHES')
     $null = $start.Environment.Remove('ALTOVE_TEST_MFT_FINAL')
     $null = $start.Environment.Remove('ALTOVE_TEST_RENDER_EXPECT_QUERY')
@@ -504,6 +507,7 @@ if ($CompareMftFinal) { $result.compare_mft_final = $true }
 if ($CompareMftPrepared) { $result.compare_mft_prepared = $true }
 if ($MftHardLink) { $result.mft_hardlink = $true }
 if ($MftMultiple) { $result.mft_multiple = $true }
+if ($DirectoryIoProfile) { $result.directory_io_profile = $true }
 $result | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $report -Encoding utf8NoBOM
 Write-Output $report
 if ($failures.Count) { throw "$($failures.Count) benchmark trial(s) failed. Partial timing and artifacts are in $report." }

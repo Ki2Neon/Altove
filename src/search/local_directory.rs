@@ -6,6 +6,9 @@ use std::{
 
 use crate::browser::{Entry, EntryKind, EntryMetadata, REPARSE_POINT};
 
+#[cfg(windows)]
+pub(super) mod profile;
+
 pub(super) enum DirectoryName<'a> {
     #[cfg(windows)]
     Wide(&'a [u16]),
@@ -263,7 +266,7 @@ mod windows_directory {
         core::{HRESULT, PCWSTR, PWSTR},
     };
 
-    use super::{ChildPaths, DirectoryName, DirectoryRow, invalid_directory};
+    use super::{ChildPaths, DirectoryName, DirectoryRow, invalid_directory, profile};
     use crate::browser::{Entry, EntryKind, EntryMetadata, REPARSE_POINT};
 
     const HEADER_SIZE: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
@@ -663,7 +666,7 @@ mod windows_directory {
             let buffer = &mut self.buffer.0;
             // The initialized buffer is 8-byte aligned and lives through this
             // synchronous call. Entries are linked by offsets inside it.
-            let result = unsafe {
+            let result = profile::measure(profile::Api::Read, || unsafe {
                 GetFileInformationByHandleEx(
                     HANDLE(file.as_raw_handle()),
                     if self.with_ids {
@@ -674,14 +677,14 @@ mod windows_directory {
                     buffer.as_mut_ptr().cast(),
                     size_of_val(buffer.as_ref()) as u32,
                 )
-            };
+            });
             match result {
                 Ok(()) => {
                     self.next = Some(0);
                     Ok(())
                 }
                 Err(error) => {
-                    self.file = None;
+                    profile::measure(profile::Api::Close, || self.file = None);
                     let error = io_error(error);
                     if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.0 as i32) {
                         Ok(())
@@ -747,21 +750,23 @@ mod windows_directory {
     }
 
     fn open_listable(path: &Path, flags: u32, exact: bool) -> io::Result<File> {
-        let file = OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
-            .custom_flags(flags)
-            .open(path)?;
+        let file = profile::measure(profile::Api::Open, || {
+            OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
+                .custom_flags(flags)
+                .open(path)
+        })?;
         let handle = HANDLE(file.as_raw_handle());
         let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
         // Check the object on the no-follow handle that will be enumerated.
-        unsafe {
+        profile::measure(profile::Api::Tag, || unsafe {
             GetFileInformationByHandleEx(
                 handle,
                 FileAttributeTagInfo,
                 (&raw mut tag).cast(),
                 size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
             )
-        }
+        })
         .map_err(io_error)?;
         if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
             || tag.FileAttributes & REPARSE_POINT != 0

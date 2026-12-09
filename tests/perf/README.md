@@ -121,14 +121,18 @@ cargo build --locked --release --features search-perf --target-dir target/search
 - `common` は `-CommonCharacter` の1文字を正規表現のリテラルとして照合し、名前の部分一致が多い条件を測る。
 - `report.json` に入力送信開始から画像確認までの生測定値と最近順位法の p50・p95 を記録する。100件のケースは論理上の上位100件確定をアプリの通知で確認し、画像ではその時点に画面に入る行を確認する。0件のケースは空の確定画像と確定時間を記録する。
 - 確定した全結果のパスと順位を同一バイナリのダイジェストで組ごとに比較する。ダイジェストの差や試行失敗も残す。`render_budget_met` は順位が一致し、その条件で先行・確定描画の p50 と p95 の悪化が5%以内だったことを示す。担当区間の p50 が10%以上短縮したことも採用に必要となる。
+- `-DirectoryIoProfile` を指定すると、各ワーカーが走査するディレクトリの64件に1件を対象に I/O の呼び出しを計測する。列挙が完了した走査ごとに、サンプル数と間隔を `altove_perf search_catalogue_io_sample`、オープン・属性取得・読取・クローズの呼び出し回数と累積時間を `altove_perf search_catalogue_io` として試行ごとの `stderr.log` に残す。累積時間は待機を含む各呼び出しの経過時間を足し合わせた値で、並列実行では描画までの時間を超えることがある。CPU 時間は `altove_perf search_catalogue_cpu` で確認できる。
 - リリース用ビルドでは `search-perf` を外す。OS のファイルキャッシュは親テストが共有する。`clean` は Altove のディスク索引の状態を指す。
 
 ```powershell
 & ./tests/perf/Compare-ParallelSearch.ps1 -Binary ./target/search-perf-build/release/altove.exe -GroupedRestart -Phases restart,warm -OutputRoot target/parallel-search-restart
 & ./tests/perf/Compare-ParallelSearch.ps1 -Binary ./target/search-perf-build/release/altove.exe -Modes baseline,catalogue -Phases clean -OutputRoot target/parallel-search-clean
+& ./tests/perf/Compare-ParallelSearch.ps1 -Binary ./target/search-perf-build/release/altove.exe -DirectoryIoProfile -Modes baseline -Cases exact,miss -Phases clean -Pairs 1
 ```
 
 `clean` だけを測る場合は保存索引を無効にする。初回列挙の順位と確定描画を、索引のない同じ条件で比較できる。独立した変更ディレクトリの再照合は `search::catalogue::tests::catalogue_directory_candidate_dirty_timing` を `--exact --ignored --nocapture` で実行すると比較できる。
+
+標準権限・12ワーカーでの C:\ の2試行は、各約6,425フォルダーをサンプリングした。測定した Windows API の累積経過時間は、オープンが約65%、列挙結果の読取が約21%、クローズが約11%、属性照会が約3%だった。別の列挙実験では、NT API での絶対パス指定と親ハンドルからの相対指定が約4.05〜4.19秒で、属性照会を省いても同程度だった。相対指定では改名後も保持中のハンドルから移動先を読めるため、現在のパスとの再照合が必要になる。
 
 実機の11組では、再起動と再検索264試行、索引なし88試行の全組でパスと順位が一致した。同一の約322万件の保存索引で1文字の全候補を抽出する中央値は1,272 msから488 ms、独立した32フォルダーを再照合する中央値は3.58 msから1.90 msに短縮した。C:\ の初回列挙のみを測った中央値は4.23秒から4.18秒。再起動直後の完全一致の確定描画は現行2.61秒、列挙・照合案4.87秒、ベクトル案5.07秒で、両案とも描画時間の採用基準を満たさなかった。通常設定は現行方式を使う。
 

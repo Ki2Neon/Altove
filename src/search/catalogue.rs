@@ -3068,6 +3068,8 @@ fn scan_with_coverage(
     }
     // Child keys are charged when their parent listing retains them.
     progress.record(directory_key_memory(&key.root), 0)?;
+    #[cfg(all(windows, feature = "search-perf"))]
+    let io_profile = super::local_directory::profile::ScanProfile::enabled();
     let open_dir = |path: DirectoryKey| {
         progress.record(directory_maps_memory(), 0)?;
         if let Some(entries) = previous
@@ -3099,8 +3101,14 @@ fn scan_with_coverage(
         } else {
             0
         };
-        let (entries, error, ids) =
-            read_packed_listing(&path, key.options(), &progress, capture_ids)?;
+        let read = || read_packed_listing(&path, key.options(), &progress, capture_ids);
+        #[cfg(all(windows, feature = "search-perf"))]
+        let (entries, error, ids) = match &io_profile {
+            Some(profile) => profile.sample(read),
+            None => read(),
+        }?;
+        #[cfg(not(all(windows, feature = "search-perf")))]
+        let (entries, error, ids) = read()?;
         if previous.is_none()
             && error.is_none()
             && let Some(coverage) = &coverage
@@ -3119,6 +3127,10 @@ fn scan_with_coverage(
         ranged,
         &open_dir,
     )?;
+    #[cfg(all(windows, feature = "search-perf"))]
+    if let Some(profile) = &io_profile {
+        profile.log();
+    }
     #[cfg(all(windows, feature = "search-perf"))]
     if let Some((user_before, kernel_before)) = cpu_before
         && let Some((user_after, kernel_after)) = super::process_cpu_sample()
