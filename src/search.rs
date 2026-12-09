@@ -51,6 +51,13 @@ pub(crate) fn run_mft_worker(
     mft::run_worker(arguments)
 }
 
+#[cfg(all(windows, feature = "search-perf"))]
+pub(crate) fn run_mft_audit(
+    arguments: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
+) {
+    let _ = mft::audit::run_worker(arguments);
+}
+
 pub(crate) const DEFAULT_INDEX_MEMORY_MIB: u32 = 180;
 pub(crate) const INDEX_MEMORY_PRESETS_MIB: &[u32] =
     &[180, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768];

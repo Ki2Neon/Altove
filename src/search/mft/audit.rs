@@ -1,0 +1,429 @@
+//! Compares elevated NTFS layout names with an ordinary-token filesystem walk.
+
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{self, Write},
+    iter::Peekable,
+    os::windows::ffi::OsStrExt,
+    path::{Component, Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
+
+use serde_json::{Value, json};
+
+use crate::search::{
+    Entry, EntryKind, ListingOptions, MatchPlan, Options, RowOrder, Target, catalogue, journal,
+    local_directory, tree_folder, visible_tree_entry, walk_tree,
+};
+
+use super::{AuditInventory, AuditName, audit_names, broker, is_elevated, matcher::Needle};
+
+const FLAG: &str = "--audit-mft-names";
+
+pub(in crate::search) fn run_worker(
+    arguments: &mut Peekable<impl Iterator<Item = OsString>>,
+) -> bool {
+    if !arguments.peek().is_some_and(|argument| argument == FLAG) {
+        return false;
+    }
+    arguments.next();
+    let (code, result) = match parse_args(arguments) {
+        None => rejection(
+            2,
+            "invalid_arguments",
+            "absolute_root_and_one_term_required",
+        ),
+        Some(_) if !is_elevated() => rejection(2, "not_elevated", "administrator_required"),
+        Some((root, term)) => audit(&root, &term),
+    };
+    let written = {
+        let mut output = io::stdout().lock();
+        serde_json::to_writer(&mut output, &result).is_ok()
+            && writeln!(output).is_ok()
+            && output.flush().is_ok()
+    };
+    if !written || code != 0 {
+        std::process::exit(if written { code } else { 2 });
+    }
+    true
+}
+
+fn parse_args(arguments: &mut impl Iterator<Item = OsString>) -> Option<(PathBuf, String)> {
+    let root = PathBuf::from(arguments.next()?);
+    let term = arguments.next()?.into_string().ok()?;
+    if !root.is_absolute() || arguments.next().is_some() {
+        return None;
+    }
+    let term = term.trim();
+    (term.split_whitespace().count() == 1).then(|| (root, term.to_owned()))
+}
+
+fn rejection(code: i32, status: &str, reason: &str) -> (i32, Value) {
+    (code, json!({ "status": status, "reason": reason }))
+}
+
+fn audit(root: &Path, term: &str) -> (i32, Value) {
+    let Ok(token) = broker::audit_token() else {
+        return rejection(1, "inconclusive", "normal_token_unavailable");
+    };
+    if !catalogue::fixed_drive(root) {
+        return rejection(2, "invalid_arguments", "local_fixed_drive_required");
+    }
+    let Ok(Some(scope_before)) =
+        broker::with_audit_token(&token, || local_directory::mft_scope_identity(root))
+    else {
+        return rejection(1, "inconclusive", "scope_identity_unavailable");
+    };
+    if local_directory::mft_scope_identity(root) != Some(scope_before) {
+        return rejection(1, "inconclusive", "scope_identity_differs_between_tokens");
+    }
+
+    let options = ListingOptions::default();
+    let Ok(plan) = MatchPlan::new(term, Options::default(), Target::Name) else {
+        return rejection(2, "invalid_arguments", "invalid_name_term");
+    };
+    let before = journal::position(root);
+    let started = Instant::now();
+    let needle = Needle::new(term, true);
+    let mut mft = Measurements::default();
+    let mut mft_match = plan.matcher();
+    let mut verification_unresolved = 0;
+    let mut excluded = 0;
+    let mut attribute_disagreements = 0;
+    let inventory: Result<AuditInventory, _> = audit_names(
+        root,
+        || false,
+        |name| needle.matches(name),
+        |name| {
+            match broker::with_audit_token(&token, || {
+                verify_name(root, scope_before.0, options, &name)
+            }) {
+                Ok(Verification::Listed(entry)) => {
+                    attribute_disagreements +=
+                        u64::from(entry.metadata.attributes != name.attributes);
+                    if mft_match
+                        .rank_in_order(
+                            RowOrder::base(0),
+                            &entry.name.to_string_lossy(),
+                            entry.kind == EntryKind::File,
+                        )
+                        .is_some()
+                        && !mft.record(root, &entry.path, started)
+                    {
+                        verification_unresolved += 1;
+                    }
+                }
+                Ok(Verification::Excluded) => excluded += 1,
+                Ok(Verification::Unresolved) | Err(_) => verification_unresolved += 1,
+            }
+            true
+        },
+    );
+    let mft_all_ms = elapsed_ms(started);
+    let Ok(inventory) = inventory else {
+        return rejection(1, "inconclusive", "layout_unavailable");
+    };
+    let scope_after_mft =
+        broker::with_audit_token(&token, || local_directory::mft_scope_identity(root))
+            .ok()
+            .flatten();
+
+    let started = Instant::now();
+    let mut ordinary = Measurements::default();
+    let mut normal_match = plan.matcher();
+    let mut ordinary_unresolved = 0_u64;
+    // An impersonation token applies to this thread. The parallel ordinary
+    // traversal would open read-ahead directories on elevated pool threads.
+    let ordinary_coverage = broker::with_audit_token(&token, || {
+        walk_tree(
+            root,
+            options,
+            &AtomicBool::new(false),
+            None,
+            |order, entry| {
+                ordinary.visited += 1;
+                if normal_match
+                    .rank_in_order(
+                        RowOrder::base(order),
+                        &entry.name.to_string_lossy(),
+                        entry.kind == EntryKind::File,
+                    )
+                    .is_some()
+                    && !ordinary.record(root, &entry.path, started)
+                {
+                    ordinary_unresolved += 1;
+                }
+            },
+        )
+    });
+    let ordinary_all_ms = elapsed_ms(started);
+    let Ok(Some(ordinary_coverage)) = ordinary_coverage else {
+        return rejection(1, "inconclusive", "ordinary_traversal_unavailable");
+    };
+    let scope_after =
+        broker::with_audit_token(&token, || local_directory::mft_scope_identity(root))
+            .ok()
+            .flatten();
+    let scope_stable = scope_after_mft == Some(scope_before)
+        && scope_after == Some(scope_before)
+        && local_directory::mft_scope_identity(root) == Some(scope_before);
+    let stability = match (before, journal::position(root)) {
+        (Some(before), Some(after)) => journal::name_stability(root, before, after, || false),
+        _ => journal::NameStability::Unavailable,
+    };
+    let journal_stability = match stability {
+        journal::NameStability::Stable => "stable",
+        journal::NameStability::Changed => "changed",
+        journal::NameStability::Unavailable => "unavailable",
+    };
+    let sets_equal = mft.paths == ordinary.paths;
+    let unresolved = inventory.unresolved + verification_unresolved + ordinary_unresolved;
+    let ordinary_warning = ordinary_coverage.warning.is_some();
+    let (code, status, reason) = compare(
+        &inventory,
+        scope_stable,
+        unresolved != 0 || ordinary_warning,
+        stability,
+        sets_equal,
+    );
+    (
+        code,
+        json!({
+            "status": status,
+            "reason": reason,
+            "eof": inventory.complete,
+            "layout_rows": inventory.visited,
+            "raw_matches": inventory.matched,
+            "unresolved": unresolved,
+            "layout_unresolved": inventory.unresolved,
+            "verification_unresolved": verification_unresolved,
+            "ordinary_unresolved": ordinary_unresolved,
+            "verified_exclusions": excluded,
+            "attribute_disagreements": attribute_disagreements,
+            "mft_rows": mft.paths.len(),
+            "ordinary_rows": ordinary.paths.len(),
+            "ordinary_visited": ordinary.visited,
+            "mft_digest": mft.digest(),
+            "ordinary_digest": ordinary.digest(),
+            "sets_equal": sets_equal,
+            "mft_first_ms": mft.first_ms,
+            "mft_all_ms": mft_all_ms,
+            "ordinary_first_ms": ordinary.first_ms,
+            "ordinary_all_ms": ordinary_all_ms,
+            "ordinary_denied": ordinary_coverage.denied,
+            "ordinary_warning": ordinary_warning,
+            "scope_stable": scope_stable,
+            "journal_stability": journal_stability,
+        }),
+    )
+}
+
+fn compare(
+    inventory: &AuditInventory,
+    scope_stable: bool,
+    unresolved: bool,
+    stability: journal::NameStability,
+    sets_equal: bool,
+) -> (i32, &'static str, Option<&'static str>) {
+    let reason = if !inventory.complete {
+        "layout_incomplete"
+    } else if inventory.visited == 0 {
+        "layout_empty"
+    } else if !scope_stable {
+        "scope_identity_changed"
+    } else if unresolved {
+        "unresolved_entries"
+    } else if stability != journal::NameStability::Stable {
+        "journal_window_not_stable"
+    } else if sets_equal {
+        return (0, "parity", None);
+    } else {
+        return (1, "mismatch", Some("different_path_sets"));
+    };
+    (1, "inconclusive", Some(reason))
+}
+
+enum Verification {
+    Listed(Entry),
+    Excluded,
+    Unresolved,
+}
+
+fn verify_name(
+    root: &Path,
+    volume: u64,
+    options: ListingOptions,
+    candidate: &AuditName,
+) -> Verification {
+    if !ordinary_relative(&candidate.relative) {
+        return Verification::Unresolved;
+    }
+    let mut components = candidate.relative.components().peekable();
+    let mut parent = root.to_path_buf();
+    while let Some(Component::Normal(name)) = components.next() {
+        let terminal = components.peek().is_none();
+        let mut listing = match local_directory::read_mft_candidate_identified(&parent) {
+            Ok(listing) => listing,
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && proven_denied(&parent) =>
+            {
+                return Verification::Excluded;
+            }
+            Err(_) => return Verification::Unresolved,
+        };
+        if terminal
+            && listing.mft_candidate_directory_identity() != Some((volume, candidate.parent_ref))
+        {
+            return Verification::Unresolved;
+        }
+        let found = loop {
+            match listing.next_identified() {
+                Some(Ok((entry, identity))) if entry.name == name => break Some((entry, identity)),
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break None,
+            }
+        };
+        let Some((entry, identity)) = found else {
+            return Verification::Unresolved;
+        };
+        if !visible_tree_entry(&entry, options) || (!terminal && entry.metadata.is_reparse_point())
+        {
+            return Verification::Excluded;
+        }
+        if terminal {
+            return if identity == Some(candidate.file_ref) {
+                Verification::Listed(entry)
+            } else {
+                Verification::Unresolved
+            };
+        }
+        if !tree_folder(&entry) {
+            return Verification::Unresolved;
+        }
+        parent = entry.path;
+    }
+    Verification::Unresolved
+}
+
+fn proven_denied(path: &Path) -> bool {
+    match fs::read_dir(path) {
+        Err(error) => error.kind() == io::ErrorKind::PermissionDenied,
+        Ok(mut listed) => {
+            matches!(listed.next(), Some(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+        }
+    }
+}
+
+fn ordinary_relative(path: &Path) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .split(|&byte| byte == b'\\')
+        .all(|part| {
+            !matches!(part, b"" | b"." | b"..")
+                && part.iter().all(|&byte| !matches!(byte, 0 | b'/' | b':'))
+        })
+}
+
+#[derive(Default)]
+struct Measurements {
+    paths: BTreeSet<Vec<u16>>,
+    first_ms: Option<f64>,
+    visited: usize,
+}
+
+impl Measurements {
+    fn record(&mut self, root: &Path, path: &Path, started: Instant) -> bool {
+        let Ok(relative) = path.strip_prefix(root) else {
+            return false;
+        };
+        if !ordinary_relative(relative) {
+            return false;
+        }
+        self.first_ms.get_or_insert_with(|| elapsed_ms(started));
+        self.paths
+            .insert(relative.as_os_str().encode_wide().collect());
+        true
+    }
+
+    fn digest(&self) -> String {
+        let mut hash = DefaultHasher::new();
+        self.paths.hash(&mut hash);
+        format!("{:016x}", hash.finish())
+    }
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_paths_need_a_complete_and_stable_layout() {
+        let mut inventory = AuditInventory::default();
+        let stable = journal::NameStability::Stable;
+        let compare_equal =
+            |inventory: &AuditInventory| compare(inventory, true, false, stable, true);
+        assert_eq!(compare_equal(&inventory).2, Some("layout_incomplete"));
+        inventory.complete = true;
+        assert_eq!(compare_equal(&inventory).2, Some("layout_empty"));
+        inventory.visited = 1;
+        assert_eq!(compare_equal(&inventory), (0, "parity", None));
+        assert_eq!(
+            compare(&inventory, true, false, stable, false),
+            (1, "mismatch", Some("different_path_sets"))
+        );
+        assert_eq!(
+            compare(&inventory, false, false, stable, true).2,
+            Some("scope_identity_changed")
+        );
+        assert_eq!(
+            compare(&inventory, true, true, stable, true).2,
+            Some("unresolved_entries")
+        );
+        for stability in [
+            journal::NameStability::Changed,
+            journal::NameStability::Unavailable,
+        ] {
+            assert_eq!(
+                compare(&inventory, true, false, stability, true).2,
+                Some("journal_window_not_stable")
+            );
+        }
+    }
+
+    #[test]
+    fn audit_accepts_one_exact_term_and_rejects_ambiguous_relative_paths() {
+        let parse = |args: &[&str]| parse_args(&mut args.iter().copied().map(OsString::from));
+        assert_eq!(
+            parse(&[r"C:\", "　報告  "]),
+            Some((PathBuf::from(r"C:\"), "報告".into()))
+        );
+        for args in [
+            &["relative", "name"][..],
+            &[r"C:\", "two terms"],
+            &[r"C:\", ""],
+            &[r"C:\", "name", "extra"],
+        ] {
+            assert!(parse(args).is_none());
+        }
+        assert!(ordinary_relative(Path::new(r"folder\報告.txt")));
+        for path in [
+            "",
+            r"C:\file",
+            r"folder\..\file",
+            r"folder\.\file",
+            r"folder\\file",
+            "folder/file",
+            "file:stream",
+        ] {
+            assert!(!ordinary_relative(Path::new(path)), "{path:?}");
+        }
+    }
+}

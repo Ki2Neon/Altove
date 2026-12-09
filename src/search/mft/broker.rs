@@ -398,6 +398,56 @@ fn open_token(process: HANDLE, rights: TOKEN_ACCESS_MASK) -> io::Result<OwnedHan
     Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
 }
 
+#[cfg(feature = "search-perf")]
+pub(super) fn audit_token() -> io::Result<OwnedHandle> {
+    use windows::Win32::Security::{
+        TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TokenElevationType, TokenElevationTypeLimited,
+        TokenLinkedToken,
+    };
+
+    let current = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    let mut link = TOKEN_LINKED_TOKEN::default();
+    let mut size = 0;
+    unsafe {
+        GetTokenInformation(
+            startup::raw(&current),
+            TokenLinkedToken,
+            Some((&raw mut link).cast()),
+            size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut size,
+        )?;
+    }
+    if link.LinkedToken.is_invalid() {
+        return Err(permission_error());
+    }
+    let linked = unsafe { OwnedHandle::from_raw_handle(link.LinkedToken.0) };
+    if size as usize != size_of::<TOKEN_LINKED_TOKEN>()
+        || Identity::of(&current)? != Identity::of(&linked)?
+    {
+        return Err(permission_error());
+    }
+    let mut kind = TOKEN_ELEVATION_TYPE::default();
+    unsafe {
+        GetTokenInformation(
+            startup::raw(&linked),
+            TokenElevationType,
+            Some((&raw mut kind).cast()),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut size,
+        )?;
+    }
+    if size as usize != size_of::<TOKEN_ELEVATION_TYPE>() || kind != TokenElevationTypeLimited {
+        return Err(permission_error());
+    }
+    impersonation_token(&linked)
+}
+
+#[cfg(feature = "search-perf")]
+pub(super) fn with_audit_token<T>(token: &OwnedHandle, work: impl FnOnce() -> T) -> io::Result<T> {
+    let _impersonation = Impersonation::new(token)?;
+    Ok(work())
+}
+
 fn impersonation_token(parent: &OwnedHandle) -> io::Result<OwnedHandle> {
     let mut token = HANDLE::default();
     unsafe {

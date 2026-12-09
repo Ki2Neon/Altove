@@ -21,6 +21,20 @@ use gpui::{App, Application};
 
 fn main() {
     let mut arguments = std::env::args_os().skip(1).peekable();
+    if arguments
+        .peek()
+        .is_some_and(|argument| argument == "--audit-mft-names")
+    {
+        #[cfg(all(windows, feature = "search-perf"))]
+        search::run_mft_audit(&mut arguments);
+        #[cfg(not(all(windows, feature = "search-perf")))]
+        {
+            eprintln!("The NTFS name audit requires a Windows search-perf build.");
+            std::process::exit(2);
+        }
+        #[cfg(all(windows, feature = "search-perf"))]
+        return;
+    }
     if search::run_mft_worker(&mut arguments) {
         return;
     }

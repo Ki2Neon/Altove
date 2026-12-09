@@ -9,6 +9,8 @@ use std::{
 
 use crate::browser::ListingOptions;
 
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) mod audit;
 #[cfg(windows)]
 mod broker;
 #[cfg(windows)]
@@ -63,6 +65,9 @@ pub(super) fn candidates(
 
 #[cfg(windows)]
 pub(super) use native::is_elevated;
+
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) use native::{AuditInventory, AuditName, audit_names};
 
 #[cfg(windows)]
 pub(super) fn candidates(
@@ -166,6 +171,97 @@ mod native {
         Some(written as usize == size_of::<TOKEN_ELEVATION>() && elevation.TokenIsElevated != 0)
     }
 
+    #[cfg(feature = "search-perf")]
+    pub(in crate::search) struct AuditName {
+        pub(in crate::search) relative: PathBuf,
+        pub(in crate::search) file_ref: u64,
+        pub(in crate::search) parent_ref: u64,
+        pub(in crate::search) attributes: u32,
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[derive(Default)]
+    pub(in crate::search) struct AuditInventory {
+        pub(in crate::search) complete: bool,
+        pub(in crate::search) visited: u64,
+        pub(in crate::search) matched: u64,
+        pub(in crate::search) unresolved: u64,
+    }
+
+    /// Inventory all matching long names with the process's existing token.
+    /// A completed walk is evidence for comparison with a separate live scan.
+    #[cfg(feature = "search-perf")]
+    pub(in crate::search) fn audit_names(
+        root: &Path,
+        stop: impl Fn() -> bool,
+        mut matches: impl FnMut(&[u8]) -> bool,
+        mut visit: impl FnMut(AuditName) -> bool,
+    ) -> Result<AuditInventory, String> {
+        use crate::search::local_directory::mft_scope_identity;
+
+        if !is_elevated() {
+            return Err("MFT audit requires an already elevated process".into());
+        }
+        let mut inventory = AuditInventory::default();
+        if stop() {
+            return Ok(inventory);
+        }
+        let (drive, scope) =
+            split_scope(root).ok_or("MFT audit requires an absolute drive path")?;
+        let (scope_volume, scope_id) = mft_scope_identity(root)
+            .ok_or("MFT audit scope must be an exact listable directory")?;
+        let volume = open_ntfs_volume(root, drive).ok_or("could not open a fixed NTFS volume")?;
+        let volume_handle = HANDLE(volume.as_raw_handle());
+        let mut parent_buffer = vec![0_u16; 512];
+        let mut name_buffer = Vec::new();
+        let outcome = layout::scan(&volume, &stop, |record| {
+            inventory.visited += 1;
+            if !matches(record.name_bytes()) {
+                return true;
+            }
+            if stop() {
+                return false;
+            }
+            inventory.matched += 1;
+            if record.parent_ref == 0 {
+                inventory.unresolved += 1;
+                return true;
+            }
+            let Some(parent) = relative_parent(
+                volume_handle,
+                record.parent_ref,
+                &mut parent_buffer,
+                FILE_READ_ATTRIBUTES.0,
+            ) else {
+                inventory.unresolved += 1;
+                return true;
+            };
+            let Ok(relative_parent) = parent.strip_prefix(&scope) else {
+                return true;
+            };
+            let units = || wide_units(record.name_bytes());
+            if record.file_ref == 0 || !ordinary_name(units()) {
+                inventory.unresolved += 1;
+                return true;
+            }
+            name_buffer.clear();
+            name_buffer.extend(units());
+            !stop()
+                && visit(AuditName {
+                    relative: relative_parent.join(OsString::from_wide(&name_buffer)),
+                    file_ref: record.file_ref,
+                    parent_ref: record.parent_ref,
+                    attributes: record.attributes,
+                })
+        })
+        .map_err(|error| error.to_string())?;
+        inventory.complete = outcome == layout::ScanOutcome::Complete;
+        if inventory.complete && mft_scope_identity(root) != Some((scope_volume, scope_id)) {
+            return Err("MFT audit scope changed during enumeration".into());
+        }
+        Ok(inventory)
+    }
+
     pub(in crate::search) fn candidates(
         root: &Path,
         options: ListingOptions,
@@ -204,7 +300,12 @@ mod native {
                 return false;
             }
             lookups += 1;
-            let Some(parent) = relative_parent(volume_handle, parent, &mut parent_name) else {
+            let Some(parent) = relative_parent(
+                volume_handle,
+                parent,
+                &mut parent_name,
+                FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
+            ) else {
                 #[cfg(feature = "search-perf")]
                 unresolved.set(unresolved.get() + 1);
                 return true;
@@ -421,7 +522,12 @@ mod native {
         Some(unsafe { std::slice::from_raw_parts(output.as_ptr().cast(), written) })
     }
 
-    fn relative_parent(volume: HANDLE, parent: u64, buffer: &mut Vec<u16>) -> Option<PathBuf> {
+    fn relative_parent(
+        volume: HANDLE,
+        parent: u64,
+        buffer: &mut Vec<u16>,
+        access: u32,
+    ) -> Option<PathBuf> {
         let mut id = FILE_ID_DESCRIPTOR {
             dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: FileIdType,
@@ -434,7 +540,7 @@ mod native {
             OpenFileById(
                 volume,
                 &id,
-                FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,

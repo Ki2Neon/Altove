@@ -147,6 +147,16 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 `-MftHardLink` を併用すると、乱数名の一致対象を別名のハードリンクにする。MFT が検証した別名のパスは、フォルダー列挙と MFT の確定結果で照合する。レポートには元ファイルと別名の両方のパスを記録する。
 
+### C:\ で MFT の検索結果を全件照合
+
+上と同じ `search-perf` ビルドを使い、すでに管理者権限で開いている PowerShell から実行する。
+
+```powershell
+& ./tests/perf/Compare-MftInventory.ps1 -Binary ./target/search-perf-build/release/altove.exe
+```
+
+GUI を起動せず、乱数名のハードリンク1件と該当なしを、MFT の全件列挙と標準権限のフォルダー列挙で照合する。試行ごとの上限は既定で180秒。`target/mft-inventory` 配下の `report.json` に、実行ファイルの SHA-256、各方式の時間、件数、パス集合のダイジェストと判定が残る。USN ジャーナルや検索範囲の安定性を確認できない試行は判定保留になる。
+
 ## Windows での測定例
 
 Ryzen 7 7800X3D（8 コア・16 論理プロセッサ）、NTFS、既定のメモリ上限を使った Altove Release と Everything 1.4.1.1028 の分離フォルダー索引。1 条件につき 60 回測定し、全試行で結果パスの集合が一致した。表の各範囲は 10 条件それぞれの p95 の最小値と最大値。

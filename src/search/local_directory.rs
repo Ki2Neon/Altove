@@ -41,6 +41,12 @@ pub(super) fn read_mft_candidate(path: &Path) -> io::Result<LocalDirectory> {
         .map(|directory| LocalDirectory(Directory::Native(directory)))
 }
 
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) fn read_mft_candidate_identified(path: &Path) -> io::Result<LocalDirectory> {
+    windows_directory::NativeDirectory::open_exact_identified(path)
+        .map(|directory| LocalDirectory(Directory::Native(directory)))
+}
+
 #[cfg(windows)]
 pub(super) use windows_directory::{file_id, link_parents, mft_scope_identity};
 
@@ -95,6 +101,14 @@ impl Iterator for LocalDirectory {
 }
 
 impl LocalDirectory {
+    #[cfg(all(windows, feature = "search-perf"))]
+    pub(super) fn mft_candidate_directory_identity(&self) -> Option<(u64, u64)> {
+        let Directory::Native(directory) = &self.0 else {
+            return None;
+        };
+        directory.directory_identity()
+    }
+
     pub(super) fn map_next<R>(
         &mut self,
         consume: impl FnOnce(DirectoryRow<'_>) -> R,
@@ -588,6 +602,16 @@ mod windows_directory {
             Self::open_path(path, false, true)
         }
 
+        #[cfg(feature = "search-perf")]
+        pub(super) fn open_exact_identified(path: &Path) -> io::Result<Self> {
+            Self::open_path(path, true, true)
+        }
+
+        #[cfg(feature = "search-perf")]
+        pub(super) fn directory_identity(&self) -> Option<(u64, u64)> {
+            self.file.as_ref().and_then(file_identity)
+        }
+
         fn open_path(path: &Path, with_ids: bool, exact: bool) -> io::Result<Self> {
             let (buffer_size, flags) = enumeration_options();
             let file = open_listable(path, flags, exact)?;
@@ -1006,6 +1030,19 @@ mod windows_directory {
             fs::write(&representative, b"linked").unwrap();
             fs::hard_link(&representative, right.join("alias.txt")).unwrap();
             let expected = file_id(&representative).unwrap();
+            #[cfg(feature = "search-perf")]
+            for (parent, name) in [(&left, "source.txt"), (&right, "alias.txt")] {
+                let mut listing = super::super::read_mft_candidate_identified(parent).unwrap();
+                assert_eq!(
+                    listing.mft_candidate_directory_identity(),
+                    mft_scope_identity(parent)
+                );
+                let alias = std::iter::from_fn(|| listing.next_identified())
+                    .map(Result::unwrap)
+                    .find(|(entry, _)| entry.name == name)
+                    .expect("find the hard-link entry in its own parent");
+                assert_eq!(alias.1, Some(expected));
+            }
             assert_eq!(
                 link_parents(&fixture.0, &representative, expected),
                 Some(vec![left.clone(), right])
