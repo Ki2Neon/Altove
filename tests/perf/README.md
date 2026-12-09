@@ -151,7 +151,7 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 `-MftHardLink` を併用すると、乱数名の一致対象を別名のハードリンクにする。MFT が検証した別名のパスは、フォルダー列挙と MFT の確定結果で照合する。レポートには元ファイルと別名の両方のパスを記録する。
 
-`-CompareMft -CompareMftFinal` を指定すると、正規表現を使わず、乱数名そのものを入力して MFT による全件確定を比較する。入力の途中で実行された検索は計測対象から除外する。MFT の試行は、件数の合う `search_mft_final complete` が確定描画より先に記録された場合に集計する。`mft_final_at_most_1s` は、全組の確定結果がフォルダー列挙と一致し、MFT の各試行が入力から確定描画まで1秒以内だった場合に有効となる。フォルダー列挙へ戻った試行もパス・順位を照合し、`directory_fallback` として時間を別集計する。1秒を超えた試行、フォールバック、照合失敗があれば、レポートを書き出した後に失敗として終了する。
+`-CompareMft -CompareMftFinal` を指定すると、乱数名を通常検索に入力して MFT による全件確定を比較する。通常の名前・パス検索は、空白で分けたすべての語を検索対象に含む項目を返す。入力の途中で実行された検索は計測対象から除外する。MFT の試行は、件数の合う `search_mft_final complete` が確定描画より先に記録された場合に集計する。`mft_final_at_most_1s` は、全組の確定結果がフォルダー列挙と一致し、MFT の各試行が入力から確定描画まで1秒以内だった場合に有効となる。フォルダー列挙へ戻った試行もパス・順位を照合し、`directory_fallback` として時間を別集計する。1秒を超えた試行、フォールバック、照合失敗があれば、レポートを書き出した後に失敗として終了する。
 
 既定の試行では通常ユーザーから見える完全一致1件と不一致を比較する。MFT での確定上限は100件。上限超過、変更検知、期限超過は通常検索で確定する。アクセス権で除外したフォルダーの総数は、MFT で確定した試行では未計測と表示する。
 
@@ -165,7 +165,7 @@ cargo build --locked --release --features search-perf --target-dir target/search
 & ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -CompareMftPrepared -Binary ./target/search-perf-build/release/altove.exe
 ```
 
-`-MftMultiple` を追加すると、異なるフォルダーにある同名の完全一致2件と、ファイル名の空白区切り語が一致する1件を検索する。語の一部だけが一致するファイルも置き、除外されることを件数で確認する。全3件のパスと順位はフォルダー列挙のダイジェストと比較する。`-MftHardLink` を併用した場合、同名の2件は同じファイル実体への別パスになる。準備済み MFT でも同じ条件を使える。
+`-MftMultiple` を追加すると、異なるフォルダーにある同名の完全一致2件、空白で区切られた部分一致1件、名前の途中に検索語が続けて含まれる部分一致1件を検索する。検索語の末尾だけが異なるファイルも置き、除外を件数で確認する。全4件のパスと順位はフォルダー列挙のダイジェストと比較する。`-MftHardLink` を併用した場合、同名の2件は同じファイル実体への別パスになる。準備済み MFT でも同じ条件を使える。
 
 ```powershell
 & ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -MftMultiple -MftHardLink -Binary ./target/search-perf-build/release/altove.exe
@@ -187,8 +187,11 @@ GUI を起動せず、乱数名のハードリンク1件と該当なしを、MFT
 
 `-CompareNamespace` を付けると、MFT の親ディレクトリ ID から候補のパスを復元する方式も照合する。索引構築時間、索引サイズ、ディレクトリ数、パスの復元から候補確認までの時間を記録する。両方のスイッチを指定すると、同じ乱数名を使って直接列挙、常駐索引、親 ID によるパス復元の3方式で結果のダイジェストを照合する。常駐索引と親 ID によるパス復元の試行では検索メモリの設定上限を解除する。
 
+`-CompareParallel` は MFT の読み出しと複数ワーカーでのバッチ解析を組み合わせる方式を追加する。直接列挙と並列解析のそれぞれで、標準権限のフォルダー列挙と結果が一致することを検証し、両方式のダイジェストも照合する。MFT の読み出しと候補確認にかかった時間は `trials[].audit.mft_all_ms`、プロセス起動と標準権限の照合も含む全体の時間は `trials[].process_wall_ms` に記録する。各方式は別プロセスで順に動く。Windows のファイルキャッシュは試行間で共有される。
+
 ```powershell
 & ./tests/perf/Compare-MftInventory.ps1 -Binary ./target/search-perf-build/release/altove.exe -CompareResident -CompareNamespace
+& ./tests/perf/Compare-MftInventory.ps1 -Binary ./target/search-perf-build/release/altove.exe -CompareParallel
 ```
 
 管理者権限のない環境でも、乱数名320万件を使ってメモリ内の初回一致、全候補の照合、不一致と、索引構築・使用量を測定できる。

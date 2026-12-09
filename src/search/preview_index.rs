@@ -8,8 +8,8 @@ use std::{
 };
 
 use super::{
-    Entry, EntryKind, Event, ListingOptions, MatchPlan, Options, Outcome, Rank, Request, RowOrder,
-    Source, Target, Top, catalogue, completion, disk_index, entry_text, mft, mft_preview_enabled,
+    Entry, Event, ListingOptions, MatchPlan, Options, Outcome, Rank, Request, RowOrder, Source,
+    Target, Top, catalogue, completion, disk_index, entry_text, mft, mft_preview_enabled,
     name_index, open_tree_directory, path_query, tree_folder, visible_tree_entry,
 };
 
@@ -170,7 +170,7 @@ fn render_candidate_batch(job: Job) {
     {
         return;
     }
-    let Ok(plan) = MatchPlan::new(&query, request.options, request.spec.target) else {
+    let Ok(plan) = MatchPlan::new(&query, request.options) else {
         return;
     };
     let literal = candidate_literal(&query, request.options, &plan);
@@ -193,11 +193,8 @@ fn render_candidate_batch(job: Job) {
             } else {
                 relative.file_name()
             };
-            // Use the live kind to confirm the match after the name pre-check.
             if let Some(expected) = expected
-                && mode
-                    .rank_in_order(RowOrder::base(checked), &expected.to_string_lossy(), true)
-                    .is_some()
+                && mode.score(&expected.to_string_lossy()).is_some()
                 && seen.insert(relative.clone())
             {
                 checked += 1;
@@ -211,7 +208,6 @@ fn render_candidate_batch(job: Job) {
                     && let Some(rank) = mode.rank_in_order(
                         RowOrder::base(checked),
                         &entry_text(&entry, request.spec.target, Some(root)),
-                        entry.kind == EntryKind::File,
                     )
                 {
                     #[cfg(feature = "search-perf")]
@@ -335,6 +331,8 @@ fn verify_with(
 
 #[cfg(all(test, windows))]
 mod tests {
+    use crate::browser::EntryKind;
+
     use std::{
         fs::{self, OpenOptions},
         os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
@@ -449,22 +447,23 @@ mod tests {
     }
 
     #[test]
-    fn preview_seeds_unordered_terms_with_one_required_word() {
+    fn preview_seeds_unordered_substrings_with_one_required_term() {
         let query = "Q3\u{3000}報告";
         let options = Options::default();
-        let plan = MatchPlan::new(query, options, Target::Name).unwrap();
+        let plan = MatchPlan::new(query, options).unwrap();
         assert_eq!(candidate_literal(query, options, &plan), "報告");
         assert!(
             plan.matcher()
-                .rank_in_order(RowOrder::base(0), "報告 Q3.txt", true)
+                .rank_in_order(RowOrder::base(0), "月次報告-Q30.txt")
                 .is_some()
         );
+        assert!(plan.matcher().score("月次報告.txt").is_none());
 
         let options = Options {
             whole_word: true,
             ..options
         };
-        let plan = MatchPlan::new(query, options, Target::Name).unwrap();
+        let plan = MatchPlan::new(query, options).unwrap();
         assert_eq!(candidate_literal(query, options, &plan), query);
     }
 

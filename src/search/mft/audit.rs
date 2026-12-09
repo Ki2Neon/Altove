@@ -16,7 +16,7 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::search::{
-    Entry, EntryKind, ListingOptions, MatchPlan, Options, RowOrder, Target, catalogue, journal,
+    Entry, ListingOptions, MatchPlan, Options, RowOrder, catalogue, journal,
     local_directory::{self, ChildPaths, DirectoryName},
     tree_folder, visible_tree_entry, walk_tree,
 };
@@ -46,6 +46,7 @@ pub(in crate::search) fn run_worker(
             let (code, mut result) = audit(&root, &term, mode);
             result["mode"] = json!(match mode {
                 AuditMode::Stream => "stream",
+                AuditMode::Parallel => "parallel",
                 AuditMode::Resident => "resident",
                 AuditMode::Namespace => "namespace",
             });
@@ -71,6 +72,7 @@ fn parse_args(
     let term = arguments.next()?.into_string().ok()?;
     let mode = match arguments.next() {
         None => AuditMode::Stream,
+        Some(flag) if flag == "--parallel" => AuditMode::Parallel,
         Some(flag) if flag == "--resident" => AuditMode::Resident,
         Some(flag) if flag == "--namespace" => AuditMode::Namespace,
         Some(_) => return None,
@@ -110,7 +112,7 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
     }
 
     let options = ListingOptions::default();
-    let Ok(plan) = MatchPlan::new(term, Options::default(), Target::Name) else {
+    let Ok(plan) = MatchPlan::new(term, Options::default()) else {
         return rejection(2, "invalid_arguments", "invalid_name_term");
     };
     let started = Instant::now();
@@ -134,11 +136,7 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
                     attribute_disagreements +=
                         u64::from(entry.metadata.attributes != name.attributes);
                     if mft_match
-                        .rank_in_order(
-                            RowOrder::base(0),
-                            &entry.name.to_string_lossy(),
-                            entry.kind == EntryKind::File,
-                        )
+                        .rank_in_order(RowOrder::base(0), &entry.name.to_string_lossy())
                         .is_some()
                         && !mft.record(root, &entry.path, started)
                     {
@@ -183,11 +181,7 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
             |order, entry| {
                 ordinary.visited += 1;
                 if normal_match
-                    .rank_in_order(
-                        RowOrder::base(order),
-                        &entry.name.to_string_lossy(),
-                        entry.kind == EntryKind::File,
-                    )
+                    .rank_in_order(RowOrder::base(order), &entry.name.to_string_lossy())
                     .is_some()
                     && !ordinary.record(root, &entry.path, started)
                 {
@@ -563,6 +557,10 @@ mod tests {
         assert_eq!(
             parse(&[r"C:\", "　報告  "]),
             Some((PathBuf::from(r"C:\"), "報告".into(), AuditMode::Stream))
+        );
+        assert_eq!(
+            parse(&[r"C:\", "報告", "--parallel"]),
+            Some((PathBuf::from(r"C:\"), "報告".into(), AuditMode::Parallel))
         );
         assert_eq!(
             parse(&[r"C:\", "報告", "--resident"]),

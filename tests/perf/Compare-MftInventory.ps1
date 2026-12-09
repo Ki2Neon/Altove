@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string] $Binary,
     [ValidateRange(10, 600)][int] $TimeoutSeconds = 180,
     [switch] $CompareResident,
-    [switch] $CompareNamespace
+    [switch] $CompareNamespace,
+    [switch] $CompareParallel
 )
 
 $ErrorActionPreference = 'Stop'
@@ -48,14 +49,15 @@ $cases = @(
 $modes = @('stream')
 if ($CompareResident) { $modes += 'resident' }
 if ($CompareNamespace) { $modes += 'namespace' }
+if ($CompareParallel) { $modes += 'parallel' }
 
 function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial, [string] $Mode) {
     $start = [Diagnostics.ProcessStartInfo]::new($pinned)
     $start.ArgumentList.Add('--audit-mft-names')
     $start.ArgumentList.Add($scope)
     $start.ArgumentList.Add($Case.query)
+    if ($Mode -cne 'stream') { $start.ArgumentList.Add("--$Mode") }
     if ($Mode -cin 'resident', 'namespace') {
-        $start.ArgumentList.Add("--$Mode")
         $start.Environment['ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY'] = '1'
     }
     $start.WorkingDirectory = $Trial.FullName
@@ -131,6 +133,10 @@ function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial, [string] $Mode) {
         } elseif ($audit.mft_rows -ne $Case.rows -or $audit.ordinary_rows -ne $Case.rows) {
             $result.status = 'mismatch'
             $result.reason = 'The matching path count differs from the fixture.'
+        } elseif ($CompareParallel -and $Mode -cin 'stream', 'parallel' -and
+            ($audit.mft_all_ms -le 0 -or ![double]::IsFinite($audit.mft_all_ms))) {
+            $result.status = 'error'
+            $result.reason = 'The layout audit did not report its elapsed time.'
         } elseif ($Mode -ceq 'resident' -and
             ($audit.resident.bytes -le 0 -or $audit.resident.build_ms -le 0 -or $audit.resident.query_ms -le 0)) {
             $result.status = 'error'
@@ -176,6 +182,7 @@ $report = Join-Path $run.FullName 'report.json'
     status = $status; scope = $scope; started_from_elevated_shell = $true; timeout_seconds = $TimeoutSeconds
     compared_resident = $CompareResident.IsPresent
     compared_namespace = $CompareNamespace.IsPresent
+    compared_parallel = $CompareParallel.IsPresent
     binary = $original; pinned_binary = $pinned
     fixture = [ordered]@{ source_path = $source; alias_path = $aliasPath; missing_name = $missingName }
     trials = $trials

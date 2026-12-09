@@ -27,6 +27,9 @@ use windows::{
     core::Error,
 };
 
+#[cfg(feature = "search-perf")]
+use rayon::{ThreadPool, prelude::*};
+
 const BATCH_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 8 * BATCH_BYTES;
 const PIPELINE_BUFFERS: usize = 2;
@@ -116,6 +119,25 @@ fn background_priority() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
 }
 
+/// Shares validation and name matching across an existing search pool. Only
+/// the calling thread receives matches, so it can apply the caller's token.
+#[cfg(feature = "search-perf")]
+pub(super) fn scan_matching_parallel(
+    volume: &OwnedHandle,
+    pool: &ThreadPool,
+    stop: impl Fn() -> bool,
+    matches: impl Fn(&[u8]) -> bool + Sync,
+    visit: impl FnMut(LayoutName<'_>) -> bool,
+) -> Result<(ScanOutcome, u64), LayoutError> {
+    scan_matching_with(
+        |restart, output| read_layout(volume, restart, output),
+        pool,
+        stop,
+        matches,
+        visit,
+    )
+}
+
 enum ReadBatch {
     Data(usize),
     Grow,
@@ -140,17 +162,33 @@ fn scan_with(
     stop: impl Fn() -> bool,
     mut visit: impl FnMut(LayoutName<'_>) -> bool,
 ) -> Result<ScanOutcome, LayoutError> {
+    scan_batches(read, PIPELINE_BUFFERS, &stop, |incoming, recycle| {
+        consume_batches(incoming, recycle, &stop, &mut visit)
+    })
+}
+
+fn scan_batches(
+    read: impl FnMut(bool, &mut [u64]) -> Result<ReadBatch, LayoutError> + Send,
+    buffers: usize,
+    stop: &impl Fn() -> bool,
+    consume: impl FnOnce(
+        &flume::Receiver<Batch>,
+        &flume::Sender<Vec<u64>>,
+    ) -> Result<Option<ScanOutcome>, LayoutError>,
+) -> Result<ScanOutcome, LayoutError> {
     if stop() {
         return Ok(ScanOutcome::Stopped);
     }
     thread::scope(|scope| {
-        let (recycle, reusable) = flume::bounded(PIPELINE_BUFFERS);
-        let (outgoing, incoming) = flume::bounded(PIPELINE_BUFFERS - 1);
+        let (recycle, reusable) = flume::bounded(buffers);
+        let (outgoing, incoming) = flume::bounded(buffers - 1);
         let producer = thread::Builder::new()
             .name("altove-mft-layout".into())
-            .spawn_scoped(scope, move || produce_batches(read, reusable, outgoing))
+            .spawn_scoped(scope, move || {
+                produce_batches(read, buffers, reusable, outgoing)
+            })
             .map_err(LayoutError::Worker)?;
-        let consumed = consume_batches(&incoming, &recycle, &stop, &mut visit);
+        let consumed = consume(&incoming, &recycle);
         // Closing both ends releases a worker waiting on the queue or on a
         // free buffer. A synchronous call already underway must finish.
         drop(incoming);
@@ -170,10 +208,11 @@ fn scan_with(
 
 fn produce_batches(
     mut read: impl FnMut(bool, &mut [u64]) -> Result<ReadBatch, LayoutError>,
+    buffers: usize,
     reusable: flume::Receiver<Vec<u64>>,
     outgoing: flume::Sender<Batch>,
 ) -> Result<ScanOutcome, LayoutError> {
-    let mut initial = std::iter::repeat_with(Vec::new).take(PIPELINE_BUFFERS);
+    let mut initial = std::iter::repeat_with(Vec::new).take(buffers);
     let mut restart = true;
     while let Some(mut output) = initial.next().or_else(|| reusable.recv().ok()) {
         loop {
@@ -223,6 +262,116 @@ fn consume_batches(
     Ok(Some(ScanOutcome::Stopped))
 }
 
+#[cfg(feature = "search-perf")]
+fn scan_matching_with(
+    read: impl FnMut(bool, &mut [u64]) -> Result<ReadBatch, LayoutError> + Send,
+    pool: &ThreadPool,
+    stop: impl Fn() -> bool,
+    matches: impl Fn(&[u8]) -> bool + Sync,
+    mut visit: impl FnMut(LayoutName<'_>) -> bool,
+) -> Result<(ScanOutcome, u64), LayoutError> {
+    const MAX_PARALLEL_BATCHES: usize = 8;
+    let width = pool.current_num_threads().min(MAX_PARALLEL_BATCHES);
+    let mut visited = 0;
+    let outcome = scan_batches(read, width + 1, &stop, |incoming, recycle| {
+        let mut group = Vec::with_capacity(width);
+        while !stop() {
+            match incoming.recv_timeout(CANCEL_POLL) {
+                Ok(first) => group.push(first),
+                Err(flume::RecvTimeoutError::Timeout) => continue,
+                Err(flume::RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+            // Workers take the available backlog without delaying the first
+            // batch for the sake of a fuller group.
+            group.extend(incoming.try_iter().take(width - 1));
+            if !visit_matching_group(&group, pool, &stop, &matches, &mut visit, &mut visited)? {
+                return Ok(Some(ScanOutcome::Stopped));
+            }
+            for batch in group.drain(..) {
+                let _ = recycle.send(batch.output);
+            }
+        }
+        Ok(Some(ScanOutcome::Stopped))
+    })?;
+    Ok((outcome, visited))
+}
+
+#[cfg(feature = "search-perf")]
+const MAX_BATCH_MATCHES: usize = 512;
+
+#[cfg(feature = "search-perf")]
+struct MatchingBatch<'a> {
+    visited: u64,
+    names: Vec<LayoutName<'a>>,
+}
+
+#[cfg(feature = "search-perf")]
+fn match_batch<'a>(
+    batch: &'a Batch,
+    matches: &impl Fn(&[u8]) -> bool,
+) -> Result<Option<MatchingBatch<'a>>, LayoutError> {
+    // A narrow query needs a small buffer of names per kernel batch. A dense
+    // prefilter falls back without letting the parallel stage grow unchecked.
+    let mut result = MatchingBatch {
+        visited: 0,
+        names: Vec::new(),
+    };
+    let complete = decode_batch(batch.bytes(), &|| false, &mut |name| {
+        result.visited += 1;
+        if matches(name.name_bytes()) {
+            if result.names.len() == MAX_BATCH_MATCHES {
+                return false;
+            }
+            result.names.push(name);
+        }
+        true
+    })?;
+    Ok(complete.then_some(result))
+}
+
+#[cfg(feature = "search-perf")]
+fn visit_matching_group(
+    group: &[Batch],
+    pool: &ThreadPool,
+    stop: &impl Fn() -> bool,
+    matches: &(impl Fn(&[u8]) -> bool + Sync),
+    visit: &mut impl FnMut(LayoutName<'_>) -> bool,
+    visited: &mut u64,
+) -> Result<bool, LayoutError> {
+    if stop() {
+        return Ok(false);
+    }
+    let mut emit = |batch: MatchingBatch<'_>| {
+        if stop() {
+            return false;
+        }
+        *visited += batch.visited;
+        for name in batch.names {
+            if stop() || !visit(name) {
+                return false;
+            }
+        }
+        !stop()
+    };
+    if let [batch] = group {
+        return Ok(match_batch(batch, matches)?.is_some_and(emit));
+    }
+
+    // Indexed collection preserves source order even when a later batch
+    // finishes first. No permission check runs until validation completes.
+    let batches = pool.install(|| {
+        group
+            .par_iter()
+            .map(|batch| match_batch(batch, matches))
+            .collect::<Vec<_>>()
+    });
+    let batches = batches.into_iter().collect::<Result<Vec<_>, _>>()?;
+    if batches.iter().any(Option::is_none) {
+        return Ok(false);
+    }
+    Ok(batches.into_iter().flatten().all(&mut emit))
+}
+
 fn read_layout(
     volume: &OwnedHandle,
     restart: bool,
@@ -267,10 +416,10 @@ fn reserve_batch(output: &mut Vec<u64>, bytes: usize) -> Result<(), LayoutError>
     Ok(())
 }
 
-fn decode_batch(
-    batch: &[u8],
+fn decode_batch<'a>(
+    batch: &'a [u8],
     stop: &impl Fn() -> bool,
-    visit: &mut impl FnMut(LayoutName<'_>) -> bool,
+    visit: &mut impl FnMut(LayoutName<'a>) -> bool,
 ) -> Result<bool, LayoutError> {
     let count = number(batch, offset_of!(QUERY_FILE_LAYOUT_OUTPUT, FileEntryCount))? as usize;
     let first = number(batch, offset_of!(QUERY_FILE_LAYOUT_OUTPUT, FirstFileOffset))? as usize;
@@ -304,10 +453,10 @@ fn decode_batch(
     Ok(true)
 }
 
-fn decode_names(
-    file: &[u8],
+fn decode_names<'a>(
+    file: &'a [u8],
     stop: &impl Fn() -> bool,
-    visit: &mut impl FnMut(LayoutName<'_>) -> bool,
+    visit: &mut impl FnMut(LayoutName<'a>) -> bool,
 ) -> Result<bool, LayoutError> {
     if file.len() < FILE_BYTES
         || number(file, offset_of!(FILE_LAYOUT_ENTRY, Version))? != FILE_VERSION
@@ -489,6 +638,236 @@ mod tests {
             *word = u64::from_le_bytes(encoded);
         }
         ReadBatch::Data(bytes.len())
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn owned_batch(bytes: &[u8]) -> Batch {
+        let mut output = vec![0; bytes.len().div_ceil(8)];
+        let _ = fake_batch(bytes, &mut output);
+        Batch {
+            output,
+            written: bytes.len(),
+        }
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_matching_batches_run_in_parallel_and_deliver_visible_names_in_order() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let group = [
+            owned_batch(&batch(vec![file(
+                42,
+                32,
+                &[
+                    (7, FILE_LAYOUT_NAME_ENTRY_PRIMARY, &[65]),
+                    (7, FILE_LAYOUT_NAME_ENTRY_DOS, &[88]),
+                    (8, 0, &[67]),
+                ],
+            )])),
+            owned_batch(&batch(vec![file(9, 32, &[(11, 0, &[66]), (11, 0, &[68])])])),
+        ];
+        let (finished_later_batch, later_batch_finished) = flume::bounded(1);
+        let worker_mask = AtomicUsize::new(0);
+        let caller = thread::current().id();
+        let mut visited = 0;
+        let mut matched = Vec::new();
+        assert!(
+            visit_matching_group(
+                &group,
+                &pool,
+                &|| false,
+                &|name| {
+                    let worker = rayon::current_thread_index().unwrap();
+                    worker_mask.fetch_or(1 << worker, Ordering::Relaxed);
+                    match name[0] {
+                        b'A' => later_batch_finished
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap(),
+                        b'B' => finished_later_batch.send(()).unwrap(),
+                        _ => {}
+                    }
+                    name[0] != b'D'
+                },
+                &mut |name| {
+                    assert_eq!(thread::current().id(), caller);
+                    matched.push((name.file_ref, name.parent_ref, name.name_bytes()[0]));
+                    true
+                },
+                &mut visited,
+            )
+            .unwrap()
+        );
+        assert_eq!(worker_mask.load(Ordering::Relaxed).count_ones(), 2);
+        assert_eq!(visited, 4);
+        assert_eq!(matched, [(42, 7, b'A'), (42, 8, b'C'), (9, 11, b'B')]);
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_matching_batches_validate_unmatched_records_before_any_delivery() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let valid = batch(vec![file(1, 0, &[(7, 0, &[65])])]);
+        let mut corrupt = batch(vec![file(2, 0, &[(7, 0, &[66])])]);
+        corrupt[OUTPUT_BYTES + offset_of!(FILE_LAYOUT_ENTRY, Version)] = 2;
+        let mut visited = 0;
+        let result = visit_matching_group(
+            &[owned_batch(&valid), owned_batch(&corrupt)],
+            &pool,
+            &|| false,
+            &|name| name[0] == b'A',
+            &mut |_| panic!("a group with an invalid batch cannot emit"),
+            &mut visited,
+        );
+        assert!(matches!(result, Err(LayoutError::InvalidData)));
+        assert_eq!(visited, 0);
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_matching_batches_cancel_and_reject_dense_matches_at_the_boundary() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let bytes = batch(vec![file(1, 0, &[(7, 0, &[65])])]);
+        let cancelled = Cell::new(false);
+        let mut calls = 0;
+        let outcome = scan_matching_with(
+            |_, output| Ok(fake_batch(&bytes, output)),
+            &pool,
+            || cancelled.get(),
+            |_| true,
+            |_| {
+                calls += 1;
+                cancelled.set(true);
+                true
+            },
+        );
+        assert_eq!(outcome.unwrap().0, ScanOutcome::Stopped);
+        assert_eq!(calls, 1);
+
+        for count in [MAX_BATCH_MATCHES, MAX_BATCH_MATCHES + 1] {
+            let source = batch(
+                (1..=count)
+                    .map(|id| file(id as u64, 0, &[(7, 0, &[65])]))
+                    .collect(),
+            );
+            let mut calls = 0;
+            let mut visited = 0;
+            let complete = visit_matching_group(
+                &[owned_batch(&source)],
+                &pool,
+                &|| false,
+                &|_| true,
+                &mut |_| {
+                    calls += 1;
+                    true
+                },
+                &mut visited,
+            )
+            .unwrap();
+            assert_eq!(
+                (complete, calls, visited),
+                if count == MAX_BATCH_MATCHES {
+                    (true, count, count as u64)
+                } else {
+                    (false, 0, 0)
+                }
+            );
+        }
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    #[ignore = "release measurement with 3.2 million synthetic layout rows"]
+    fn mft_matching_layout_random_names_profile() {
+        use super::super::matcher::Needle;
+        use std::time::Instant;
+
+        const BATCH_COUNT: usize = 400;
+        const ROWS_PER_BATCH: usize = 8_000;
+        const PATTERNS: usize = 8;
+        const HIT: &str = "197f49a0eedf495fb9e16fa2b1d3f082.txt";
+        const MISS: &str = "c699c80d033c4b83af30267ca513f850.txt";
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        let templates: Vec<_> = (0..=PATTERNS)
+            .map(|pattern| {
+                let files = (0..ROWS_PER_BATCH)
+                    .map(|row| {
+                        let id = (pattern * ROWS_PER_BATCH + row + 1) as u64;
+                        let random = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(23);
+                        let name: Vec<_> = if pattern == PATTERNS && row == 0 {
+                            HIT.encode_utf16().collect()
+                        } else {
+                            format!("{random:016x}.txt").encode_utf16().collect()
+                        };
+                        file(id, 32, &[(19, 0, &name)])
+                    })
+                    .collect();
+                owned_batch(&batch(files))
+            })
+            .collect();
+        for (term, expected) in [(HIT, 1), (MISS, 0)] {
+            let needle = Needle::new(term, true);
+            for parallel in [false, true, true, false] {
+                let mut position = 0;
+                let read = |restart, output: &mut [u64]| {
+                    assert_eq!(restart, position == 0);
+                    if position == BATCH_COUNT {
+                        return Ok(ReadBatch::Eof);
+                    }
+                    let index = if position == BATCH_COUNT / 2 {
+                        PATTERNS
+                    } else {
+                        position % PATTERNS
+                    };
+                    position += 1;
+                    let source = &templates[index];
+                    output[..source.output.len()].copy_from_slice(&source.output);
+                    Ok(ReadBatch::Data(source.written))
+                };
+                let started = Instant::now();
+                let mut delivered = 0;
+                let mut first = None;
+                let mut matched = |_: LayoutName<'_>| {
+                    delivered += 1;
+                    first.get_or_insert_with(|| started.elapsed());
+                    true
+                };
+                let (outcome, visited) = if parallel {
+                    scan_matching_with(read, &pool, || false, |name| needle.matches(name), matched)
+                        .unwrap()
+                } else {
+                    let mut visited = 0;
+                    let outcome = scan_with(
+                        read,
+                        || false,
+                        |name| {
+                            visited += 1;
+                            !needle.matches(name.name_bytes()) || matched(name)
+                        },
+                    )
+                    .unwrap();
+                    (outcome, visited)
+                };
+                assert_eq!(outcome, ScanOutcome::Complete);
+                assert_eq!(visited, (BATCH_COUNT * ROWS_PER_BATCH) as u64);
+                assert_eq!(delivered, expected);
+                eprintln!(
+                    "layout parallel={parallel} rows={visited} hits={delivered} first={first:?} total={:?}",
+                    started.elapsed()
+                );
+            }
+        }
     }
 
     #[test]

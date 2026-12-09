@@ -73,7 +73,7 @@ if ($List) {
     'ActionHighlight    ライト・ダークでの赤い強調と無効・通常ボタンの描画を検証'
     'NestedSearch       階層アイコンの表示とネスト検索の切替を検証'
     'SearchHistory      検索結果からの階層移動と検索状態の復元を検証'
-    'SearchOptions      名前の完全一致・語順・拡張子と従来の検索オプションを検証'
+    'SearchOptions      名前・拡張子の部分一致、複数語と検索オプションを検証'
     'DetailsColumns     列の右クリック切替、幅の調整、自動幅と保存を検証'
     'DetailsGrid        詳細一覧の横線・縦線の濃さ、列との整列、行の選択を検証'
     'ExplorerMigration  模擬 Explorer 設定と固定フォルダーの移行、自動案内を検証'

@@ -60,6 +60,8 @@ use crate::{
     search::{INDEX_MEMORY_PRESETS_MIB, mft_resident_budget_mib, preview_index},
     startup,
 };
+#[cfg(feature = "search-perf")]
+use windows::Win32::Storage::FileSystem::WriteFile;
 
 #[cfg(feature = "search-perf")]
 use super::exact::ExactMatch;
@@ -96,7 +98,7 @@ const EXACT_REQUEST_TIME: Duration = Duration::from_millis(825);
 #[cfg(feature = "search-perf")]
 const PREPARE_EXACT_TIME: Duration = Duration::from_secs(30);
 #[cfg(feature = "search-perf")]
-const PREPARE_REPLY_TIMEOUT_MS: u32 = 32_000;
+const PREPARE_REPLY_TIME: Duration = Duration::from_secs(32);
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static CONNECTING: AtomicBool = AtomicBool::new(false);
@@ -107,10 +109,16 @@ struct Session {
     child: OwnedHandle,
     epoch: u64,
     exchange: Mutex<()>,
+    #[cfg(feature = "search-perf")]
+    usable: AtomicBool,
 }
 
 impl Session {
     fn active(&self) -> bool {
+        #[cfg(feature = "search-perf")]
+        if !self.usable.load(Ordering::Acquire) {
+            return false;
+        }
         self.epoch == EPOCH.load(Ordering::Acquire)
             && unsafe { WaitForSingleObject(startup::raw(&self.child), 0) } == WAIT_TIMEOUT
     }
@@ -154,7 +162,7 @@ impl Session {
         request: &[u8],
         stop: &impl Fn() -> bool,
         reply: &mut [u8],
-        timeout_ms: Option<u32>,
+        deadline: Instant,
         decode: impl FnOnce(&[u8]) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
         let Ok(_exchange) = self.exchange.try_lock() else {
@@ -163,23 +171,42 @@ impl Session {
         if stop() || !self.active() {
             return Ok(None);
         }
-        let pipe = startup::raw(&self.pipe);
-        startup::write(pipe, request)?;
-        let size = if let Some(timeout) = timeout_ms {
-            startup::overlapped(pipe, Some(timeout), |state| unsafe {
-                ReadFile(pipe, Some(&mut *reply), None, Some(state))
-            })?
-        } else {
-            startup::read(pipe, reply)?
+        let Some(write_timeout) = remaining_timeout_ms(Instant::now(), deadline) else {
+            return Ok(None);
         };
-        let result = decode(reply.get(..size).ok_or_else(protocol_error)?)?;
-        // Read the one terminal message even when the request was cancelled
-        // after writing it so the next owner starts at a clean boundary.
-        if stop() || !self.active() {
+        let pipe = startup::raw(&self.pipe);
+        let result = (|| {
+            let written = startup::overlapped(pipe, Some(write_timeout), |state| unsafe {
+                WriteFile(pipe, Some(request), None, Some(state))
+            })?;
+            if written != request.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            let read_timeout =
+                remaining_timeout_ms(Instant::now(), deadline).ok_or(io::ErrorKind::TimedOut)?;
+            let size = startup::overlapped(pipe, Some(read_timeout), |state| unsafe {
+                ReadFile(pipe, Some(&mut *reply), None, Some(state))
+            })?;
+            decode(reply.get(..size).ok_or_else(protocol_error)?)
+        })();
+        if result.is_err() {
+            // Keep other owners from reading a late reply after an incomplete exchange.
+            self.usable.store(false, Ordering::Release);
+        }
+        let result = result?;
+        if stop() || Instant::now() >= deadline || !self.active() {
             return Ok(None);
         }
         Ok(Some(result))
     }
+}
+
+#[cfg(feature = "search-perf")]
+fn remaining_timeout_ms(now: Instant, deadline: Instant) -> Option<u32> {
+    const MAX_FINITE_TIMEOUT: u32 = u32::MAX - 1;
+    let remaining = deadline.checked_duration_since(now)?;
+    (!remaining.is_zero())
+        .then_some(remaining.as_millis().min(u128::from(MAX_FINITE_TIMEOUT)) as u32)
 }
 
 pub(in crate::search) fn request_access(owner: isize) -> bool {
@@ -264,9 +291,18 @@ pub(super) fn exact_candidate(
     options: ListingOptions,
     term: &str,
     ignore_case: bool,
+    deadline: Instant,
     stop: impl Fn() -> bool,
 ) -> Option<Vec<ExactMatch>> {
-    request_exact(root, options, term, ignore_case, stop, QueryKind::Exact)
+    request_exact(
+        root,
+        options,
+        term,
+        ignore_case,
+        deadline,
+        stop,
+        QueryKind::Exact,
+    )
 }
 
 #[cfg(feature = "search-perf")]
@@ -288,7 +324,7 @@ pub(super) fn prepare_exact(root: &Path, options: ListingOptions, stop: impl Fn(
         &request,
         &stop,
         &mut [0],
-        Some(PREPARE_REPLY_TIMEOUT_MS),
+        Instant::now() + PREPARE_REPLY_TIME,
         decode_prepare_reply,
     ) {
         Ok(prepared) if session.active() => prepared.unwrap_or(false),
@@ -305,6 +341,7 @@ pub(super) fn prepared_exact_candidate(
     options: ListingOptions,
     term: &str,
     ignore_case: bool,
+    deadline: Instant,
     stop: impl Fn() -> bool,
 ) -> Option<Vec<ExactMatch>> {
     request_exact(
@@ -312,6 +349,7 @@ pub(super) fn prepared_exact_candidate(
         options,
         term,
         ignore_case,
+        deadline,
         stop,
         QueryKind::PreparedExact,
     )
@@ -323,13 +361,14 @@ fn request_exact(
     options: ListingOptions,
     term: &str,
     ignore_case: bool,
+    deadline: Instant,
     stop: impl Fn() -> bool,
     kind: QueryKind,
 ) -> Option<Vec<ExactMatch>> {
     let session = current_session()?;
     let request = encode_request(root, term, ignore_case, options, 0, kind)?;
     let mut reply = vec![0; MAX_REPLY_BYTES];
-    match session.single_reply(&request, &stop, &mut reply, None, decode_exact_reply) {
+    match session.single_reply(&request, &stop, &mut reply, deadline, decode_exact_reply) {
         Ok(result) if session.active() => result.flatten(),
         _ => {
             retire_session(&session);
@@ -407,6 +446,8 @@ fn connect(owner: isize, epoch: u64) -> io::Result<Session> {
         child,
         epoch,
         exchange: Mutex::new(()),
+        #[cfg(feature = "search-perf")]
+        usable: AtomicBool::new(true),
     })
 }
 
@@ -1033,6 +1074,78 @@ fn valid_relative(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_broker_exact_timeout_uses_the_remaining_finite_budget() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(900);
+        assert_eq!(remaining_timeout_ms(now, deadline), Some(900));
+        assert_eq!(
+            remaining_timeout_ms(now + Duration::from_millis(899), deadline),
+            Some(1)
+        );
+        assert_eq!(
+            remaining_timeout_ms(deadline - Duration::from_micros(500), deadline),
+            Some(0)
+        );
+        assert_eq!(remaining_timeout_ms(deadline, deadline), None);
+        assert_eq!(remaining_timeout_ms(deadline, now), None);
+        assert_eq!(
+            remaining_timeout_ms(now, now + Duration::from_millis(u64::from(u32::MAX))),
+            Some(u32::MAX - 1)
+        );
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_broker_reply_timeout_blocks_reusing_the_pipe_with_a_late_frame() {
+        let gui = unsafe { GetCurrentProcess() };
+        let identity = Identity::of(&open_token(gui, TOKEN_QUERY).unwrap()).unwrap();
+        let nonce = format!("{:032x}", unsafe { CoCreateGuid().unwrap() }.to_u128());
+        let name = wide(pipe_name(&nonce));
+        let pipe = startup::create_server(&name, &identity.sid).unwrap();
+        let client = startup::open_client(&name).unwrap();
+        if let Err(error) = startup::overlapped(startup::raw(&pipe), Some(0), |state| unsafe {
+            ConnectNamedPipe(startup::raw(&pipe), Some(state))
+        }) {
+            assert_eq!(error.code(), ERROR_PIPE_CONNECTED.to_hresult());
+        }
+        let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, std::process::id()).unwrap() };
+        let child = unsafe { OwnedHandle::from_raw_handle(child.0) };
+        let session = Session {
+            pipe,
+            child,
+            epoch: EPOCH.load(Ordering::Acquire),
+            exchange: Mutex::new(()),
+            usable: AtomicBool::new(true),
+        };
+        assert!(session.active());
+        let pending = session.single_reply(
+            b"first",
+            &|| false,
+            &mut [0],
+            Instant::now() + Duration::from_millis(200),
+            decode_prepare_reply,
+        );
+        assert!(pending.is_err());
+        assert!(!session.active());
+        let mut request = [0; 5];
+        assert_eq!(
+            startup::read(startup::raw(&client), &mut request).unwrap(),
+            5
+        );
+        assert_eq!(&request, b"first");
+        startup::write(startup::raw(&client), &[EXACT_PREPARED]).unwrap();
+        let followup = session.single_reply(
+            b"second",
+            &|| false,
+            &mut [0],
+            Instant::now() + Duration::from_secs(1),
+            decode_prepare_reply,
+        );
+        assert_eq!(followup.unwrap(), None);
+    }
 
     #[test]
     fn mft_broker_request_rejects_truncated_and_oversized_frames() {

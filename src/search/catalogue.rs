@@ -5582,7 +5582,7 @@ mod tests {
     fn live_preview_returns_a_match_while_the_catalogue_is_still_running() {
         use crate::{
             browser::RequestKey,
-            search::{MatchPlan, Options, Request, Source, Spec, Target},
+            search::{MatchPlan, Options, Request, Source, Spec},
         };
 
         let root = PathBuf::from("preview-root");
@@ -5605,7 +5605,7 @@ mod tests {
             },
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        let plan = MatchPlan::new(&request.query, request.options, Target::Name).unwrap();
+        let plan = MatchPlan::new(&request.query, request.options).unwrap();
         let preview = Arc::new(LiveSearchPreview::new(&request, &root, plan));
         let (registered, wait) = flume::bounded(1);
         let (show, visible) = flume::bounded(1);
@@ -5641,7 +5641,7 @@ mod tests {
             scope.ready.notify_all();
             assert!(reader.join().unwrap().is_none());
             assert!(scope.state.lock().unwrap().snapshot.is_none());
-            assert_eq!(first.unwrap(), root.join("Report.txt"));
+            assert_eq!(first.unwrap(), root.join("monthlyreport.txt"));
             assert!(!scope.preview_pending.load(Ordering::Relaxed));
         });
     }

@@ -1,6 +1,5 @@
 use std::{
     borrow::{Borrow, Cow},
-    cell::LazyCell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, VecDeque},
     fs, io,
@@ -969,7 +968,7 @@ fn execute(
         .map(Box::new)
         .map(Prepared::Content)
     } else {
-        MatchPlan::new(&query, request.options, request.spec.target)
+        MatchPlan::new(&query, request.options)
             .map(Prepared::Name)
             .map_err(|err| err.to_string())
     };
@@ -1104,7 +1103,7 @@ fn execute(
         }
         if !verified {
             catalogue::invalidate(root);
-            let plan = MatchPlan::new(&query, request.options, request.spec.target).ok()?;
+            let plan = MatchPlan::new(&query, request.options).ok()?;
             result = rank_tree(request, &plan, None, true, report)?;
             #[cfg(feature = "search-perf")]
             {
@@ -1169,15 +1168,15 @@ fn experimental_mft_outcome(
         return None;
     };
     let started = Instant::now();
-    let stop = || {
-        request.cancelled.load(Ordering::Relaxed) || started.elapsed() >= Duration::from_millis(900)
-    };
+    let deadline = started + Duration::from_millis(900);
+    let stop = || request.cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline;
     let candidates = mft::experimental_exact(
         root,
         *options,
         term,
         !request.options.match_case,
         mode == MftExperiment::Prepared,
+        deadline,
         &stop,
     );
     let Some(entries) = candidates.filter(|_| !stop()) else {
@@ -1189,11 +1188,7 @@ fn experimental_mft_outcome(
     let mut matcher = plan.matcher();
     if entries.iter().enumerate().any(|(index, entry)| {
         matcher
-            .rank_in_order(
-                RowOrder::base(index),
-                &entry.name.to_string_lossy(),
-                entry.kind == EntryKind::File,
-            )
+            .rank_in_order(RowOrder::base(index), &entry.name.to_string_lossy())
             .is_none()
     }) {
         eprintln!("altove_perf search_mft_final fallback candidate_changed");
@@ -1255,10 +1250,12 @@ impl LiveSearchPreview {
             }
             if self.filter.matches(entry)
                 && matcher
-                    .score_inner(
-                        &row_text(entry, self.target, Some(&self.root), &mut path_buffer),
-                        entry.kind() == EntryKind::File,
-                    )
+                    .score(&row_text(
+                        entry,
+                        self.target,
+                        Some(&self.root),
+                        &mut path_buffer,
+                    ))
                     .is_some()
             {
                 if !self.found.swap(true, Ordering::AcqRel) {
@@ -1973,7 +1970,6 @@ impl NameSearch<'_> {
                 self.request.root(),
                 path_buffer,
             ),
-            entry.kind() == EntryKind::File,
         )
     }
 }
@@ -2345,7 +2341,6 @@ enum MatchMode<'a> {
         query: &'a str,
         terms: &'a [String],
         match_case: bool,
-        target: Target,
         ascii_term: Option<AsciiTerm<'a>>,
         folded_name: String,
     },
@@ -2402,7 +2397,6 @@ enum MatchPlan {
         query: String,
         terms: Vec<String>,
         match_case: bool,
-        target: Target,
     },
     Spans {
         pattern: Regex,
@@ -2411,7 +2405,7 @@ enum MatchPlan {
 }
 
 impl MatchPlan {
-    fn new(query: &str, options: Options, target: Target) -> Result<Self, regex::Error> {
+    fn new(query: &str, options: Options) -> Result<Self, regex::Error> {
         if query.is_empty() {
             return Ok(Self::FilterOnly);
         }
@@ -2447,7 +2441,6 @@ impl MatchPlan {
             query,
             terms,
             match_case: options.match_case,
-            target,
         })
     }
 
@@ -2458,12 +2451,10 @@ impl MatchPlan {
                 query,
                 terms,
                 match_case,
-                target,
             } => MatchMode::Terms {
                 query,
                 terms,
                 match_case: *match_case,
-                target: *target,
                 ascii_term: terms
                     .first()
                     .and_then(|term| AsciiTerm::new(term, *match_case)),
@@ -2481,13 +2472,8 @@ impl MatchPlan {
 }
 
 impl MatchMode<'_> {
-    #[cfg(test)]
-    fn score(&mut self, name: &str) -> Option<(u8, u32)> {
-        self.score_inner(name, true)
-    }
-
-    fn rank_in_order(&mut self, index: RowOrder, name: &str, is_file: bool) -> Option<Rank> {
-        let (tier, score) = self.score_inner(name, is_file)?;
+    fn rank_in_order(&mut self, index: RowOrder, name: &str) -> Option<Rank> {
+        let (tier, score) = self.score(name)?;
         Some(Rank {
             tier,
             score,
@@ -2495,8 +2481,8 @@ impl MatchMode<'_> {
         })
     }
 
-    fn score_inner(&mut self, name: &str, is_file: bool) -> Option<(u8, u32)> {
-        let (query, terms, match_case, target, folded_name) = match self {
+    fn score(&mut self, name: &str) -> Option<(u8, u32)> {
+        let (query, terms, match_case, folded_name) = match self {
             Self::FilterOnly => return Some((0, 0)),
             Self::Spans {
                 pattern,
@@ -2516,7 +2502,6 @@ impl MatchMode<'_> {
                 query,
                 terms,
                 match_case,
-                target,
                 ascii_term,
                 folded_name,
             } => {
@@ -2526,7 +2511,7 @@ impl MatchMode<'_> {
                 {
                     return None;
                 }
-                (query, terms, match_case, target, folded_name)
+                (query, terms, match_case, folded_name)
             }
         };
         let comparable = if *match_case
@@ -2543,59 +2528,11 @@ impl MatchMode<'_> {
         if comparable == *query {
             return Some((3, 0));
         }
-        let extension_dot = LazyCell::new(|| {
-            if !is_file {
-                return None;
-            }
-            let extension = Path::new(comparable).extension()?.to_str()?;
-            (!extension.is_empty()).then(|| comparable.len() - extension.len() - 1)
-        });
         terms
             .iter()
-            .all(|term| contains_term(comparable, term, *target == Target::Path, || *extension_dot))
+            .all(|term| comparable.contains(term))
             .then_some((2, 0))
     }
-}
-
-fn contains_term(
-    text: &str,
-    term: &str,
-    path: bool,
-    extension_dot: impl Fn() -> Option<usize>,
-) -> bool {
-    let boundary = |character: char| {
-        character.is_whitespace()
-            || (path
-                && (character == std::path::MAIN_SEPARATOR || (cfg!(windows) && character == '/')))
-    };
-    let mut offset = 0;
-    while let Some(found) = text[offset..].find(term) {
-        let start = offset + found;
-        let end = start + term.len();
-        let previous = text[..start].chars().next_back();
-        let next = text[end..].chars().next();
-        let starts_term = previous.is_none_or(boundary);
-        let ends_term = next.is_none_or(boundary);
-        if starts_term && ends_term {
-            return true;
-        }
-        // Only an occurrence with one complete boundary can use the extension.
-        if (starts_term || ends_term)
-            && let Some(dot) = extension_dot()
-            && ((starts_term && dot == end) || (ends_term && dot + 1 == start))
-        {
-            return true;
-        }
-        // A failed occurrence can overlap one beginning after a boundary
-        // inside the term itself, for example in a repeated path component.
-        offset = start
-            + term
-                .chars()
-                .next()
-                .expect("nonempty search term")
-                .len_utf8();
-    }
-    false
 }
 
 fn is_whole_word(name: &str, start: usize, end: usize) -> bool {
@@ -2700,9 +2637,7 @@ mod tests {
     }
 
     fn add(ranking: &mut Top<usize>, mode: &mut MatchMode<'_>, index: usize, name: &str) {
-        let rank = mode
-            .rank_in_order(RowOrder::base(index), name, false)
-            .unwrap();
+        let rank = mode.rank_in_order(RowOrder::base(index), name).unwrap();
         ranking.insert(rank, index);
     }
 
@@ -2725,7 +2660,7 @@ mod tests {
             whole_word: true,
             ..Options::default()
         };
-        let plan = MatchPlan::new("cat", options, Target::Name).unwrap();
+        let plan = MatchPlan::new("cat", options).unwrap();
         let mut word = plan.matcher();
         assert_eq!(word.score("cat"), Some((3, 0)));
         for hit in ["cat.txt", "CAT.txt", "a-cat.txt", "catalog-cat.txt"] {
@@ -2745,7 +2680,7 @@ mod tests {
             regex: true,
             ..options
         };
-        let plan = MatchPlan::new("ca[tr]", regex_options, Target::Name).unwrap();
+        let plan = MatchPlan::new("ca[tr]", regex_options).unwrap();
         let mut regex = plan.matcher();
         assert!(regex.score("car.txt").is_some());
         assert!(regex.score("CAR.txt").is_none());
@@ -2757,7 +2692,6 @@ mod tests {
                 match_case: true,
                 ..Options::default()
             },
-            Target::Name,
         )
         .unwrap();
         let mut case = plan.matcher();
@@ -2794,11 +2728,11 @@ mod tests {
 
     #[test]
     fn exact_precedes_term_matches_and_results_are_bounded() {
-        let plan = MatchPlan::new("ABC", Options::default(), Target::Name).unwrap();
+        let plan = MatchPlan::new("ABC", Options::default()).unwrap();
         let mut mode = plan.matcher();
         let mut ranking = Top::new();
         assert!(mode.score("a-b-c").is_none());
-        assert!(mode.score("outside_abc").is_none());
+        assert_eq!(mode.score("outside_abc"), Some((2, 0)));
         for id in 2..250 {
             add(&mut ranking, &mut mode, id, "outside abc");
         }
@@ -2809,121 +2743,63 @@ mod tests {
     }
 
     #[test]
-    fn normal_search_requires_each_whitespace_term_and_splits_file_extensions() {
-        let plan = MatchPlan::new(" q3\u{3000}報告  ", Options::default(), Target::Name).unwrap();
+    fn normal_search_requires_each_substring_and_searches_extensions() {
+        let plan = MatchPlan::new(" q3\u{3000}報告  ", Options::default()).unwrap();
         let mut matching = plan.matcher();
-        assert_eq!(matching.score("報告 Q3.txt"), Some((2, 0)));
-        assert_eq!(matching.score("Q3\t報告.txt"), Some((2, 0)));
-        for miss in ["月次報告 Q3.txt", "報告 Q30.txt", "報告-Q3.txt", "報告.txt"] {
+        for name in [
+            "報告 Q3.txt",
+            "Q3\t報告.txt",
+            "月次報告 Q3.txt",
+            "報告 Q30.txt",
+            "報告-Q3.txt",
+        ] {
+            assert_eq!(matching.score(name), Some((2, 0)), "{name}");
+        }
+        for miss in ["報告.txt", "Q3.txt", "報 Q3告.txt"] {
             assert_eq!(matching.score(miss), None, "{miss}");
         }
-        let plan = MatchPlan::new("報告", Options::default(), Target::Name).unwrap();
+        let plan = MatchPlan::new("報告", Options::default()).unwrap();
         let mut matching = plan.matcher();
-        assert!(
-            matching
-                .rank_in_order(RowOrder::base(0), "報告.txt", true)
-                .is_some()
-        );
-        assert!(
-            matching
-                .rank_in_order(RowOrder::base(0), "報告.txt", false)
-                .is_none()
-        );
-        let plan = MatchPlan::new("TXT", Options::default(), Target::Name).unwrap();
-        assert!(plan.matcher().score("報告.txt").is_some());
-        let plan = MatchPlan::new("報告.txt", Options::default(), Target::Name).unwrap();
+        assert_eq!(matching.score("月次報告.txt"), Some((2, 0)));
+        let plan = MatchPlan::new("TX", Options::default()).unwrap();
+        assert_eq!(plan.matcher().score("報告.txt"), Some((2, 0)));
+        let plan = MatchPlan::new("報告.txt", Options::default()).unwrap();
         assert_eq!(plan.matcher().score("報告.txt"), Some((3, 0)));
     }
 
     #[test]
     fn ascii_prefilter_preserves_term_matching_and_unicode_folding() {
         let exact = Some((3, 0));
-        let term = Some((2, 0));
+        let partial = Some((2, 0));
         let cases = [
+            ("kernelrust", "KERNELRUST", [exact, None]),
             (
                 "kernelrust",
-                "KERNELRUST",
-                Target::Name,
-                true,
-                [exact, None],
+                "prefixkernelrustsuffix.txt",
+                [partial, partial],
             ),
-            (
-                "kernelrust",
-                "prefix kernelrust.txt",
-                Target::Name,
-                true,
-                [term, term],
-            ),
-            (
-                "kernelrust",
-                "prefix.kernelrust",
-                Target::Name,
-                true,
-                [term, term],
-            ),
-            (
-                "kernelrust",
-                "prefix.kernelrust",
-                Target::Name,
-                false,
-                [None, None],
-            ),
-            (
-                "kernelrust",
-                "prefixkernelrust.txt",
-                Target::Name,
-                true,
-                [None, None],
-            ),
-            (
-                "kernelrust",
-                "KernelRust",
-                Target::Name,
-                true,
-                [exact, None],
-            ),
-            ("kernelrust", "КernelRust", Target::Name, true, [None, None]),
-            (
-                "kernelrust",
-                "root/KernelRust.txt",
-                Target::Path,
-                true,
-                [term, None],
-            ),
-            (
-                "kernelrust q3",
-                "q3\u{3000}kernelrust.txt",
-                Target::Name,
-                true,
-                [term, term],
-            ),
-            (
-                "kernelrust q3",
-                "kernelrust.txt",
-                Target::Name,
-                true,
-                [None, None],
-            ),
-            ("12345678", "1234567", Target::Name, true, [None, None]),
+            ("kernelrust", "prefixKernelRust.txt", [partial, None]),
+            ("kernelrust", "KernelRust", [exact, None]),
+            ("kernelrust", "КernelRust", [None, None]),
+            ("kernelrust", "root/KernelRust.txt", [partial, None]),
+            ("kernelrust q3", "q30-kernelrust.txt", [partial, partial]),
+            ("kernelrust q3", "kernelrust.txt", [None, None]),
+            ("12345678", "1234567", [None, None]),
         ];
-        for (query, name, target, is_file, expected) in cases {
+        for (query, name, expected) in cases {
             for (match_case, expected) in [false, true].into_iter().zip(expected) {
                 let options = Options {
                     match_case,
                     ..Options::default()
                 };
-                let plan = MatchPlan::new(query, options, target).unwrap();
+                let plan = MatchPlan::new(query, options).unwrap();
                 let mut reference = plan.matcher();
                 let MatchMode::Terms { ascii_term, .. } = &mut reference else {
                     unreachable!();
                 };
                 assert!(ascii_term.take().is_some());
-                let result = plan.matcher().score_inner(name, is_file);
-                assert_eq!(
-                    result,
-                    reference.score_inner(name, is_file),
-                    "{query}, {name}"
-                );
+                let result = plan.matcher().score(name);
+                assert_eq!(result, reference.score(name), "{query}, {name}");
                 assert_eq!(result, expected, "{query}, {name}, match_case={match_case}");
             }
         }
@@ -3126,7 +3002,7 @@ mod tests {
             r"^Windows\\Tools\\.*\.exe$",
         ] {
             request.query = pattern.into();
-            let plan = MatchPlan::new(pattern, options, request.spec.target).unwrap();
+            let plan = MatchPlan::new(pattern, options).unwrap();
             let mut reporter = Reporter {
                 progress: &mut |_| {},
                 batch: &mut |_| {},
@@ -3180,7 +3056,7 @@ mod tests {
         entry.metadata.size = Some(1);
         let entries: Arc<[Entry]> = Arc::new([entry]);
         let request = listing_request("report", entries.clone());
-        let plan = MatchPlan::new("report", request.options, request.spec.target).unwrap();
+        let plan = MatchPlan::new("report", request.options).unwrap();
         let metadata = EntryMetadata {
             size: Some(2),
             ..entries[0].metadata.clone()
@@ -3238,7 +3114,7 @@ mod tests {
             ],
         };
         let request = listing_request("hit", entries.clone());
-        let plan = MatchPlan::new("hit", request.options, request.spec.target).unwrap();
+        let plan = MatchPlan::new("hit", request.options).unwrap();
         let work = NameSearch {
             request: &request,
             plan: &plan,
@@ -3303,7 +3179,7 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         let request = listing_request("abc", entries.clone());
-        let plan = MatchPlan::new("abc", request.options, request.spec.target).unwrap();
+        let plan = MatchPlan::new("abc", request.options).unwrap();
         let expected = NameSearch {
             request: &request,
             plan: &plan,
@@ -3333,11 +3209,16 @@ mod tests {
             .entries;
         assert_eq!(actual, serial);
         assert_eq!(actual[0].name, "ABC");
-        assert_eq!(actual.len(), 6);
+        assert_eq!(actual.len(), 32);
         assert!(
-            actual[1..]
+            actual[1..6]
                 .iter()
                 .all(|entry| entry.name == "prefix abc.txt")
+        );
+        assert!(
+            actual[6..]
+                .iter()
+                .all(|entry| entry.name == "prefix_abc.txt")
         );
     }
 
@@ -3364,6 +3245,8 @@ mod tests {
         request.query = "report team".into();
         assert_eq!(perform(&request, |_| {}).unwrap().entries.len(), 1);
         request.query = "tea report".into();
+        assert_eq!(perform(&request, |_| {}).unwrap().entries.len(), 1);
+        request.query = "teem report".into();
         assert!(perform(&request, |_| {}).unwrap().entries.is_empty());
 
         request.query.clear();
@@ -3466,6 +3349,7 @@ mod tests {
             "Cafe\u{301}",
             "Kelvin",
             "設計doc",
+            "計do",
             "文書 d oc",
             "👩‍💻doc",
             "hash#tag",
@@ -3477,7 +3361,7 @@ mod tests {
         case_sensitive.options.match_case = true;
         assert_index_matches_scan(&case_sensitive, &entries, &index);
         let path = name_index::Index::for_test(entries.clone(), Some(Path::new("root")));
-        for query in ["reports", "資料", "文書 資料"] {
+        for query in ["reports", "資料", "文書 資料", "por café"] {
             let mut request = listing_request(query, entries.clone());
             request.spec.target = Target::Path;
             assert_index_matches_scan(&request, &entries, &path);
@@ -3513,7 +3397,7 @@ mod tests {
     }
 
     fn assert_index_matches_scan(request: &Request, entries: &[Entry], index: &name_index::Index) {
-        let plan = MatchPlan::new(&request.query, request.options, request.spec.target).unwrap();
+        let plan = MatchPlan::new(&request.query, request.options).unwrap();
         let work = NameSearch {
             request,
             plan: &plan,
@@ -3555,7 +3439,7 @@ mod tests {
         let index = name_index::Index::for_test(entries.clone(), None);
         let mut request = listing_request(r"search-[a-z]+\.json$", entries.clone());
         request.options.regex = true;
-        let plan = MatchPlan::new(&request.query, request.options, request.spec.target).unwrap();
+        let plan = MatchPlan::new(&request.query, request.options).unwrap();
         let work = NameSearch {
             request: &request,
             plan: &plan,
@@ -3603,7 +3487,7 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         let request = listing_request("searchtarget", entries.clone());
-        let plan = MatchPlan::new(&request.query, request.options, request.spec.target).unwrap();
+        let plan = MatchPlan::new(&request.query, request.options).unwrap();
         let serial = NameSearch {
             request: &request,
             plan: &plan,
@@ -3648,8 +3532,7 @@ mod tests {
             for query in ["search", "searchtarget", "missingzzz"] {
                 let mut request = listing_request(query, entries.clone());
                 request.spec.target = target;
-                let plan =
-                    MatchPlan::new(&request.query, request.options, request.spec.target).unwrap();
+                let plan = MatchPlan::new(&request.query, request.options).unwrap();
                 let work = NameSearch {
                     request: &request,
                     plan: &plan,

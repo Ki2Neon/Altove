@@ -111,6 +111,7 @@ use native::{AuditInventory, AuditName, audit_names, capture_resident, query_res
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuditMode {
     Stream,
+    Parallel,
     Resident,
     Namespace,
 }
@@ -190,6 +191,7 @@ pub(super) fn experimental_exact(
     term: &str,
     ignore_case: bool,
     prepared: bool,
+    deadline: Instant,
     stop: &dyn Fn() -> bool,
 ) -> Option<Vec<crate::browser::Entry>> {
     use super::{local_directory::mft_scope_binding, preview_index::verify_mft_identified};
@@ -240,9 +242,9 @@ pub(super) fn experimental_exact(
     } else {
         let root_identity = mft_scope_binding(root)?;
         let relative = if prepared {
-            broker::prepared_exact_candidate(root, options, term, ignore_case, stop)
+            broker::prepared_exact_candidate(root, options, term, ignore_case, deadline, stop)
         } else {
-            broker::exact_candidate(root, options, term, ignore_case, stop)
+            broker::exact_candidate(root, options, term, ignore_case, deadline, stop)
         }?;
         read_entries(relative, root_identity)
     }
@@ -536,6 +538,26 @@ mod native {
                 build_ms,
                 resolve_ms: resolve_started.elapsed().as_secs_f64() * 1_000.0,
             });
+        } else if mode == AuditMode::Parallel {
+            let pool = crate::search::search_pool(crate::search::PARALLEL_THRESHOLD)
+                .ok_or("parallel MFT layout requires more than one search thread")?;
+            let (outcome, visited) = layout::scan_matching_parallel(
+                &volume.handle,
+                pool,
+                &stop,
+                |name| needle.matches(name),
+                |record| {
+                    resolve_live(
+                        record.file_ref,
+                        record.parent_ref,
+                        record.attributes,
+                        record.name_bytes(),
+                    )
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            inventory.complete = outcome == layout::ScanOutcome::Complete;
+            inventory.visited = visited;
         } else {
             let outcome = layout::scan(&volume.handle, &stop, |record| {
                 inventory.visited += 1;

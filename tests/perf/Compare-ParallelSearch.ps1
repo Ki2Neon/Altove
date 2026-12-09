@@ -116,7 +116,8 @@ if ($CompareMft) {
     $hitRows = 1
     if ($MftMultiple) {
         # The second exact name is created after the first but sorts before it
-        # in the NTFS directory walk. The token-only hit tests the rank tier.
+        # in the NTFS directory walk. Both substring hits sort ahead of these
+        # directories, which also tests that exact matches rank first.
         $secondExactPath = Join-Path $fixtureDirectory.CreateSubdirectory('before-nested').FullName $hitName
         if ($MftHardLink) {
             $null = New-Item -ItemType HardLink -Path $secondExactPath -Target $sourcePath
@@ -126,10 +127,13 @@ if ($CompareMft) {
         }
         $tokenDirectory = $fixtureDirectory.CreateSubdirectory('00-token').FullName
         $tokenPath = Join-Path $tokenDirectory "$hitName token.bin"
-        $nonmatchPath = Join-Path $tokenDirectory "prefix${hitName}suffix.bin"
+        $embeddedPath = Join-Path $tokenDirectory "prefix${hitName}suffix.bin"
+        $nearName = $hitName.Substring(0, $hitName.Length - 1)
+        $nonmatchPath = Join-Path $tokenDirectory "prefix${nearName}different.bin"
         [IO.File]::Open($tokenPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+        [IO.File]::Open($embeddedPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
         [IO.File]::Open($nonmatchPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
-        $manifest.exact_paths = @($hitPath, $secondExactPath, $tokenPath)
+        $manifest.exact_paths = @($hitPath, $secondExactPath, $tokenPath, $embeddedPath)
         $manifest.nonmatch_path = $nonmatchPath
         $hitRows = $manifest.exact_paths.Count
     }

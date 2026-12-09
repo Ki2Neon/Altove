@@ -328,20 +328,20 @@ namespace Altove.UiTests
                 WaitForState(() => SearchResultCount(desktop, results) > previous, error);
             }
 
-            Search("報告  月次", 2, "The exact name query did not require both complete terms.");
-            Search("月次\u3000報告", 2, "Exact terms did not support reversed order and an ideographic space.");
-            Search("報告 月次 txt", 2, "The extension was not available as an exact term.");
-            Search("報告.txt", 2, "The filename with its extension was not available as an exact term.");
-            Search("月次集", 0, "A substring inside a filename term was treated as an exact match.");
+            Search("報告  月次", 4, "The name query did not require both substrings.");
+            Search("月次\u3000報告", 4, "Substring terms did not support reversed order and an ideographic space.");
+            Search("報告 月次 tx", 4, "The extension did not support partial matching.");
+            Search("報告.txt", 3, "The filename and extension did not match together.");
+            Search("月次集", 1, "A substring inside the filename was omitted.");
 
-            Search("cat", 1, "The plain query did not limit matches to the exact stem.");
+            Search("cat", 3, "The plain query did not include partial names and case variants.");
             Toggle(wholeWord, 2, "Whole-word search included a partial match or omitted a case variant.");
             Toggle(matchCase, 1, "Match case did not exclude the uppercase variant.");
             WaitForFrame(owner, artifacts, "search-whole-word-and-case", frame =>
                 On(frame, wholeWord) && On(frame, matchCase) && !On(frame, regex)
                     ? null : "The two active search options did not use the selected backgrounds.");
 
-            Toggle(wholeWord, 1, "Turning off whole-word search did not restore exact name terms.");
+            Toggle(wholeWord, 2, "Turning off whole-word search did not restore substring matching.");
             Toggle(regex, 2, "The regular expression switch did not run the search.");
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
             desktop.TypeText(owner, "[");
@@ -488,9 +488,9 @@ namespace Altove.UiTests
             WaitForState(() => SearchResultCount(desktop, 3) > prior,
                 "A deleted grandchild remained in active search results.");
             prior = SearchResultCount(desktop, 1);
-            TypeQuery($"opaque  {marker}", "search-targets-path-exact-focus");
+            TypeQuery($"paqu  {marker[..^2]}", "search-targets-path-substring-focus");
             WaitForState(() => SearchResultCount(desktop, 1) > prior,
-                "Exact path terms did not match the reversed file stem and parent directory.");
+                "Path substrings did not match both the filename and its parent directory.");
             RequireCleanExit(desktop);
         }
 
@@ -1758,8 +1758,8 @@ namespace Altove.UiTests
             const string query = "mftmatch.txt";
             string root = Directory.CreateDirectory(Path.Combine(artifacts, folderName)).FullName;
             string child = Directory.CreateDirectory(Path.Combine(root, "child")).FullName;
-            File.WriteAllText(Path.Combine(child, query), "The only exact match");
-            File.WriteAllText(Path.Combine(root, query + "9"), "Same stem, different extension");
+            File.WriteAllText(Path.Combine(child, query), "Exact nested match");
+            File.WriteAllText(Path.Combine(root, query + "9"), "Substring match");
             string settings = DraculaSettings[..^1]
                 + ",\"search_backend\":\"mft\",\"search_index_disk_gib\":0,\"show_extensions\":true}";
             using var desktop = new PrivateDesktop(executable, root, artifacts, settings,
@@ -1785,14 +1785,14 @@ namespace Altove.UiTests
                     string log = desktop.ReadStandardError();
                     return log.Contains("altove_perf search_catalogue_enumeration ")
                         && SearchFrame.Matches(log).Any(frame => frame.Groups[1].Value == "final"
-                            && frame.Groups[3].Value == "1");
-                }, "Directory enumeration did not complete with the exact nested match.");
+                            && frame.Groups[3].Value == "2");
+                }, "Directory enumeration did not return both the exact and substring match.");
                 var first = new Region(scale.Pixels(29), scale.Pixels(163), scale.Pixels(106), scale.Pixels(23));
                 var second = new Region(scale.Pixels(29), scale.Pixels(194), scale.Pixels(106), scale.Pixels(23));
                 return WaitForFrame(window, artifacts, capture, frame =>
                     first.Count(frame, DraculaInk, 32) >= scale.Pixels(10)
-                    && second.Count(frame, DraculaInk, 32) < scale.Pixels(10)
-                        ? null : "The completed search did not display a single row.");
+                    && second.Count(frame, DraculaInk, 32) >= scale.Pixels(10)
+                        ? null : "The completed search did not display both matches.");
             }
 
             void VerifyDirectoryMode(IntPtr window, string capture, bool requestMft)
@@ -1850,9 +1850,9 @@ namespace Altove.UiTests
             VisualFrame fallback = VerifyNestedSearch(window, "search-backend-fallback-result");
             var displayScale = new Scale(desktop.Client(window).Dpi);
             var name = new Region(displayScale.Pixels(49), displayScale.Pixels(163),
-                displayScale.Pixels(100), displayScale.Pixels(23));
+                displayScale.Pixels(100), displayScale.Pixels(54));
             if (name.CountDifferent(fallback, directory, 24) > displayScale.Pixels(15))
-                throw new InvalidOperationException("The fallback displayed a different result name.");
+                throw new InvalidOperationException("The fallback displayed different result names.");
             VerifyDirectoryMode(window, "search-backend-directory", requestMft: false);
             RequireCleanExit(desktop);
         }

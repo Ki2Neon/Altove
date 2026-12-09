@@ -16,8 +16,7 @@ use std::{
 use windows::Win32::Security::{GetTokenInformation, TOKEN_STATISTICS, TokenStatistics};
 
 use crate::search::{
-    EntryKind, ListingOptions, MatchPlan, Options, RESULT_LIMIT, Rank, RowOrder, Target, journal,
-    local_directory,
+    ListingOptions, MatchPlan, Options, RESULT_LIMIT, Rank, RowOrder, journal, local_directory,
 };
 use crate::startup;
 
@@ -315,7 +314,7 @@ impl ExactQuery<'_> {
             match_case: !self.ignore_case,
             ..Options::default()
         };
-        let plan = MatchPlan::new(self.term, query, Target::Name).ok()?;
+        let plan = MatchPlan::new(self.term, query).ok()?;
         let mut matcher = plan.matcher();
         let needle = Needle::new(self.term, self.ignore_case);
         let scan_stop = || (self.stop)() || proof.fence.observed_change();
@@ -340,11 +339,9 @@ impl ExactQuery<'_> {
                     }
                     // The live DFS ordinals supply the final tiebreaker. Use
                     // the same placeholder row for every matcher's rank.
-                    if let Some(rank) = matcher.rank_in_order(
-                        RowOrder::base(0),
-                        &entry.name.to_string_lossy(),
-                        entry.kind == EntryKind::File,
-                    ) {
+                    if let Some(rank) =
+                        matcher.rank_in_order(RowOrder::base(0), &entry.name.to_string_lossy())
+                    {
                         return matches.record(
                             ExactMatch {
                                 relative: candidate.relative,
@@ -371,11 +368,16 @@ impl ExactQuery<'_> {
                 &mut check,
             )?
         } else {
+            let mode = if crate::search::search_pool(crate::search::PARALLEL_THRESHOLD).is_some() {
+                AuditMode::Parallel
+            } else {
+                AuditMode::Stream
+            };
             audit_names(
                 self.root,
                 &proof.scope,
                 &needle,
-                AuditMode::Stream,
+                mode,
                 scan_stop,
                 &mut check,
             )
@@ -488,13 +490,11 @@ mod tests {
         let inventory = complete_inventory();
         assert_eq!(finish(Matches::default(), &inventory), Some(Vec::new()));
 
-        let plan = MatchPlan::new("report", Options::default(), Target::Name).unwrap();
+        let plan = MatchPlan::new("report", Options::default()).unwrap();
         let mut matcher = plan.matcher();
-        let exact = matcher
-            .rank_in_order(RowOrder::base(0), "report", false)
-            .unwrap();
+        let exact = matcher.rank_in_order(RowOrder::base(0), "report").unwrap();
         let stem = matcher
-            .rank_in_order(RowOrder::base(0), "report.txt", true)
+            .rank_in_order(RowOrder::base(0), "report.txt")
             .unwrap();
         let mut matches = Matches::default();
         let row = |relative: &str, parent_ref, file_ref| ExactMatch {
@@ -526,10 +526,10 @@ mod tests {
     #[test]
     fn exact_mft_rejects_conflicting_order_and_unbounded_matches() {
         let inventory = complete_inventory();
-        let plan = MatchPlan::new("report", Options::default(), Target::Name).unwrap();
+        let plan = MatchPlan::new("report", Options::default()).unwrap();
         let rank = plan
             .matcher()
-            .rank_in_order(RowOrder::base(0), "report", false)
+            .rank_in_order(RowOrder::base(0), "report")
             .unwrap();
         let path = |ordinal| ExactMatch {
             relative: PathBuf::from(format!(r"{ordinal}\report")),
