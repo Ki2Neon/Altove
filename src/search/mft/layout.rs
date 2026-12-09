@@ -1,7 +1,13 @@
 //! Live NTFS volume enumeration. Results stay untrusted until the caller
 //! checks the search scope, permissions, and changes during the walk.
 
-use std::{fmt, mem::offset_of};
+use std::{
+    fmt, io,
+    mem::offset_of,
+    os::windows::io::{AsRawHandle, OwnedHandle},
+    thread,
+    time::Duration,
+};
 
 use windows::{
     Win32::{
@@ -22,6 +28,8 @@ use windows::{
 
 const BATCH_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 8 * BATCH_BYTES;
+const PIPELINE_BUFFERS: usize = 2;
+const CANCEL_POLL: Duration = Duration::from_millis(10);
 const OUTPUT_BYTES: usize = size_of::<QUERY_FILE_LAYOUT_OUTPUT>();
 const FILE_BYTES: usize = size_of::<FILE_LAYOUT_ENTRY>();
 const NAME_BYTES: usize = offset_of!(FILE_LAYOUT_NAME_ENTRY, FileName);
@@ -51,6 +59,7 @@ pub(super) enum LayoutError {
     InvalidData,
     BufferLimit,
     System(Error),
+    Worker(io::Error),
 }
 
 impl fmt::Display for LayoutError {
@@ -59,6 +68,7 @@ impl fmt::Display for LayoutError {
             Self::InvalidData => formatter.write_str("invalid NTFS file layout data"),
             Self::BufferLimit => formatter.write_str("NTFS file layout buffer limit exceeded"),
             Self::System(error) => fmt::Display::fmt(error, formatter),
+            Self::Worker(error) => fmt::Display::fmt(error, formatter),
         }
     }
 }
@@ -67,63 +77,154 @@ impl fmt::Display for LayoutError {
 /// this walk. The kernel tracks its enumeration cursor on the open file.
 /// A stopped or failed scan may already have emitted a prefix of the names.
 pub(super) fn scan(
-    volume: HANDLE,
+    volume: &OwnedHandle,
+    stop: impl Fn() -> bool,
+    visit: impl FnMut(LayoutName<'_>) -> bool,
+) -> Result<ScanOutcome, LayoutError> {
+    scan_with(
+        |restart, output| read_layout(volume, restart, output),
+        stop,
+        visit,
+    )
+}
+
+enum ReadBatch {
+    Data(usize),
+    Grow,
+    Eof,
+}
+
+struct Batch {
+    output: Vec<u64>,
+    written: usize,
+}
+
+impl Batch {
+    fn bytes(&self) -> &[u8] {
+        // The producer checks the written length against this initialized,
+        // aligned buffer. It cannot overwrite these words until recycling.
+        unsafe { std::slice::from_raw_parts(self.output.as_ptr().cast(), self.written) }
+    }
+}
+
+fn scan_with(
+    read: impl FnMut(bool, &mut [u64]) -> Result<ReadBatch, LayoutError> + Send,
     stop: impl Fn() -> bool,
     mut visit: impl FnMut(LayoutName<'_>) -> bool,
 ) -> Result<ScanOutcome, LayoutError> {
     if stop() {
         return Ok(ScanOutcome::Stopped);
     }
-    let mut input = QUERY_FILE_LAYOUT_INPUT {
-        Flags: QUERY_FILE_LAYOUT_RESTART | QUERY_FILE_LAYOUT_INCLUDE_NAMES,
-        FilterType: QUERY_FILE_LAYOUT_FILTER_TYPE_NONE,
-        ..Default::default()
-    };
-    let mut output = Vec::<u64>::new();
-    reserve_batch(&mut output, BATCH_BYTES)?;
+    thread::scope(|scope| {
+        let (recycle, reusable) = flume::bounded(PIPELINE_BUFFERS);
+        let (outgoing, incoming) = flume::bounded(PIPELINE_BUFFERS - 1);
+        let producer = thread::Builder::new()
+            .name("altove-mft-layout".into())
+            .spawn_scoped(scope, move || produce_batches(read, reusable, outgoing))
+            .map_err(LayoutError::Worker)?;
+        let consumed = consume_batches(&incoming, &recycle, &stop, &mut visit);
+        // Closing both ends releases a worker waiting on the queue or on a
+        // free buffer. A synchronous call already underway must finish.
+        drop(incoming);
+        drop(recycle);
+        let produced = producer.join().unwrap_or_else(|_| {
+            Err(LayoutError::Worker(io::Error::other(
+                "NTFS file layout producer panicked",
+            )))
+        });
+        match consumed? {
+            Some(outcome) => Ok(outcome),
+            None if stop() => Ok(ScanOutcome::Stopped),
+            None => produced,
+        }
+    })
+}
 
-    while !stop() {
-        let capacity = size_of_val(output.as_slice());
-        let mut written = 0;
-        // The aligned input and output remain live for the synchronous call.
-        let result = unsafe {
-            DeviceIoControl(
-                volume,
-                FSCTL_QUERY_FILE_LAYOUT,
-                Some((&raw const input).cast()),
-                size_of::<QUERY_FILE_LAYOUT_INPUT>() as u32,
-                Some(output.as_mut_ptr().cast()),
-                capacity as u32,
-                Some(&mut written),
-                None,
-            )
-        };
-        match result {
-            Ok(()) if written as usize <= capacity => {
-                // The initialized u64 buffer has no padding. Decode only the
-                // prefix the kernel returned, using checked byte offsets.
-                let batch =
-                    unsafe { std::slice::from_raw_parts(output.as_ptr().cast(), written as usize) };
-                if !decode_batch(batch, &stop, &mut visit)? {
-                    return Ok(ScanOutcome::Stopped);
+fn produce_batches(
+    mut read: impl FnMut(bool, &mut [u64]) -> Result<ReadBatch, LayoutError>,
+    reusable: flume::Receiver<Vec<u64>>,
+    outgoing: flume::Sender<Batch>,
+) -> Result<ScanOutcome, LayoutError> {
+    let mut initial = std::iter::repeat_with(Vec::new).take(PIPELINE_BUFFERS);
+    let mut restart = true;
+    while let Some(mut output) = initial.next().or_else(|| reusable.recv().ok()) {
+        loop {
+            if outgoing.is_disconnected() {
+                return Ok(ScanOutcome::Stopped);
+            }
+            if output.is_empty() {
+                reserve_batch(&mut output, BATCH_BYTES)?;
+            }
+            let capacity = size_of_val(output.as_slice());
+            match read(restart, &mut output)? {
+                ReadBatch::Data(written) if written <= capacity => {
+                    restart = false;
+                    if outgoing.send(Batch { output, written }).is_err() {
+                        return Ok(ScanOutcome::Stopped);
+                    }
+                    break;
                 }
-                input.Flags &= !QUERY_FILE_LAYOUT_RESTART;
+                ReadBatch::Data(_) => return Err(LayoutError::InvalidData),
+                ReadBatch::Grow => reserve_batch(&mut output, capacity * 2)?,
+                ReadBatch::Eof => return Ok(ScanOutcome::Complete),
             }
-            Ok(()) => return Err(LayoutError::InvalidData),
-            Err(error) if error.code() == ERROR_HANDLE_EOF.to_hresult() => {
-                return Ok(if stop() {
-                    ScanOutcome::Stopped
-                } else {
-                    ScanOutcome::Complete
-                });
-            }
-            Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
-                reserve_batch(&mut output, capacity * 2)?;
-            }
-            Err(error) => return Err(LayoutError::System(error)),
         }
     }
     Ok(ScanOutcome::Stopped)
+}
+
+fn consume_batches(
+    incoming: &flume::Receiver<Batch>,
+    recycle: &flume::Sender<Vec<u64>>,
+    stop: &impl Fn() -> bool,
+    visit: &mut impl FnMut(LayoutName<'_>) -> bool,
+) -> Result<Option<ScanOutcome>, LayoutError> {
+    while !stop() {
+        match incoming.recv_timeout(CANCEL_POLL) {
+            Ok(batch) => {
+                if !decode_batch(batch.bytes(), stop, visit)? || stop() {
+                    return Ok(Some(ScanOutcome::Stopped));
+                }
+                // The recycle queue can hold every buffer in the pipeline.
+                let _ = recycle.send(batch.output);
+            }
+            Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+    Ok(Some(ScanOutcome::Stopped))
+}
+
+fn read_layout(
+    volume: &OwnedHandle,
+    restart: bool,
+    output: &mut [u64],
+) -> Result<ReadBatch, LayoutError> {
+    let input = QUERY_FILE_LAYOUT_INPUT {
+        Flags: QUERY_FILE_LAYOUT_INCLUDE_NAMES | (u32::from(restart) * QUERY_FILE_LAYOUT_RESTART),
+        FilterType: QUERY_FILE_LAYOUT_FILTER_TYPE_NONE,
+        ..Default::default()
+    };
+    let mut written = 0;
+    // The aligned input and output remain live for the synchronous call.
+    let result = unsafe {
+        DeviceIoControl(
+            HANDLE(volume.as_raw_handle()),
+            FSCTL_QUERY_FILE_LAYOUT,
+            Some((&raw const input).cast()),
+            size_of::<QUERY_FILE_LAYOUT_INPUT>() as u32,
+            Some(output.as_mut_ptr().cast()),
+            size_of_val(output) as u32,
+            Some(&mut written),
+            None,
+        )
+    };
+    match result {
+        Ok(()) => Ok(ReadBatch::Data(written as usize)),
+        Err(error) if error.code() == ERROR_HANDLE_EOF.to_hresult() => Ok(ReadBatch::Eof),
+        Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => Ok(ReadBatch::Grow),
+        Err(error) => Err(LayoutError::System(error)),
+    }
 }
 
 fn reserve_batch(output: &mut Vec<u64>, bytes: usize) -> Result<(), LayoutError> {
@@ -265,6 +366,11 @@ fn field<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], LayoutE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        cell::Cell,
+        collections::HashSet,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     fn put(bytes: &mut [u8], offset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -345,6 +451,110 @@ mod tests {
             output.extend_from_slice(file);
         }
         output
+    }
+
+    fn fake_batch(bytes: &[u8], output: &mut [u64]) -> ReadBatch {
+        assert!(bytes.len() <= size_of_val(output));
+        for (part, word) in bytes.chunks(8).zip(output) {
+            let mut encoded = [0; 8];
+            encoded[..part.len()].copy_from_slice(part);
+            *word = u64::from_le_bytes(encoded);
+        }
+        ReadBatch::Data(bytes.len())
+    }
+
+    #[test]
+    fn layout_pipeline_reads_ahead_with_two_buffers_and_drains_in_order() {
+        let (reading_ahead, read_started) = flume::bounded(1);
+        let mut buffers = HashSet::new();
+        let mut offset = 0_u64;
+        let mut entries = Vec::new();
+        let result = scan_with(
+            move |restart, output| {
+                buffers.insert(output.as_ptr() as usize);
+                assert!(buffers.len() <= PIPELINE_BUFFERS);
+                assert_eq!(restart, offset == 0);
+                offset += 1;
+                if offset == 2 {
+                    assert_eq!(buffers.len(), PIPELINE_BUFFERS);
+                    reading_ahead.send(()).unwrap();
+                }
+                if offset > 6 {
+                    return Ok(ReadBatch::Eof);
+                }
+                let bytes = batch(vec![file(offset, 0, &[(1, 0, &[65])])]);
+                Ok(fake_batch(&bytes, output))
+            },
+            || false,
+            |name| {
+                if entries.is_empty() {
+                    read_started.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                entries.push(name.file_ref);
+                true
+            },
+        );
+        assert_eq!(result.unwrap(), ScanOutcome::Complete);
+        assert_eq!(entries, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn layout_pipeline_errors_after_a_valid_batch_without_claiming_completion() {
+        for reader_fails in [false, true] {
+            let valid = batch(vec![file(42, 0, &[(1, 0, &[65])])]);
+            let mut sent_invalid = false;
+            let mut visited = 0;
+            let result = scan_with(
+                move |restart, output| {
+                    if restart {
+                        Ok(fake_batch(&valid, output))
+                    } else if reader_fails {
+                        Err(LayoutError::BufferLimit)
+                    } else if !sent_invalid {
+                        sent_invalid = true;
+                        Ok(fake_batch(&[0; OUTPUT_BYTES], output))
+                    } else {
+                        Ok(ReadBatch::Eof)
+                    }
+                },
+                || false,
+                |_| {
+                    visited += 1;
+                    true
+                },
+            );
+            match result {
+                Err(LayoutError::BufferLimit) => assert!(reader_fails),
+                Err(LayoutError::InvalidData) => assert!(!reader_fails),
+                other => panic!("expected a layout error after the valid batch, got {other:?}"),
+            }
+            assert_eq!(visited, 1);
+        }
+    }
+
+    #[test]
+    fn layout_pipeline_cancellation_and_visitor_stop_release_the_reader() {
+        for decline in [false, true] {
+            let valid = batch(vec![file(42, 0, &[(1, 0, &[65])])]);
+            let cancelled = Cell::new(false);
+            let reads = AtomicUsize::new(0);
+            let mut visited = 0;
+            let result = scan_with(
+                |_, output| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    Ok(fake_batch(&valid, output))
+                },
+                || cancelled.get(),
+                |_| {
+                    visited += 1;
+                    cancelled.set(!decline);
+                    !decline
+                },
+            );
+            assert_eq!(result.unwrap(), ScanOutcome::Stopped);
+            assert_eq!(visited, 1);
+            assert!((1..=PIPELINE_BUFFERS).contains(&reads.load(Ordering::Relaxed)));
+        }
     }
 
     #[test]

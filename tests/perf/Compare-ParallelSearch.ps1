@@ -12,11 +12,13 @@ param(
     [ValidateSet('clean', 'restart', 'warm')][string[]] $Phases = @('clean','restart','warm'),
     [ValidatePattern('^[a-zA-Z]$')][string] $CommonCharacter = 'q',
     [switch] $GroupedRestart,
-    [switch] $CompareMft
+    [switch] $CompareMft,
+    [switch] $MftHardLink
 )
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The private desktop benchmark needs Windows.' }
+if ($MftHardLink -and !$CompareMft) { throw 'Use -MftHardLink together with -CompareMft.' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
     $elevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
@@ -84,17 +86,25 @@ if ($CompareMft -and [IO.Path]::GetPathRoot($outputPath) -ne $scope) {
 $output = [IO.Directory]::CreateDirectory($outputPath)
 $run = $output.CreateSubdirectory((Get-Date -Format yyyyMMdd-HHmmss) + '-' + [guid]::NewGuid().ToString('N').Substring(0, 7))
 if ($CompareMft) {
-    $fixtureDirectory = $run.CreateSubdirectory('fixture').CreateSubdirectory('nested')
+    $fixtureDirectory = $run.CreateSubdirectory('fixture')
     $hitName = [guid]::NewGuid().ToString('N') + '.txt'
     $missName = [guid]::NewGuid().ToString('N') + '.txt'
-    $hitPath = Join-Path $fixtureDirectory.FullName $hitName
-    [IO.File]::Open($hitPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+    $hitPath = Join-Path $fixtureDirectory.CreateSubdirectory('nested').FullName $hitName
+    $manifest = [ordered]@{ exact_path = $hitPath; exact_name = $hitName; missing_name = $missName }
+    if ($MftHardLink) {
+        $sourcePath = Join-Path $fixtureDirectory.CreateSubdirectory('source').FullName 'opaque.bin'
+        [IO.File]::Open($sourcePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+        $null = New-Item -ItemType HardLink -Path $hitPath -Target $sourcePath
+        $manifest.hardlink_source_path = $sourcePath
+        $manifest.hardlink_alias_path = $hitPath
+    } else {
+        [IO.File]::Open($hitPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+    }
     # No proper prefix of these expressions is a valid query.
     $queries = [ordered]@{
         exact = @{ query = '(?:^' + [regex]::Escape($hitName) + '$)'; regex = $true; rows = 1 }
         miss = @{ query = '(?:^' + [regex]::Escape($missName) + '$)'; regex = $true; rows = 0 }
     }
-    $manifest = [ordered]@{ exact_path = $hitPath; exact_name = $hitName; missing_name = $missName }
 }
 $pinned = Join-Path $run.FullName 'altove-benchmark.exe'
 Copy-Item -LiteralPath $original.Path -Destination $pinned
@@ -235,6 +245,17 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
                 $sample.mft_layout_verified = $layoutVerified
                 $sample.mft_layout_scans = $layouts
             }
+            if ($MftHardLink -and $Mode -eq 'mft' -and $query.Id -eq 'exact') {
+                $verifiedDigests = @([regex]::Matches($trace,
+                    '(?m)^altove_perf search_mft_verified_path ([0-9a-f]{16})\r?$') |
+                    ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+                $sample.mft_verified_path_digests = $verifiedDigests
+                $sample.mft_hardlink_verified = $verifiedDigests.Count -eq 1 -and
+                    $verifiedDigests[0] -ceq $sample.ordered_digest
+                if (!$sample.mft_hardlink_verified) {
+                    $problems.Add("MFT did not verify the same hard-link alias as the final result; see $directory\stderr.log.")
+                }
+            }
             $sample
         }
         if ($seenPhases.Count -ne $Phases.Count) { $problems.Add("Incomplete timing at $timingPath") }
@@ -322,6 +343,9 @@ $summary = @(
                             reason = 'Missing paired samples or different final ordered result digests.' })
                     }
                 }
+                if ($MftHardLink -and $mode -eq 'mft' -and $case -eq 'exact') {
+                    $result.verified_mft_hardlink_samples = @($rows.Where({ $_.mft_hardlink_verified })).Count
+                }
                 $result
             }
         }
@@ -335,6 +359,7 @@ $result = [ordered]@{
     summary = $summary; failures = $failures; samples = $samples
 }
 if ($CompareMft) { $result.compare_mft = $true }
+if ($MftHardLink) { $result.mft_hardlink = $true }
 $result | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $report -Encoding utf8NoBOM
 Write-Output $report
 if ($failures.Count) { throw "$($failures.Count) benchmark trial(s) failed. Partial timing and artifacts are in $report." }

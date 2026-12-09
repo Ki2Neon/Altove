@@ -18,6 +18,16 @@ pub(super) struct Change {
     pub(super) hard_links: bool,
 }
 
+#[cfg(all(windows, any(test, feature = "search-perf")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NameStability {
+    Stable,
+    Changed,
+    Unavailable,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) use windows_journal::name_stability;
 #[cfg(windows)]
 pub(super) use windows_journal::{position, read};
 
@@ -38,6 +48,15 @@ mod windows_journal {
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     };
 
+    #[cfg(any(test, feature = "search-perf"))]
+    use std::time::{Duration, Instant};
+    #[cfg(any(test, feature = "search-perf"))]
+    use windows::Win32::{
+        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+        System::Ioctl::{
+            USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION,
+        },
+    };
     use windows::{
         Win32::{
             Foundation::HANDLE,
@@ -58,10 +77,17 @@ mod windows_journal {
         core::PCWSTR,
     };
 
+    #[cfg(any(test, feature = "search-perf"))]
+    use super::NameStability;
     use super::{Change, Path, Position};
 
     const MAX_RECORDS: usize = 32_768;
+    #[cfg(any(test, feature = "search-perf"))]
+    const MAX_STABILITY_TIME: Duration = Duration::from_millis(100);
     const DIRECTORY: u32 = 0x10;
+    #[cfg(any(test, feature = "search-perf"))]
+    const DATA_REASONS: u32 =
+        USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION;
     const SUBTREE_REASONS: u32 = USN_REASON_FILE_CREATE
         | USN_REASON_FILE_DELETE
         | USN_REASON_RENAME_OLD_NAME
@@ -128,8 +154,142 @@ mod windows_journal {
         Some((Position { id, offset }, first.max(lowest)))
     }
 
+    fn journal_input(id: u64) -> [u8; 40] {
+        let mut input = [0_u8; 40];
+        // READ_USN_JOURNAL_DATA_V0. Keep every reason and don't wait for more data.
+        input[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        input[32..40].copy_from_slice(&id.to_le_bytes());
+        input
+    }
+
+    #[cfg(any(test, feature = "search-perf"))]
+    fn covers_window(before: Position, after: Position, (head, oldest): (Position, i64)) -> bool {
+        before.id != 0
+            && before.id == after.id
+            && after.id == head.id
+            && 0 <= oldest
+            && oldest <= before.offset
+            && before.offset <= after.offset
+            && after.offset <= head.offset
+    }
+
     pub(in crate::search) fn position(root: &Path) -> Option<Position> {
         Some(bounds(&volume(root)?)?.0)
+    }
+
+    /// Observe the available journal records within `[before, after)`. NTFS
+    /// can aggregate repeated reasons, so this accompanies a live directory watch.
+    #[cfg(any(test, feature = "search-perf"))]
+    pub(in crate::search) fn name_stability(
+        root: &Path,
+        before: Position,
+        after: Position,
+        stop: impl Fn() -> bool,
+    ) -> NameStability {
+        name_stability_inner(root, before, after, stop).unwrap_or(NameStability::Unavailable)
+    }
+
+    #[cfg(any(test, feature = "search-perf"))]
+    fn name_stability_inner(
+        root: &Path,
+        before: Position,
+        after: Position,
+        stop: impl Fn() -> bool,
+    ) -> Option<NameStability> {
+        let started = Instant::now();
+        let expired = || stop() || started.elapsed() >= MAX_STABILITY_TIME;
+        if expired() || before.id != after.id || before.offset > after.offset {
+            return None;
+        }
+        let volume = volume(root)?;
+        if expired() || !covers_window(before, after, bounds(&volume)?) || expired() {
+            return None;
+        }
+        if before.offset == after.offset {
+            return Some(NameStability::Stable);
+        }
+
+        let mut cursor = before.offset;
+        let mut input = journal_input(before.id);
+        let mut output = vec![0_u8; 64 * 1024];
+        let mut remaining = MAX_RECORDS;
+        while cursor < after.offset {
+            if expired() {
+                return None;
+            }
+            input[..8].copy_from_slice(&cursor.to_le_bytes());
+            let used = call(
+                &volume,
+                FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
+                &input,
+                &mut output,
+            )
+            .ok()?;
+            if expired() {
+                return None;
+            }
+            let (next, stable) =
+                stability_page(&output[..used], cursor, after.offset, &mut remaining)?;
+            if !stable {
+                return Some(NameStability::Changed);
+            }
+            cursor = next;
+        }
+        let (head, oldest) = bounds(&volume)?;
+        (!expired() && cursor <= head.offset && covers_window(before, after, (head, oldest)))
+            .then_some(NameStability::Stable)
+    }
+
+    #[cfg(any(test, feature = "search-perf"))]
+    fn stability_page(
+        bytes: &[u8],
+        start: i64,
+        end: i64,
+        remaining: &mut usize,
+    ) -> Option<(i64, bool)> {
+        let (next, mut records) = bytes.split_first_chunk::<8>()?;
+        let next = i64::from_le_bytes(*next);
+        if next <= start || records.is_empty() {
+            return None;
+        }
+        let mut previous = start.checked_sub(1)?;
+        let mut stable = true;
+        while !records.is_empty() {
+            *remaining = remaining.checked_sub(1)?;
+            let (version, record, rest) = split_record(records)?;
+            records = rest;
+            let field_shift = match version {
+                2 if record.len() >= 60 => 0,
+                3 if record.len() >= 76 => 16,
+                _ => return None,
+            };
+            if u16::from_le_bytes(value(record, 6)?) != 0 {
+                return None;
+            }
+            let name_length = usize::from(u16::from_le_bytes(value(record, 56 + field_shift)?));
+            let name_offset = usize::from(u16::from_le_bytes(value(record, 58 + field_shift)?));
+            if (name_length != 0 || name_offset != 0)
+                && (!name_length.is_multiple_of(2)
+                    || !name_offset.is_multiple_of(2)
+                    || name_offset < 60 + field_shift
+                    || name_offset + name_length > record.len())
+            {
+                return None;
+            }
+            let offset = i64::from_le_bytes(value(record, 24 + field_shift)?);
+            if offset <= previous || offset >= next {
+                return None;
+            }
+            previous = offset;
+            if offset < end {
+                let reason = u32::from_le_bytes(value(record, 40 + field_shift)?);
+                let attributes = u32::from_le_bytes(value(record, 52 + field_shift)?);
+                stable &= reason & DATA_REASONS != 0
+                    && reason & !(DATA_REASONS | USN_REASON_CLOSE) == 0
+                    && attributes & (DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0;
+            }
+        }
+        Some((next, stable))
     }
 
     pub(in crate::search) fn read(
@@ -143,9 +303,7 @@ mod windows_journal {
             return None;
         }
         let mut cursor = from.offset;
-        let mut input = [0_u8; 40];
-        input[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        input[32..40].copy_from_slice(&to.id.to_le_bytes());
+        let mut input = journal_input(to.id);
         let mut output = vec![0_u8; 64 * 1024];
         let mut changes = Vec::new();
         while cursor < to.offset {
@@ -175,14 +333,10 @@ mod windows_journal {
     fn parse(mut records: &[u8], start: i64, end: i64, changes: &mut Vec<Change>) -> Option<()> {
         let mut previous = start.checked_sub(1)?;
         while !records.is_empty() {
-            let length = u32::from_le_bytes(value(records, 0)?) as usize;
-            if length < 60
-                || !length.is_multiple_of(8)
-                || u16::from_le_bytes(value(records, 4)?) != 2
-            {
+            let (version, record, rest) = split_record(records)?;
+            if version != 2 || record.len() < 60 {
                 return None;
             }
-            let (record, rest) = records.split_at_checked(length)?;
             records = rest;
             let offset = i64::from_le_bytes(value(record, 24)?);
             if offset <= previous {
@@ -205,6 +359,149 @@ mod windows_journal {
             });
         }
         Some(())
+    }
+
+    fn split_record(bytes: &[u8]) -> Option<(u16, &[u8], &[u8])> {
+        let length = u32::from_le_bytes(value(bytes, 0)?) as usize;
+        if length < 8 || !length.is_multiple_of(8) {
+            return None;
+        }
+        let (record, rest) = bytes.split_at_checked(length)?;
+        Some((u16::from_le_bytes(value(record, 4)?), record, rest))
+    }
+
+    #[cfg(test)]
+    mod stability_tests {
+        use windows::Win32::System::Ioctl::USN_REASON_BASIC_INFO_CHANGE;
+
+        use super::*;
+
+        fn record(version: u16, offset: i64, reason: u32, attributes: u32) -> Vec<u8> {
+            let shift = if version == 3 { 16 } else { 0 };
+            let length = 64 + shift;
+            let mut record = vec![0; length];
+            record[..4].copy_from_slice(&(length as u32).to_le_bytes());
+            record[4..6].copy_from_slice(&version.to_le_bytes());
+            record[24 + shift..32 + shift].copy_from_slice(&offset.to_le_bytes());
+            record[40 + shift..44 + shift].copy_from_slice(&reason.to_le_bytes());
+            record[52 + shift..56 + shift].copy_from_slice(&attributes.to_le_bytes());
+            record
+        }
+
+        #[test]
+        fn stability_ignores_only_ordinary_leaf_data_within_the_window() {
+            let content = USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION | USN_REASON_CLOSE;
+            let check = |reason, attributes| {
+                let mut page = 250_i64.to_le_bytes().to_vec();
+                page.extend(record(2, 100, reason, attributes));
+                page.extend(record(3, 175, USN_REASON_RENAME_NEW_NAME, 0));
+                stability_page(&page, 100, 175, &mut 2)
+            };
+            assert_eq!(check(content, FILE_ATTRIBUTE_NORMAL.0), Some((250, true)));
+            for reason in [
+                0,
+                USN_REASON_CLOSE,
+                USN_REASON_FILE_CREATE,
+                USN_REASON_FILE_DELETE,
+                USN_REASON_RENAME_OLD_NAME,
+                USN_REASON_RENAME_NEW_NAME,
+                USN_REASON_BASIC_INFO_CHANGE,
+                USN_REASON_HARD_LINK_CHANGE,
+                USN_REASON_REPARSE_POINT_CHANGE,
+                USN_REASON_SECURITY_CHANGE,
+                1 << 30,
+            ] {
+                let reason = if reason == 0 || reason == USN_REASON_CLOSE {
+                    reason
+                } else {
+                    content | reason
+                };
+                assert_eq!(check(reason, 0), Some((250, false)));
+            }
+            assert_eq!(check(content, DIRECTORY), Some((250, false)));
+            assert_eq!(
+                check(content, FILE_ATTRIBUTE_REPARSE_POINT.0),
+                Some((250, false))
+            );
+        }
+
+        #[test]
+        fn stability_page_rejects_malformed_or_uncovered_ranges() {
+            let mut page = 300_i64.to_le_bytes().to_vec();
+            page.extend(record(2, 100, USN_REASON_DATA_OVERWRITE, 0));
+            page.extend(record(3, 180, USN_REASON_DATA_EXTEND, 0));
+            assert_eq!(stability_page(&page, 100, 240, &mut 2), Some((300, true)));
+            assert_eq!(stability_page(&page, 100, 240, &mut 1), None);
+            assert_eq!(stability_page(&page, 101, 240, &mut 2), None);
+            assert_eq!(stability_page(&page[..8], 100, 240, &mut 2), None);
+            assert_eq!(
+                stability_page(&page[..page.len() - 1], 100, 240, &mut 2),
+                None
+            );
+            page[..8].copy_from_slice(&180_i64.to_le_bytes());
+            assert_eq!(stability_page(&page, 100, 240, &mut 2), None);
+            page[..8].copy_from_slice(&300_i64.to_le_bytes());
+            page[12..14].copy_from_slice(&4_u16.to_le_bytes());
+            assert_eq!(stability_page(&page, 100, 240, &mut 2), None);
+            page[12..14].copy_from_slice(&2_u16.to_le_bytes());
+            page[64..66].copy_from_slice(&8_u16.to_le_bytes());
+            page[66..68].copy_from_slice(&60_u16.to_le_bytes());
+            assert_eq!(stability_page(&page, 100, 240, &mut 2), None);
+        }
+
+        #[test]
+        fn stability_window_requires_retention_and_same_journal() {
+            let at = |offset| Position { id: 7, offset };
+            assert!(covers_window(at(100), at(120), (at(140), 100)));
+            assert!(covers_window(at(100), at(100), (at(100), 100)));
+            assert!(!covers_window(at(100), at(120), (at(140), 101)));
+            assert!(!covers_window(at(100), at(120), (at(119), 100)));
+            assert!(!covers_window(at(120), at(100), (at(140), 100)));
+            assert!(!covers_window(
+                at(100),
+                at(120),
+                (Position { id: 8, offset: 140 }, 100)
+            ));
+            assert_eq!(
+                name_stability(Path::new("invalid"), at(120), at(100), || false),
+                NameStability::Unavailable
+            );
+        }
+
+        #[test]
+        #[ignore = "requires an active USN journal on the Windows temporary volume"]
+        fn stability_detects_a_live_ntfs_file_creation() {
+            let root = std::env::temp_dir();
+            let name = format!(
+                "altove-journal-stability-{}-{}.tmp",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let path = root.join(name);
+            let before = position(&root).expect("capture the temporary volume's journal");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .expect("create the journal fixture");
+            let identity = crate::search::local_directory::file_id(&path);
+            let observed =
+                position(&root).map(|after| name_stability(&root, before, after, || false));
+            let records = read(&root, before, || false);
+            std::fs::remove_file(&path).expect("remove the journal fixture");
+
+            let identity = identity.expect("read the fixture's NTFS file ID");
+            assert_eq!(observed, Some(NameStability::Changed));
+            assert!(
+                records
+                    .expect("read the retained journal window")
+                    .iter()
+                    .any(|record| record.file == identity)
+            );
+        }
     }
 
     #[cfg(test)]

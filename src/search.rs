@@ -145,6 +145,15 @@ pub(crate) fn log_parallel_search_mode() {
 
 #[cfg(feature = "search-perf")]
 pub(crate) fn perf_ordered_digest(entries: &[Entry]) {
+    eprintln!(
+        "altove_perf search_ordered_digest {} {:016x}",
+        entries.len(),
+        ordered_digest(entries),
+    );
+}
+
+#[cfg(feature = "search-perf")]
+fn ordered_digest(entries: &[Entry]) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
     let mut hash = DefaultHasher::new();
@@ -152,11 +161,7 @@ pub(crate) fn perf_ordered_digest(entries: &[Entry]) {
     for entry in entries {
         entry.path.as_os_str().hash(&mut hash);
     }
-    eprintln!(
-        "altove_perf search_ordered_digest {} {:016x}",
-        entries.len(),
-        hash.finish()
-    );
+    hash.finish()
 }
 
 #[cfg(feature = "search-perf")]

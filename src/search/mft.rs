@@ -73,12 +73,29 @@ pub(super) fn candidates(
     stop: impl Fn() -> bool,
     visit: impl FnMut(PathBuf) -> bool,
 ) -> bool {
-    if native::is_elevated() {
+    use super::local_directory::mft_scope_identity;
+
+    let Some(scope_identity) = mft_scope_identity(root) else {
+        return true;
+    };
+    let available = if native::is_elevated() {
         native::candidates(root, options, literal, ignore_case, stop, visit);
         true
     } else {
         broker::candidates(root, options, literal, ignore_case, stop, visit)
+    };
+    #[cfg(feature = "search-perf")]
+    if super::search_performance_trace() {
+        let scope = match mft_scope_identity(root) {
+            Some(after) if after == scope_identity => "same",
+            Some(_) => "changed",
+            None => "unavailable",
+        };
+        eprintln!("altove_perf search_mft_scope {scope}");
     }
+    #[cfg(not(feature = "search-perf"))]
+    let _ = scope_identity;
+    available
 }
 
 #[cfg(windows)]
@@ -171,9 +188,16 @@ mod native {
         let mut parent_name = vec![0_u16; 512];
         let mut name = Vec::new();
         let mut lookups = 0;
+        #[cfg(feature = "search-perf")]
+        let unresolved = std::cell::Cell::new(0_u64);
         let mut resolve = |parent, bytes: &[u8], file_ref: Option<u64>| {
             let units = || wide_units(bytes);
-            if parent == 0 || !needle.matches(bytes) || !ordinary_name(units()) {
+            if !needle.matches(bytes) {
+                return true;
+            }
+            if parent == 0 || !ordinary_name(units()) {
+                #[cfg(feature = "search-perf")]
+                unresolved.set(unresolved.get() + 1);
                 return true;
             }
             if lookups >= MAX_PARENT_LOOKUPS || stop() {
@@ -181,6 +205,8 @@ mod native {
             }
             lookups += 1;
             let Some(parent) = relative_parent(volume_handle, parent, &mut parent_name) else {
+                #[cfg(feature = "search-perf")]
+                unresolved.set(unresolved.get() + 1);
                 return true;
             };
             let Ok(parent) = parent.strip_prefix(&relative_scope) else {
@@ -192,6 +218,8 @@ mod native {
             if file_ref.is_some_and(|file_ref| {
                 crate::search::local_directory::file_id(&root.join(&relative)) != Some(file_ref)
             }) {
+                #[cfg(feature = "search-perf")]
+                unresolved.set(unresolved.get() + 1);
                 return true;
             }
             !stop() && visit(relative)
@@ -203,7 +231,7 @@ mod native {
         let before = started.and_then(|_| crate::search::journal::position(root));
         #[cfg(feature = "search-perf")]
         let mut visited = 0_u64;
-        let layout = layout::scan(volume_handle, &stop, |name| {
+        let layout = layout::scan(&volume, &stop, |name| {
             #[cfg(feature = "search-perf")]
             if started.is_some() {
                 visited += 1;
@@ -213,8 +241,11 @@ mod native {
         });
         #[cfg(feature = "search-perf")]
         if let Some(started) = started {
+            use crate::search::journal::{self, NameStability};
+
             let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-            let journal = match (before, crate::search::journal::position(root)) {
+            let after = journal::position(root);
+            let positions = match (before, after) {
                 (Some(before), Some(after)) if before == after => "journal_same",
                 (Some(_), Some(_)) => "journal_changed",
                 _ => "journal_unavailable",
@@ -224,7 +255,25 @@ mod native {
                 Ok(layout::ScanOutcome::Stopped) => "stopped",
                 Err(_) => "error",
             };
-            eprintln!("altove_perf search_mft_layout {status} {elapsed:.3} {visited} {journal}");
+            eprintln!("altove_perf search_mft_layout {status} {elapsed:.3} {visited} {positions}");
+            if matches!(&layout, Ok(layout::ScanOutcome::Complete)) {
+                let checking = std::time::Instant::now();
+                let stability = before
+                    .zip(after)
+                    .map_or(NameStability::Unavailable, |(before, after)| {
+                        journal::name_stability(root, before, after, &stop)
+                    });
+                let stability = match stability {
+                    NameStability::Stable => "stable",
+                    NameStability::Changed => "changed",
+                    NameStability::Unavailable => "unavailable",
+                };
+                eprintln!(
+                    "altove_perf search_mft_name_stability {stability} {:.3} {}",
+                    checking.elapsed().as_secs_f64() * 1_000.0,
+                    unresolved.get(),
+                );
+            }
         }
         if layout.is_err() && !stop() {
             usn_candidates(volume_handle, &stop, |parent, bytes| {

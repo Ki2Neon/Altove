@@ -214,6 +214,13 @@ fn render_candidate_batch(job: Job) {
                         entry.kind == EntryKind::File,
                     )
                 {
+                    #[cfg(feature = "search-perf")]
+                    if from_mft && super::search_performance_trace() {
+                        eprintln!(
+                            "altove_perf search_mft_verified_path {:016x}",
+                            super::ordered_digest(std::slice::from_ref(&entry)),
+                        );
+                    }
                     if from_mft && !mft::is_elevated() {
                         catalogue::save_mft_hint(
                             root,
@@ -588,13 +595,22 @@ mod tests {
             cached
         );
 
+        let branch_identity = super::super::local_directory::mft_scope_identity(&branch);
+        assert!(branch_identity.is_some());
         fs::remove_file(&cached).unwrap();
+        fs::remove_dir(&branch).unwrap();
+        fs::create_dir(&branch).unwrap();
+        assert_ne!(
+            super::super::local_directory::mft_scope_identity(&branch),
+            branch_identity
+        );
         fs::remove_dir(&branch).unwrap();
         fs::create_dir(outside.join("nested")).unwrap();
         junction(&branch, &outside);
         assert_eq!(fs::read_to_string(&cached).unwrap(), "outside");
         assert!(verify(&scope, relative, options, &|| false).is_none());
         assert!(verify_mft(&scope, relative, options, &|| false).is_none());
+        assert!(super::super::local_directory::mft_scope_identity(&branch).is_none());
         assert!(super::super::local_directory::read_mft_candidate(&branch.join("nested")).is_err());
         assert!(
             verify(&scope, Path::new("branch"), options, &|| false)

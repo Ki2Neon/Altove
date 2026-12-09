@@ -42,7 +42,7 @@ pub(super) fn read_mft_candidate(path: &Path) -> io::Result<LocalDirectory> {
 }
 
 #[cfg(windows)]
-pub(super) use windows_directory::{file_id, link_parents};
+pub(super) use windows_directory::{file_id, link_parents, mft_scope_identity};
 
 #[cfg(not(windows))]
 pub(super) fn file_id(_: &Path) -> Option<u64> {
@@ -590,28 +590,7 @@ mod windows_directory {
 
         fn open_path(path: &Path, with_ids: bool, exact: bool) -> io::Result<Self> {
             let (buffer_size, flags) = enumeration_options();
-            let file = OpenOptions::new()
-                .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
-                .custom_flags(flags)
-                .open(path)?;
-            let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
-            // The handle was opened without following the final path component.
-            // Check the same object that will be enumerated.
-            unsafe {
-                GetFileInformationByHandleEx(
-                    HANDLE(file.as_raw_handle()),
-                    FileAttributeTagInfo,
-                    (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
-                    size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-                )
-            }
-            .map_err(io_error)?;
-            if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
-                || tag.FileAttributes & REPARSE_POINT != 0
-                || (exact && !exact_handle_path(HANDLE(file.as_raw_handle()), path))
-            {
-                return Err(invalid_directory());
-            }
+            let file = open_listable(path, flags, exact)?;
 
             let mut directory = Self {
                 root: ChildPaths::new(path),
@@ -661,6 +640,40 @@ mod windows_directory {
                 }
             }
         }
+    }
+
+    pub(in crate::search) fn mft_scope_identity(path: &Path) -> Option<(u64, u64)> {
+        // The caller's normal token must be able to list the exact directory,
+        // independently of the privileges used to enumerate the volume.
+        let (_, flags) = enumeration_options();
+        let file = open_listable(path, flags, true).ok()?;
+        file_identity(&file)
+    }
+
+    fn open_listable(path: &Path, flags: u32, exact: bool) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
+            .custom_flags(flags)
+            .open(path)?;
+        let handle = HANDLE(file.as_raw_handle());
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        // Check the object on the no-follow handle that will be enumerated.
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                (&raw mut tag).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        }
+        .map_err(io_error)?;
+        if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+            || tag.FileAttributes & REPARSE_POINT != 0
+            || (exact && !exact_handle_path(handle, path))
+        {
+            return Err(invalid_directory());
+        }
+        Ok(file)
     }
 
     fn exact_handle_path(handle: HANDLE, expected: &Path) -> bool {
