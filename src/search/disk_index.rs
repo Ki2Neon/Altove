@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     fs,
     io::Cursor,
     path::{Component, Path, PathBuf},
@@ -568,6 +569,7 @@ pub(super) struct Build {
     scope: Vec<u8>,
     epoch: u64,
     block: Block,
+    packed_path: PackedPathBuffers,
     bytes: u64,
     catalogue_bytes: u64,
     rows: u64,
@@ -607,6 +609,7 @@ impl Build {
             scope,
             epoch,
             block: Block::new(),
+            packed_path: PackedPathBuffers::default(),
             bytes: 0,
             catalogue_bytes: 0,
             rows: 0,
@@ -625,7 +628,37 @@ impl Build {
         entries: impl IntoIterator<Item = RowRef<'a>>,
     ) -> Result<()> {
         self.check()?;
+        let mut packed_path = std::mem::take(&mut self.packed_path);
+        let result = self.push_buffered(entries, &mut packed_path);
+        self.packed_path = packed_path;
+        result
+    }
+
+    fn push_buffered<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = RowRef<'a>>,
+        packed_path: &mut PackedPathBuffers,
+    ) -> Result<()> {
+        let mut current_parent: Option<&Path> = None;
+        let mut prefix = None;
         for entry in entries {
+            if let Some(parent) = entry.compact_parent() {
+                if current_parent.is_none_or(|current| !std::ptr::eq(current, parent)) {
+                    current_parent = Some(parent);
+                    prefix = packed_path.prepare_parent(&self.root, parent);
+                }
+                if let Some(prefix) = prefix
+                    && packed_path.append_name(prefix, entry.name())
+                {
+                    self.flush_before(packed_path.units.len())?;
+                    self.block.push_folded(
+                        &packed_path.units,
+                        &packed_path.folded_name,
+                        &packed_path.folded_path,
+                    );
+                    continue;
+                }
+            }
             let full_path = entry.path();
             let Ok(path) = full_path.strip_prefix(&self.root) else {
                 continue;
@@ -637,12 +670,15 @@ impl Build {
             if units.len() > MAX_PATH_UNITS || units.contains(&0) {
                 continue;
             }
-            if self.block.rows == BLOCK_ROWS
-                || self.block.data.len() + units.len() * 2 + 4 > BLOCK_BYTES
-            {
-                self.flush()?;
-            }
+            self.flush_before(units.len())?;
             self.block.push(path, &units);
+        }
+        Ok(())
+    }
+
+    fn flush_before(&mut self, units: usize) -> Result<()> {
+        if self.block.rows == BLOCK_ROWS || self.block.data.len() + units * 2 + 4 > BLOCK_BYTES {
+            self.flush()?;
         }
         Ok(())
     }
@@ -1656,6 +1692,99 @@ fn folded_path_text(path: &Path, target: Target) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PackedPathPrefix {
+    units: usize,
+    folded: usize,
+}
+
+#[derive(Default)]
+struct PackedPathBuffers {
+    units: Vec<u16>,
+    folded_name: String,
+    folded_path: String,
+}
+
+impl PackedPathBuffers {
+    fn prepare_parent(&mut self, root: &Path, parent: &Path) -> Option<PackedPathPrefix> {
+        // Packed ordinary names are appended directly to this prepared parent.
+        // Strip the scope from a real lexical path to retain exact separators.
+        let mut probe = parent.as_os_str().to_owned();
+        probe.push("x");
+        let probe = Path::new(&probe).strip_prefix(root).ok()?;
+        if !relative(probe) || probe.file_name()? != OsStr::new("x") {
+            return None;
+        }
+        self.units.clear();
+        append_units(&mut self.units, probe.as_os_str());
+        if self.units.pop() != Some(u16::from(b'x'))
+            || self.units.len() >= MAX_PATH_UNITS
+            || self.units.contains(&0)
+        {
+            return None;
+        }
+
+        self.folded_path.clear();
+        let text = probe.to_string_lossy();
+        let prefix = text.strip_suffix('x')?;
+        if cfg!(windows) && prefix.contains('/') {
+            for (index, part) in prefix.split('/').enumerate() {
+                if index != 0 {
+                    self.folded_path.push('\\');
+                }
+                append_folded(&mut self.folded_path, part);
+            }
+        } else {
+            append_folded(&mut self.folded_path, prefix);
+        }
+        Some(PackedPathPrefix {
+            units: self.units.len(),
+            folded: self.folded_path.len(),
+        })
+    }
+
+    fn append_name(&mut self, prefix: PackedPathPrefix, name: &OsStr) -> bool {
+        let mut parts = Path::new(name).components();
+        if !matches!(parts.next(), Some(Component::Normal(part)) if part == name)
+            || parts.next().is_some()
+        {
+            return false;
+        }
+        self.units.truncate(prefix.units);
+        append_units(&mut self.units, name);
+        if self.units.len() > MAX_PATH_UNITS || self.units[prefix.units..].contains(&0) {
+            return false;
+        }
+
+        self.folded_name.clear();
+        append_folded(&mut self.folded_name, &name.to_string_lossy());
+        self.folded_path.truncate(prefix.folded);
+        self.folded_path.push_str(&self.folded_name);
+        true
+    }
+}
+
+fn append_units(units: &mut Vec<u16>, text: &OsStr) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        units.extend(text.encode_wide());
+    }
+    #[cfg(not(windows))]
+    units.extend(text.to_string_lossy().encode_utf16());
+}
+
+fn append_folded(folded: &mut String, text: &str) {
+    if text.is_ascii() {
+        let start = folded.len();
+        folded.push_str(text);
+        folded[start..].make_ascii_lowercase();
+    } else {
+        folded.extend(text.chars().flat_map(char::to_lowercase));
+    }
+}
+
 fn gram(bytes: &[u8]) -> u32 {
     let mut value = 0u32;
     for &byte in bytes {
@@ -1678,7 +1807,7 @@ fn has_gram(bits: &[u8], gram: u32) -> bool {
         .all(|bit| bits[bit / 8] & (1 << (bit % 8)) != 0)
 }
 
-fn insert_grams(bits: &mut [u8], previous: &mut String, text: String) {
+fn insert_grams(bits: &mut [u8], previous: &mut String, text: &str) {
     // Neighboring paths usually share the whole parent name, and its grams
     // are already set. Start just before the shared prefix for boundary grams.
     let prefix = previous
@@ -1694,7 +1823,12 @@ fn insert_grams(bits: &mut [u8], previous: &mut String, text: String) {
             }
         }
     }
-    *previous = text;
+    let mut shared = prefix;
+    while !text.is_char_boundary(shared) || !previous.is_char_boundary(shared) {
+        shared -= 1;
+    }
+    previous.truncate(shared);
+    previous.push_str(&text[shared..]);
 }
 
 struct Block {
@@ -1728,6 +1862,14 @@ impl Block {
     }
 
     fn push(&mut self, path: &Path, units: &[u16]) {
+        self.push_folded(
+            units,
+            &folded_path_text(path, Target::Name),
+            &folded_path_text(path, Target::Path),
+        );
+    }
+
+    fn push_folded(&mut self, units: &[u16], name: &str, path: &str) {
         let prefix = self
             .previous
             .iter()
@@ -1745,12 +1887,12 @@ impl Block {
         insert_grams(
             &mut self.filters[..FILTER_BYTES],
             &mut self.folded_name,
-            folded_path_text(path, Target::Name),
+            name,
         );
         insert_grams(
             &mut self.filters[FILTER_BYTES..],
             &mut self.folded_path,
-            folded_path_text(path, Target::Path),
+            path,
         );
     }
 }
@@ -1807,7 +1949,103 @@ impl<'a> Decoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::EntryKind;
+    use crate::{
+        browser::EntryKind,
+        search::{
+            local_directory::{DirectoryName, DirectoryRow},
+            rows::ListingBuilder,
+        },
+    };
+
+    #[test]
+    fn packed_disk_rows_match_eager_wire_and_bloom_across_blocks() {
+        #[cfg(windows)]
+        let root = Path::new(r"C:\encode-root");
+        #[cfg(not(windows))]
+        let root = Path::new("/encode-root");
+        let nested = root.join("MiXeD//資料");
+        let mut children = (0..=BLOCK_ROWS)
+            .map(|number| format!("File-{number:03}.txt").into())
+            .collect::<Vec<std::ffi::OsString>>();
+        children.extend(["Å.txt".into(), "Ä.txt".into(), "İ.txt".into()]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+
+            children.push(std::ffi::OsString::from_wide(&[0xd800, 0x41, 0x2e, 0x78]));
+        }
+        let make_listing = |parent: &Path, names: &[std::ffi::OsString]| {
+            let mut listing = ListingBuilder::new(parent);
+            for name in names {
+                listing
+                    .push(DirectoryRow {
+                        name: DirectoryName::Os(name),
+                        kind: EntryKind::File,
+                        metadata: Default::default(),
+                        file_id: None,
+                    })
+                    .unwrap();
+            }
+            listing.finish()
+        };
+        let listings = [
+            make_listing(root, &["Root.TXT".into()]),
+            make_listing(&nested, &children),
+        ];
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        for (compact, scope) in [
+            (false, b"eager\0".as_slice()),
+            (true, b"packed\0".as_slice()),
+        ] {
+            let mut build = Build {
+                transaction: db.begin_write().unwrap(),
+                root: root.to_owned(),
+                scope: scope.to_vec(),
+                epoch: revision(),
+                block: Block::new(),
+                packed_path: PackedPathBuffers::default(),
+                bytes: 0,
+                catalogue_bytes: 0,
+                rows: 0,
+                blocks: 0,
+                had_preview: false,
+                started: None,
+            };
+            for listing in &listings {
+                if compact {
+                    let first = listing.get(0).unwrap();
+                    let mut scratch = PackedPathBuffers::default();
+                    let prefix = scratch
+                        .prepare_parent(root, first.compact_parent().unwrap())
+                        .unwrap();
+                    assert!(scratch.append_name(prefix, first.name()));
+                    assert!(scratch.units == path_units(first.path().strip_prefix(root).unwrap()));
+                    build.push_rows(listing.iter()).unwrap();
+                } else {
+                    let entries: Vec<_> = listing.iter().map(RowRef::to_entry).collect();
+                    build.push(&entries).unwrap();
+                }
+            }
+            build.flush().unwrap();
+            assert_eq!(build.blocks, 2);
+            assert_eq!(build.rows, (children.len() + 1) as u64);
+            build.transaction.commit().unwrap();
+        }
+        let transaction = db.begin_read().unwrap();
+        for definition in [ROWS, FILTERS] {
+            let table = transaction.open_table(definition).unwrap();
+            for index in 0..2 {
+                let dense = block_key(b"eager\0", index);
+                let packed = block_key(b"packed\0", index);
+                assert_eq!(
+                    table.get(dense.as_slice()).unwrap().unwrap().value(),
+                    table.get(packed.as_slice()).unwrap().unwrap().value(),
+                );
+            }
+        }
+    }
 
     #[test]
     fn compressed_blocks_round_trip_and_retain_name_and_path_grams() {
@@ -1928,6 +2166,7 @@ mod tests {
                 scope: scope.clone(),
                 epoch: EPOCH.load(Ordering::Acquire),
                 block: Block::new(),
+                packed_path: PackedPathBuffers::default(),
                 bytes: 0,
                 catalogue_bytes: 0,
                 rows: 0,
@@ -2030,6 +2269,7 @@ mod tests {
             scope: scope.clone(),
             epoch: revision(),
             block: Block::new(),
+            packed_path: PackedPathBuffers::default(),
             bytes: 0,
             catalogue_bytes: 0,
             rows: 0,
@@ -2277,6 +2517,7 @@ mod tests {
                 scope: scope.clone(),
                 epoch: revision(),
                 block: Block::new(),
+                packed_path: PackedPathBuffers::default(),
                 bytes: 0,
                 catalogue_bytes: 0,
                 rows: 0,

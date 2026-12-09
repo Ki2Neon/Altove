@@ -15,6 +15,7 @@ use crate::browser::{Entry, EntryKind, EntryMetadata};
 pub(super) struct DirectoryListing(ListingData);
 
 enum ListingData {
+    #[cfg(test)]
     Dense(Arc<[Entry]>),
     Packed(PackedListing),
 }
@@ -41,8 +42,8 @@ impl PackedListing {
             .rows
             .get(index + 1)
             .map_or(self.names.len(), |row| row.name_start as usize);
-        // Every span is either ASCII or a complete name copied from an
-        // OsStr in this same process. The arena is never decoded from disk.
+        // Row offsets delimit whole names appended as ASCII or copied from
+        // an OsStr in this process, including names validated by the decoder.
         unsafe { OsStr::from_encoded_bytes_unchecked(&self.names[start..end]) }
     }
 }
@@ -57,10 +58,14 @@ pub(super) struct ListingBuilder {
 
 impl ListingBuilder {
     pub(super) fn new(parent: &Path) -> Self {
+        Self::with_capacity(parent, 0)
+    }
+
+    pub(super) fn with_capacity(parent: &Path, rows: usize) -> Self {
         Self {
             parent: ChildPaths::new(parent),
             names: Vec::new(),
-            rows: Vec::new(),
+            rows: Vec::with_capacity(rows),
             directories: Vec::new(),
             directory_bytes: 0,
         }
@@ -105,6 +110,41 @@ impl ListingBuilder {
         Some(())
     }
 
+    pub(super) fn append(&mut self, mut next: Self) -> Option<()> {
+        let same_parent = match (&self.parent, &next.parent) {
+            (ChildPaths::Prefix(first), ChildPaths::Prefix(next)) => first == next,
+            #[cfg(windows)]
+            (ChildPaths::Verbatim(first), ChildPaths::Verbatim(next)) => {
+                first.as_os_str() == next.as_os_str()
+            }
+            #[cfg(windows)]
+            _ => false,
+        };
+        if !same_parent {
+            return None;
+        }
+        let name_base = u32::try_from(self.names.len()).ok()?;
+        let directory_base = u32::try_from(self.directories.len()).ok()?;
+        u32::try_from(self.names.len().checked_add(next.names.len())?).ok()?;
+        u32::try_from(self.directories.len().checked_add(next.directories.len())?).ok()?;
+        let directory_bytes = self.directory_bytes.checked_add(next.directory_bytes)?;
+
+        // The arena bounds above also bound every start and one-based index.
+        for row in &mut next.rows {
+            row.name_start += name_base;
+            row.directory = row.directory.map(|index| {
+                index
+                    .checked_add(directory_base)
+                    .expect("combined directory index fits")
+            });
+        }
+        self.names.append(&mut next.names);
+        self.rows.append(&mut next.rows);
+        self.directories.append(&mut next.directories);
+        self.directory_bytes = directory_bytes;
+        Some(())
+    }
+
     pub(super) fn len(&self) -> usize {
         self.rows.len()
     }
@@ -142,12 +182,14 @@ fn parent_memory(parent: &ChildPaths) -> usize {
 }
 
 impl DirectoryListing {
+    #[cfg(test)]
     pub(super) fn dense(entries: Arc<[Entry]>) -> Arc<Self> {
         Arc::new(Self(ListingData::Dense(entries)))
     }
 
     pub(super) fn len(&self) -> usize {
         match &self.0 {
+            #[cfg(test)]
             ListingData::Dense(entries) => entries.len(),
             ListingData::Packed(listing) => listing.rows.len(),
         }
@@ -160,6 +202,7 @@ impl DirectoryListing {
     pub(super) fn memory(&self) -> usize {
         listing_header_memory()
             + match &self.0 {
+                #[cfg(test)]
                 ListingData::Dense(entries) => {
                     size_of::<usize>() * 2
                         + entries
@@ -184,6 +227,7 @@ impl DirectoryListing {
 
     pub(super) fn get(&self, index: usize) -> Option<RowRef<'_>> {
         match &self.0 {
+            #[cfg(test)]
             ListingData::Dense(entries) => entries.get(index).map(RowRef::from),
             ListingData::Packed(listing) => {
                 (index < listing.rows.len()).then_some(RowRef(RowSource::Packed(listing, index)))
@@ -521,5 +565,54 @@ fn packed_listing_preserves_names_paths_and_metadata() {
         } else {
             assert!(row.directory_path().is_none());
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn packed_listing_append_keeps_separate_names_and_directory_offsets() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let parent = Path::new(r"C:\parent");
+    let mut start = ListingBuilder::with_capacity(parent, 2);
+    let mut next = ListingBuilder::with_capacity(parent, 2);
+    for (page, name, directory) in [
+        (&mut start, &[0xd800][..], OsStr::new("one")),
+        (&mut next, &[0xdc00][..], OsStr::new("two")),
+    ] {
+        page.push(DirectoryRow {
+            name: DirectoryName::Wide(name),
+            kind: EntryKind::File,
+            metadata: EntryMetadata::default(),
+            file_id: None,
+        })
+        .unwrap();
+        page.push(DirectoryRow {
+            name: DirectoryName::Os(directory),
+            kind: EntryKind::Directory,
+            metadata: EntryMetadata::default(),
+            file_id: None,
+        })
+        .unwrap();
+    }
+    assert!(
+        start
+            .append(ListingBuilder::new(Path::new(r"C:\other")))
+            .is_none()
+    );
+    assert_eq!(start.len(), 2);
+    start.append(next).unwrap();
+    let merged = start.finish();
+    for (index, code, directory) in [(0, 0xd800, "one"), (2, 0xdc00, "two")] {
+        let file = merged.get(index).unwrap();
+        assert!(file.name().encode_wide().eq([code]));
+        assert_eq!(
+            file.path().as_ref(),
+            parent.join(std::ffi::OsString::from_wide(&[code]))
+        );
+        assert_eq!(
+            merged.get(index + 1).unwrap().directory_path(),
+            Some(parent.join(directory).as_path())
+        );
     }
 }

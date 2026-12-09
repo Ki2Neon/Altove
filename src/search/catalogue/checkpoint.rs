@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -14,10 +14,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Directories, DirectoryListing, Entry, EntryKind, EntryMetadata, RowRef, ScanProgress, Snapshot,
-    entry_memory, row_can_descend,
+    Directories, DirectoryListing, EntryKind, EntryMetadata, ListingBuilder, RowLocation, RowRef,
+    ScanProgress, Snapshot, directory_range_memory, identity_memory, listing_memory,
+    row_can_descend,
 };
-use crate::search::{disk_index, journal, local_directory::ChildPaths, resident_watch};
+use crate::search::{
+    disk_index, journal,
+    local_directory::{DirectoryName, DirectoryRow},
+    resident_watch,
+};
 
 mod layout;
 use layout::{LayoutBuilder, RecordOrder, Run, Runs};
@@ -250,20 +255,36 @@ fn time(output: &mut Vec<u8>, value: Option<SystemTime>) -> u8 {
 
 struct Reader<'a>(&'a [u8]);
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
         let (value, rest) = self.0.split_first_chunk::<N>()?;
         self.0 = rest;
         Some(*value)
     }
 
-    fn bytes(&mut self, length: usize) -> Option<&[u8]> {
+    fn bytes(&mut self, length: usize) -> Option<&'a [u8]> {
         let (bytes, rest) = self.0.split_at_checked(length)?;
         self.0 = rest;
         Some(bytes)
     }
 
     fn string<const COMPACT: bool>(&mut self) -> Option<OsString> {
+        self.name::<COMPACT, _>(|name| {
+            Some(match name {
+                DirectoryName::Os(name) => name.to_owned(),
+                #[cfg(windows)]
+                DirectoryName::Wide(units) => {
+                    use std::os::windows::ffi::OsStringExt;
+                    OsString::from_wide(units)
+                }
+            })
+        })
+    }
+
+    fn name<const COMPACT: bool, T>(
+        &mut self,
+        consume: impl FnOnce(DirectoryName<'_>) -> Option<T>,
+    ) -> Option<T> {
         let length = if COMPACT {
             let length = u32::from_le_bytes(self.take()?);
             if length & WIDE_STRING == 0 {
@@ -271,7 +292,9 @@ impl Reader<'_> {
                 if bytes.contains(&0) {
                     return None;
                 }
-                return Some(std::str::from_utf8(bytes).ok()?.into());
+                return consume(DirectoryName::Os(OsStr::new(
+                    std::str::from_utf8(bytes).ok()?,
+                )));
             }
             (length & !WIDE_STRING) as usize
         } else {
@@ -294,11 +317,14 @@ impl Reader<'_> {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::ffi::OsStringExt;
-            Some(OsString::from_wide(units))
+            consume(DirectoryName::Wide(units))
         }
         #[cfg(not(windows))]
-        Some(String::from_utf16(units).ok()?.into())
+        {
+            consume(DirectoryName::Os(OsStr::new(
+                &String::from_utf16(units).ok()?,
+            )))
+        }
     }
 
     fn legacy_time(&mut self) -> Option<Option<SystemTime>> {
@@ -345,53 +371,71 @@ fn from_epoch(duration: Duration, before_epoch: bool) -> Option<SystemTime> {
     }
 }
 
-enum PageSlice<T> {
-    Shared(Arc<[T]>),
-    NeedsJoin(Vec<T>),
-}
-
-impl<T> PageSlice<T> {
-    fn new(items: Vec<T>, complete: bool) -> Self {
-        if complete {
-            Self::Shared(items.into())
-        } else {
-            Self::NeedsJoin(items)
-        }
-    }
-
-    fn into_arc(self) -> Arc<[T]> {
-        match self {
-            Self::Shared(items) => items,
-            Self::NeedsJoin(items) => items.into(),
-        }
-    }
-
-    fn into_vec(self) -> Option<Vec<T>> {
-        match self {
-            Self::Shared(_) => None,
-            Self::NeedsJoin(items) => Some(items),
-        }
-    }
-}
-
-impl<T> std::ops::Deref for PageSlice<T> {
-    type Target = [T];
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Shared(items) => items,
-            Self::NeedsJoin(items) => items,
-        }
-    }
-}
-
 struct Page {
     path: PathBuf,
     start: usize,
-    rows: PageSlice<Entry>,
-    ids: PageSlice<u64>,
-    denied: Option<i32>,
+    data: PageData,
     order: Option<RecordOrder>,
+}
+
+enum PageData {
+    Complete {
+        rows: Arc<DirectoryListing>,
+        ids: Arc<[u64]>,
+    },
+    NeedsJoin {
+        rows: Box<ListingBuilder>,
+        ids: Vec<u64>,
+    },
+    Denied(i32),
+}
+
+impl Page {
+    fn memory(&self) -> usize {
+        match &self.data {
+            PageData::Complete { rows, ids } => {
+                restored_listing_memory(&self.path, rows, ids.len())
+            }
+            PageData::NeedsJoin { rows, ids } => {
+                let path_bytes = if self.start == 0 {
+                    directory_range_memory(&self.path) + identity_memory(&self.path, 0)
+                } else {
+                    self.path.capacity()
+                };
+                path_bytes + retained_builder_memory(rows, ids.capacity())
+            }
+            PageData::Denied(_) => {
+                directory_range_memory(&self.path)
+                    + size_of::<(PathBuf, i32)>()
+                    + self.path.as_os_str().len()
+            }
+        }
+    }
+}
+
+fn retained_builder_memory(rows: &ListingBuilder, ids_capacity: usize) -> usize {
+    rows.memory() + size_of::<RowLocation>() * rows.len() + size_of::<u64>() * ids_capacity
+}
+
+fn restored_listing_memory(path: &Path, rows: &DirectoryListing, ids: usize) -> usize {
+    directory_range_memory(path) + identity_memory(path, ids) + listing_memory(rows)
+}
+
+fn valid_entry_name(name: &DirectoryName<'_>) -> bool {
+    match name {
+        DirectoryName::Os(name) => {
+            let bytes = name.as_encoded_bytes();
+            !matches!(bytes, b"" | b"." | b"..")
+                && !bytes
+                    .iter()
+                    .any(|&byte| matches!(byte, b'/' | b':') || (cfg!(windows) && byte == b'\\'))
+        }
+        #[cfg(windows)]
+        DirectoryName::Wide(units) => {
+            !matches!(*units, [] | [46] | [46, 46])
+                && !units.iter().any(|&unit| matches!(unit, 47 | 58 | 92))
+        }
+    }
 }
 
 fn parse_page<const COMPACT: bool, const LAYOUT: bool>(
@@ -423,10 +467,8 @@ fn parse_page<const COMPACT: bool, const LAYOUT: bool>(
     {
         return None;
     }
-    let mut rows = Vec::with_capacity(count);
+    let mut rows = (code == 0).then(|| ListingBuilder::with_capacity(&path, count));
     let mut ids = Vec::with_capacity(count);
-    let child_paths = (count != 0).then(|| ChildPaths::new(&path));
-    let mut memory = count * size_of::<u64>();
     for _ in 0..count {
         let id = u64::from_le_bytes(reader.take()?);
         if id == 0 {
@@ -464,28 +506,23 @@ fn parse_page<const COMPACT: bool, const LAYOUT: bool>(
         } else {
             (reader.legacy_time()?, reader.legacy_time()?)
         };
-        let name = reader.string::<COMPACT>()?;
-        let bytes = name.as_encoded_bytes();
-        if matches!(bytes, b"" | b"." | b"..")
-            || bytes
-                .iter()
-                .any(|&byte| matches!(byte, b'/' | b':') || (cfg!(windows) && byte == b'\\'))
-        {
-            return None;
-        }
-        let entry = Entry {
-            path: child_paths.as_ref()?.join(&name),
-            name,
-            kind,
-            metadata: EntryMetadata {
-                attributes,
-                size,
-                created,
-                modified,
-            },
-        };
-        memory += entry_memory(&entry);
-        rows.push(entry);
+        let rows = rows.as_mut()?;
+        reader.name::<COMPACT, _>(|name| {
+            if !valid_entry_name(&name) {
+                return None;
+            }
+            rows.push(DirectoryRow {
+                name,
+                kind,
+                metadata: EntryMetadata {
+                    attributes,
+                    size,
+                    created,
+                    modified,
+                },
+                file_id: Some(id),
+            })
+        })?;
         ids.push(id);
     }
     let order = if LAYOUT {
@@ -496,24 +533,27 @@ fn parse_page<const COMPACT: bool, const LAYOUT: bool>(
     if !reader.0.is_empty() {
         return None;
     }
-    if start == 0 {
-        memory += super::directory_range_memory(&path)
-            + path.as_os_str().len()
-            + size_of::<DirectoryListing>()
-            + size_of::<usize>() * 4;
-    }
-    progress.record(memory, count).ok()?;
     // Continuations always start on a full page boundary. Short ordinary
     // records already hold the complete listing and can leave the decoder shared.
-    let complete = code == 0 && start == 0 && count < PAGE_ROWS;
-    Some(Page {
+    let data = match rows {
+        None => PageData::Denied(code),
+        Some(rows) if start == 0 && count < PAGE_ROWS => PageData::Complete {
+            rows: rows.finish(),
+            ids: ids.into(),
+        },
+        Some(rows) => PageData::NeedsJoin {
+            rows: Box::new(rows),
+            ids,
+        },
+    };
+    let page = Page {
         path,
         start,
-        rows: PageSlice::new(rows, complete),
-        ids: PageSlice::new(ids, complete),
-        denied: (code != 0).then_some(code),
+        data,
         order,
-    })
+    };
+    progress.record(page.memory(), count).ok()?;
+    Some(page)
 }
 
 fn parse_order(
@@ -670,7 +710,7 @@ fn assemble(
             progress
                 .check()
                 .ok()
-                .and_then(|()| read_folder(page, &mut pages)),
+                .and_then(|()| read_folder(page, &mut pages, &progress)),
         )
     });
     let mut layout = if stamp.version == VERSION {
@@ -824,53 +864,75 @@ impl RestoredFolder {
 }
 
 fn read_folder(
-    Page {
-        path,
-        start,
-        rows,
-        ids,
-        denied,
-        mut order,
-    }: Page,
+    page: Page,
     pages: &mut std::iter::Peekable<impl Iterator<Item = Page>>,
+    progress: &ScanProgress<'_>,
 ) -> Option<RestoredFolder> {
-    if start != 0 {
+    if page.start != 0 {
         return None;
     }
-    let data = if let Some(error) = denied {
-        FolderData::Denied(error)
-    } else if pages.peek().is_some_and(|page| page.start != 0) {
-        let mut rows = rows.into_vec()?;
-        let mut ids = ids.into_vec()?;
-        while let Some(page) = pages.next_if(|page| page.start != 0) {
-            if page.path != path
-                || page.rows.is_empty()
-                || !page.start.is_multiple_of(PAGE_ROWS)
-                || rows.len() != page.start
-            {
-                return None;
-            }
-            match (&mut order, page.order) {
-                (Some(order), Some(RecordOrder { range: None, runs })) => {
-                    append_runs(&mut order.runs, runs)?;
+    let Page {
+        path,
+        data,
+        mut order,
+        ..
+    } = page;
+    let data = match data {
+        PageData::Denied(error) => FolderData::Denied(error),
+        PageData::Complete { rows, ids } => FolderData::Listed { rows, ids },
+        PageData::NeedsJoin { mut rows, mut ids } => {
+            let path_bytes = directory_range_memory(&path) + identity_memory(&path, 0);
+            let mut charged = path_bytes + retained_builder_memory(&rows, ids.capacity());
+            while let Some(next) = pages.next_if(|page| page.start != 0) {
+                if next.path != path
+                    || !next.start.is_multiple_of(PAGE_ROWS)
+                    || rows.len() != next.start
+                {
+                    return None;
                 }
-                (None, None) => {}
-                _ => return None,
+                let PageData::NeedsJoin {
+                    rows: next_rows,
+                    ids: next_ids,
+                } = next.data
+                else {
+                    return None;
+                };
+                if next_rows.len() == 0 {
+                    return None;
+                }
+                let incoming =
+                    next.path.capacity() + retained_builder_memory(&next_rows, next_ids.capacity());
+                match (&mut order, next.order) {
+                    (Some(order), Some(RecordOrder { range: None, runs })) => {
+                        append_runs(&mut order.runs, runs)?;
+                    }
+                    (None, None) => {}
+                    _ => return None,
+                }
+                rows.append(*next_rows)?;
+                ids.extend(next_ids);
+                let joined = path_bytes + retained_builder_memory(&rows, ids.capacity());
+                reconcile_page_memory(progress, charged.checked_add(incoming)?, joined)?;
+                charged = joined;
             }
-            rows.extend(page.rows.into_vec()?);
-            ids.extend(page.ids.into_vec()?);
-        }
-        FolderData::Listed {
-            rows: DirectoryListing::dense(rows.into()),
-            ids: ids.into(),
-        }
-    } else {
-        FolderData::Listed {
-            rows: DirectoryListing::dense(rows.into_arc()),
-            ids: ids.into_arc(),
+            let rows = (*rows).finish();
+            let ids: Arc<[u64]> = ids.into();
+            reconcile_page_memory(
+                progress,
+                charged,
+                restored_listing_memory(&path, &rows, ids.len()),
+            )?;
+            FolderData::Listed { rows, ids }
         }
     };
     Some(RestoredFolder { path, data, order })
+}
+
+fn reconcile_page_memory(progress: &ScanProgress<'_>, before: usize, after: usize) -> Option<()> {
+    if before > after {
+        progress.memory.fetch_sub(before - after, Ordering::Relaxed);
+    }
+    progress.record(after.saturating_sub(before), 0).ok()
 }
 
 fn append_runs(base: &mut Runs, next: Runs) -> Option<()> {
@@ -895,6 +957,7 @@ fn append_runs(base: &mut Runs, next: Runs) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::Entry;
 
     #[test]
     fn parallel_checkpoint_maps_preserve_rows_and_reject_duplicate_directories() {
@@ -995,9 +1058,12 @@ mod tests {
             limit: &|| usize::MAX,
         };
         let restored = parse_page::<true, true>(root, &bytes, 2, &progress).unwrap();
-        assert!(matches!(&restored.rows, PageSlice::Shared(_)));
-        assert_eq!(&*restored.rows, rows.as_ref());
-        assert_eq!(&*restored.ids, &[42, 42]);
+        let PageData::Complete { rows: packed, ids } = restored.data else {
+            panic!("short page must contain a complete packed listing");
+        };
+        assert!(packed.iter().eq(rows.iter()));
+        assert!(packed.get(0).unwrap().as_entry().is_none());
+        assert_eq!(&*ids, &[42, 42]);
         let order = restored.order.unwrap();
         assert_eq!(order.range, Some(0..2));
         assert_eq!(order.runs.len(), 1);
@@ -1010,8 +1076,11 @@ mod tests {
             2 * size_of::<u32>() + size_of::<u16>() + size_of::<u32>() + size_of::<u16>();
         let v3 = &bytes[..bytes.len() - layout_bytes];
         let legacy = parse_page::<true, false>(root, v3, 2, &progress).unwrap();
-        assert_eq!(&*legacy.rows, rows.as_ref());
-        assert_eq!(&*legacy.ids, &[42, 42]);
+        let PageData::Complete { rows: packed, ids } = legacy.data else {
+            panic!("short legacy page must contain a complete packed listing");
+        };
+        assert!(packed.iter().eq(rows.iter()));
+        assert_eq!(&*ids, &[42, 42]);
         assert!(legacy.order.is_none());
         let mut unexpected = bytes;
         unexpected.push(0);
@@ -1041,13 +1110,16 @@ mod tests {
             limit: &|| usize::MAX,
         };
         let restored = parse_page::<false, false>(root, &bytes, 1, &progress).unwrap();
-        assert_eq!(&*restored.ids, &[42]);
-        let row = restored.rows.get(0).unwrap();
-        assert_eq!(row.path, root.join(name));
-        assert_eq!(row.metadata.size, Some(123));
-        assert_eq!(row.metadata.created, None);
+        let PageData::Complete { rows, ids } = restored.data else {
+            panic!("short legacy page must contain a complete packed listing");
+        };
+        assert_eq!(&*ids, &[42]);
+        let row = rows.get(0).unwrap();
+        assert_eq!(row.path(), root.join(name));
+        assert_eq!(row.metadata().size, Some(123));
+        assert_eq!(row.metadata().created, None);
         assert_eq!(
-            row.metadata.modified,
+            row.metadata().modified,
             UNIX_EPOCH.checked_sub(Duration::new(1, 100))
         );
     }
@@ -1099,26 +1171,45 @@ mod tests {
     fn checkpoint_assembles_directory_continuation_across_bundles() {
         let root = Path::new("root");
         let total = PAGE_ROWS + 1;
+        let first_dir = root.join("first");
+        let last_dir = root.join("最後");
         let listing: Arc<[Entry]> = (0..total)
             .map(|number| {
+                if number == 0 {
+                    return Entry::new(first_dir.clone(), "first".into(), EntryKind::Directory);
+                }
+                if number == PAGE_ROWS {
+                    return Entry::new(last_dir.clone(), "最後".into(), EntryKind::Directory);
+                }
                 let name = format!("{number}.txt");
                 Entry::new(root.join(&name), name.into(), EntryKind::File)
             })
             .collect();
-        let directories =
-            HashMap::from([(root.to_owned(), DirectoryListing::dense(listing.clone()))]);
+        let directories = HashMap::from([
+            (root.to_owned(), DirectoryListing::dense(listing.clone())),
+            (first_dir.clone(), DirectoryListing::dense(Arc::from([]))),
+            (last_dir.clone(), DirectoryListing::dense(Arc::from([]))),
+        ]);
         let ids: Arc<[u64]> = (1..=total as u64).collect();
         let file_identities = FileIdentities {
-            files: HashMap::from([(root.to_owned(), ids.clone())]),
+            files: HashMap::from([
+                (root.to_owned(), ids.clone()),
+                (first_dir.clone(), Arc::from([])),
+                (last_dir.clone(), Arc::from([])),
+            ]),
             denied: HashMap::new(),
         };
-        let ranges = HashMap::from([(root.to_owned(), 0..total)]);
+        let ranges = HashMap::from([
+            (root.to_owned(), 0..total),
+            (first_dir, 1..1),
+            (last_dir.clone(), total..total),
+        ]);
         let stamp = Stamp {
             watch: serde_json::from_value(serde_json::json!({"watch": vec![0; 16], "sequence": 0}))
                 .unwrap(),
             journal: None,
             version: VERSION,
-            directories: 1,
+            directories: directories.len(),
             rows: total,
             memory: usize::MAX,
         };
@@ -1133,7 +1224,9 @@ mod tests {
         let pages = records(root, &directories, &file_identities, &ranges)
             .map(|record| {
                 let page = parse_page::<true, true>(root, &record, total, &decoding).unwrap();
-                assert!(matches!(&page.rows, PageSlice::NeedsJoin(_)));
+                if page.path == root {
+                    assert!(matches!(&page.data, PageData::NeedsJoin { .. }));
+                }
                 vec![page]
             })
             .collect();
@@ -1142,14 +1235,26 @@ mod tests {
         assert!(restored.directories[root].iter().eq(listing.iter()));
         assert_eq!(*restored.ranges, ranges);
         assert!(restored.rows.iter().eq(listing.iter()));
+        let continued = restored.rows.get(PAGE_ROWS).unwrap();
+        assert_eq!(continued.directory_path(), Some(last_dir.as_path()));
+        assert!(continued.as_entry().is_none());
         assert!(std::ptr::eq(
-            restored.rows.get(PAGE_ROWS).unwrap().as_entry().unwrap(),
+            continued.metadata(),
             restored.directories[root]
                 .get(PAGE_ROWS)
                 .unwrap()
-                .as_entry()
-                .unwrap()
+                .metadata()
         ));
+        assert_eq!(
+            restored.memory,
+            restored
+                .directories
+                .iter()
+                .map(|(path, rows)| {
+                    restored_listing_memory(path, rows, file_identities.files[path].len())
+                })
+                .sum::<usize>()
+        );
         assert_eq!(restored.file_identities.unwrap().files[root], ids);
     }
 
