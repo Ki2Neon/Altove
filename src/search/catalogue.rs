@@ -239,10 +239,44 @@ struct Scope {
     processed: AtomicUsize,
     notification_sequence: AtomicU64,
     watcher: Mutex<Option<ScopeWatch>>,
+    #[cfg(all(windows, feature = "search-perf"))]
+    projected_results: ProjectedResults,
     #[cfg(windows)]
     use_generic_watch: AtomicBool,
     preview_pending: AtomicBool,
     preview: Mutex<PreviewSubscription>,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+#[derive(Default)]
+struct ProjectedResults(AtomicU64);
+
+#[cfg(all(windows, feature = "search-perf"))]
+impl ProjectedResults {
+    // The low bit records that at least one result uses the current generation.
+    const PUBLISHED: u64 = 1;
+
+    fn generation(&self) -> u64 {
+        self.0.load(Ordering::Acquire) & !Self::PUBLISHED
+    }
+
+    fn publish(&self, generation: u64) -> bool {
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current & !Self::PUBLISHED == generation).then_some(current | Self::PUBLISHED)
+            })
+            .is_ok()
+    }
+
+    fn invalidate(&self) -> bool {
+        let previous = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(current.wrapping_add(2) & !Self::PUBLISHED)
+            })
+            .unwrap();
+        previous & Self::PUBLISHED != 0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -275,6 +309,8 @@ impl Scope {
             processed: AtomicUsize::new(0),
             notification_sequence: AtomicU64::new(0),
             watcher: Mutex::new(None),
+            #[cfg(all(windows, feature = "search-perf"))]
+            projected_results: ProjectedResults::default(),
             #[cfg(windows)]
             use_generic_watch: AtomicBool::new(false),
             preview_pending: AtomicBool::new(false),
@@ -855,6 +891,8 @@ fn mark_dirty(scope: &Arc<Scope>, mut dirty: Dirty) {
     let notify = {
         let mut state = scope.state.lock().unwrap();
         let notify = state.snapshot.is_some() && state.dirty.is_none() && !state.running;
+        #[cfg(all(windows, feature = "search-perf"))]
+        let notify = scope.projected_results.invalidate() || notify;
         if !dirty.dirs.is_empty() {
             let sequence = scope.notification_sequence.fetch_add(1, Ordering::AcqRel) + 1;
             dirty.record_notification(sequence);
@@ -1532,6 +1570,131 @@ fn rebuild_scope(
     drop(state);
     scope.ready.notify_all();
     persist
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) fn project_saved_names(
+    root: &Path,
+    options: ListingOptions,
+    plan: &super::MatchPlan,
+    cancelled: &AtomicBool,
+) -> Option<super::Outcome> {
+    use super::{disk_index, journal, local_directory, preview_index, resident_watch};
+
+    let stop = || cancelled.load(Ordering::Relaxed);
+    if stop() || !resident_watch::enabled() || ready_entries(root, options).is_some() {
+        return None;
+    }
+
+    let memory = memory_limit();
+    let mut gate = "database";
+    let outcome = (|| {
+        let (cursor, volume_cursor, stored) =
+            disk_index::load_catalogue(root, options, memory / 2, stop, |header, pages| {
+                gate = "stamp";
+                // The saved resident memory estimate does not describe this reader.
+                let Some(stamp) = checkpoint::Stamp::parse(header, usize::MAX) else {
+                    return Ok(None);
+                };
+                gate = "watch";
+                let Some((cursor, changes)) = resident_watch::verified_changes(root, &stamp.watch)
+                else {
+                    return Ok(None);
+                };
+                gate = "changed_before_scan";
+                if changes.iter().any(|change| change.subtree) {
+                    return Ok(None);
+                }
+                gate = "journal_history";
+                let (Some(written), Some(volume_cursor)) = (stamp.journal, journal::position(root))
+                else {
+                    return Ok(None);
+                };
+                if !journal::history_covers(root, written, volume_cursor) {
+                    return Ok(None);
+                }
+                gate = "scan";
+                Ok(
+                    checkpoint::projection::scan(root, &stamp, pages, plan, memory / 2)?
+                        .map(|stored| (cursor, volume_cursor, stored)),
+                )
+            })
+            .ok()??;
+
+        gate = "denied_frontier";
+        let progress = ScanProgress {
+            memory: AtomicUsize::new(0),
+            processed: &AtomicUsize::new(0),
+            should_stop: &stop,
+            limit: &|| memory / 2,
+        };
+        let mut dirty = Dirty::default();
+        probe_denied_frontiers(
+            &stored.denied,
+            options,
+            &progress,
+            &AtomicUsize::new(0),
+            &mut dirty,
+        )
+        .ok()?;
+        if !dirty.subtrees.is_empty() {
+            return None;
+        }
+
+        gate = "candidate_changed";
+        let mut entries = Vec::with_capacity(stored.candidates.len());
+        let mut matcher = plan.matcher();
+        for candidate in stored.candidates {
+            let entry = preview_index::verify(root, &candidate.relative, options, &stop)?;
+            if entry.kind != candidate.kind
+                || entry.metadata.attributes != candidate.attributes
+                || local_directory::file_id(&entry.path) != Some(candidate.id)
+                || matcher.score(&entry.name.to_string_lossy()) != Some(candidate.score)
+            {
+                return None;
+            }
+            entries.push(entry);
+        }
+
+        gate = "live_watch";
+        let scope = scope_for(Key::new(root.to_owned(), options))?;
+        let generation = {
+            let mut watcher = scope.watcher.lock().unwrap();
+            if watcher.is_none() {
+                *watcher = watch(&scope).ok();
+            }
+            watcher.as_ref()?;
+            scope.projected_results.generation()
+        };
+
+        gate = "journal";
+        if journal::name_stability(root, volume_cursor, journal::position(root)?, stop)
+            != journal::NameStability::Stable
+        {
+            return None;
+        }
+        gate = "changed_during_scan";
+        let (_, changes) = resident_watch::verified_changes(root, &cursor)?;
+        if stop() || changes.iter().any(|change| change.subtree) {
+            return None;
+        }
+        gate = "live_watch_changed";
+        if !scope.projected_results.publish(generation) {
+            return None;
+        }
+        Some(super::Outcome {
+            entries,
+            coverage: Coverage {
+                denied: stored.denied.len(),
+                warning: None,
+            },
+            ..Default::default()
+        })
+    })();
+    if outcome.is_none() && super::search_performance_trace() && !stop() {
+        eprintln!("altove_perf search_checkpoint_projection_declined {gate}");
+    }
+    outcome
 }
 
 fn restore_catalogue(
@@ -4290,6 +4453,22 @@ pub(super) fn fixed_drive(_: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "search-perf"))]
+    #[test]
+    fn projected_results_only_publish_for_the_watched_generation() {
+        let watch = ProjectedResults::default();
+        let first = watch.generation();
+        assert!(!watch.invalidate());
+        assert!(!watch.publish(first));
+
+        let next = watch.generation();
+        assert!(watch.publish(next));
+        assert!(watch.publish(next));
+        assert!(watch.invalidate());
+        assert!(!watch.invalidate());
+        assert!(!watch.publish(next));
+    }
 
     #[test]
     fn filtered_data_events_relist_parent_and_preserve_structural_events() {

@@ -218,6 +218,12 @@ GUI を起動せず、乱数名のハードリンク1件と該当なしを、MFT
 cargo test --locked --release --features search-perf search::mft::resident::tests::resident_random_names_hit_and_miss_profile -- --exact --ignored --nocapture
 ```
 
+## 保存ページからの名前検索の実験
+
+`search-perf` を有効にした Release ビルドで、索引を保存する最初のプロセスと再起動後の両方に `ALTOVE_TEST_CHECKPOINT_PROJECTION=1` を設定する。標準権限の非表示デスクトップで、NTFS ボリューム直下から単一語の名前検索を測る。設定を外した同じビルドを比較に使う。両方で最初の描画と確定描画までの時間、結果の順序付きパス、プロセスの使用メモリを記録する。
+
+試験経路は保存ページを並列で照合し、一致した行だけを復元する。索引保存後の名前・属性・アクセス権に関わる変更、監視欠落、ページ破損のいずれかを検知すると通常検索で確定する。`ALTOVE_PERF=1` のログで `search_checkpoint_projected` は試験経路の採用、`search_checkpoint_projection_declined` は通常検索へ移った理由を示す。試験中は先読みを止めるため、同じ結果が返った試行でも採用時と通常検索に移った場合を区別して測る。
+
 ## Windows での測定例
 
 Ryzen 7 7800X3D（8 コア・16 論理プロセッサ）、NTFS、既定のメモリ上限を使った Altove Release と Everything 1.4.1.1028 の分離フォルダー索引。1 条件につき 60 回測定し、全試行で結果パスの集合が一致した。表の各範囲は 10 条件それぞれの p95 の最小値と最大値。

@@ -90,7 +90,7 @@ struct Signals {
 pub(super) struct Watch {
     signals: Arc<Signals>,
     thread: Option<JoinHandle<()>>,
-    #[cfg(feature = "search-perf")]
+    #[cfg(any(test, feature = "search-perf"))]
     directory_identity: (u64, [u8; 16]),
 }
 
@@ -180,7 +180,7 @@ impl Watch {
         let watch = Self {
             signals,
             thread: Some(thread),
-            #[cfg(feature = "search-perf")]
+            #[cfg(any(test, feature = "search-perf"))]
             directory_identity,
         };
         ready
@@ -193,12 +193,16 @@ impl Watch {
             .then_some(watch)
     }
 
+    #[cfg(any(test, feature = "search-perf"))]
+    pub(super) fn watches_directory(&self, identity: (u64, [u8; 16])) -> bool {
+        self.directory_identity == identity
+    }
+
     #[cfg(feature = "search-perf")]
     pub(super) fn watches_ntfs_directory(&self, (volume, file): (u64, u64)) -> bool {
-        let (watched_volume, identifier) = self.directory_identity;
-        watched_volume == volume
-            && identifier[..8] == file.to_le_bytes()
-            && identifier[8..] == [0; 8]
+        let mut identifier = [0; 16];
+        identifier[..8].copy_from_slice(&file.to_le_bytes());
+        self.watches_directory((volume, identifier))
     }
 
     pub(super) fn drain(&self) -> bool {

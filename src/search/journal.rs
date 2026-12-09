@@ -27,7 +27,7 @@ pub(super) enum NameStability {
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
-pub(super) use windows_journal::{leaf_parent_changes, name_stability};
+pub(super) use windows_journal::{history_covers, leaf_parent_changes, name_stability};
 #[cfg(windows)]
 pub(super) use windows_journal::{position, read};
 
@@ -182,6 +182,17 @@ mod windows_journal {
 
     pub(in crate::search) fn position(root: &Path) -> Option<Position> {
         Some(bounds(&volume(root)?)?.0)
+    }
+
+    #[cfg(feature = "search-perf")]
+    pub(in crate::search) fn history_covers(
+        root: &Path,
+        before: Position,
+        after: Position,
+    ) -> bool {
+        volume(root)
+            .and_then(|volume| bounds(&volume))
+            .is_some_and(|window| covers_window(before, after, window))
     }
 
     /// Observe the available journal records within `[before, after)`. NTFS

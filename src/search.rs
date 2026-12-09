@@ -557,7 +557,18 @@ pub fn invalidate_scope(path: &Path) {
     catalogue::invalidate(path);
 }
 
+#[cfg(all(windows, feature = "search-perf"))]
+fn checkpoint_projection_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("ALTOVE_TEST_CHECKPOINT_PROJECTION").as_deref() == Ok("1"));
+    *ENABLED
+}
+
 pub(crate) fn prepare_nested(root: PathBuf, options: ListingOptions) {
+    #[cfg(all(windows, feature = "search-perf"))]
+    if checkpoint_projection_enabled() {
+        return;
+    }
     #[cfg(all(windows, feature = "search-perf"))]
     if let Some(mode) = mft_experiment_mode() {
         if mode.is_probe() {
@@ -577,7 +588,7 @@ pub(crate) fn prepare_saved_volume(root: &Path, options: ListingOptions) {
         use std::path::{Component, Prefix};
 
         #[cfg(feature = "search-perf")]
-        if mft_experiment_mode().is_some() {
+        if mft_experiment_mode().is_some() || checkpoint_projection_enabled() {
             return;
         }
         if !disk_index::enabled() || !resident_watch::enabled() {
@@ -1024,6 +1035,29 @@ fn execute(
             });
         }
     };
+    #[cfg(all(windows, feature = "search-perf"))]
+    if !remote
+        && checkpoint_projection_enabled()
+        && perf_requested_query(&request.query)
+        && request.spec.target == Target::Name
+        && request.spec.filter.is_empty()
+        && let Source::Tree { root, options } = &request.source
+        && let Prepared::Name(plan @ MatchPlan::Terms { terms, .. }) = &prepared
+        && terms.len() == 1
+    {
+        let started = Instant::now();
+        if let Some(outcome) =
+            catalogue::project_saved_names(root, *options, plan, &request.cancelled)
+        {
+            if search_performance_trace() {
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                let rows = outcome.entries.len();
+                eprintln!("altove_perf search_checkpoint_projected {elapsed:.3} {rows}");
+                eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {rows}");
+            }
+            return Some(outcome);
+        }
+    }
     #[cfg(all(windows, feature = "search-perf"))]
     let mut mft_head_start = None;
     #[cfg(all(windows, feature = "search-perf"))]

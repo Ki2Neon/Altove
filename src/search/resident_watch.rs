@@ -60,6 +60,9 @@ use windows::{
 
 use crate::startup;
 
+#[cfg(any(test, feature = "search-perf"))]
+use super::filtered_watch;
+
 mod security;
 
 const WORKER: &str = "--search-cache-watch";
@@ -73,6 +76,8 @@ const MAX_REQUEST: usize = 2 * MAX_PATH_UNITS + 64;
 const CONNECT_LIMIT: Duration = Duration::from_millis(1_500);
 const POLICY_POLL_MS: u32 = 1_500;
 const MAGIC: &[u8; 4] = b"ASW2";
+const LEGACY_REPLY: u8 = 1;
+const VERIFIED_REPLY: u8 = 2;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE: Mutex<()> = Mutex::new(());
@@ -124,6 +129,7 @@ pub(super) fn register(root: &Path) -> Option<Checkpoint> {
                     &endpoint
                         .exchange(&pipe, &Request::Register(root.to_owned()))
                         .ok()?,
+                    LEGACY_REPLY,
                 )?;
                 return (enabled() && paths.is_empty()).then_some(checkpoint);
             }
@@ -147,7 +153,26 @@ pub(super) fn changes(
     root: &Path,
     checkpoint: &Checkpoint,
 ) -> Option<(Checkpoint, Vec<WatchChange>)> {
-    if !enabled() || !valid_root(root) {
+    request_changes(root, checkpoint, false)
+}
+
+/// Drain both native streams on a volume root. Here a non-subtree change is
+/// a size, last-write or creation-time notification, with no name, attribute
+/// or security notification for that path in this cursor window.
+#[cfg(feature = "search-perf")]
+pub(super) fn verified_changes(
+    root: &Path,
+    checkpoint: &Checkpoint,
+) -> Option<(Checkpoint, Vec<WatchChange>)> {
+    request_changes(root, checkpoint, true)
+}
+
+fn request_changes(
+    root: &Path,
+    checkpoint: &Checkpoint,
+    verified: bool,
+) -> Option<(Checkpoint, Vec<WatchChange>)> {
+    if !enabled() || !valid_root(root) || (verified && volume_root_letter(root).is_none()) {
         return None;
     }
     let endpoint = Endpoint::open().ok()?;
@@ -163,8 +188,13 @@ pub(super) fn changes(
             Err(_) => return None,
         }
     };
-    let request = Request::Changes(root.to_owned(), checkpoint.clone());
-    let (next, paths) = decode_reply(&endpoint.exchange(&pipe, &request).ok()?)?;
+    let request = Request::Changes(root.to_owned(), checkpoint.clone(), verified);
+    let reply_kind = if verified {
+        VERIFIED_REPLY
+    } else {
+        LEGACY_REPLY
+    };
+    let (next, paths) = decode_reply(&endpoint.exchange(&pipe, &request).ok()?, reply_kind)?;
     (enabled() && next.watch == checkpoint.watch && next.sequence >= checkpoint.sequence).then(
         || {
             (
@@ -452,10 +482,17 @@ fn serve() -> io::Result<()> {
             Some(Request::Stop) => Some(vec![1]),
             Some(Request::Register(root)) => watches
                 .register(root)
-                .and_then(|cursor| encode_reply(&cursor, &[])),
-            Some(Request::Changes(root, cursor)) => watches
-                .changes(&root, &cursor)
-                .and_then(|(cursor, paths)| encode_reply(&cursor, &paths)),
+                .and_then(|cursor| encode_reply(&cursor, &[], LEGACY_REPLY)),
+            Some(Request::Changes(root, cursor, verified)) => watches
+                .changes(&root, &cursor, verified)
+                .and_then(|(cursor, paths)| {
+                    let kind = if verified {
+                        VERIFIED_REPLY
+                    } else {
+                        LEGACY_REPLY
+                    };
+                    encode_reply(&cursor, &paths, kind)
+                }),
             None => None,
         };
         if startup::write(handle, response.as_deref().unwrap_or(&[0])).is_ok() {
@@ -473,7 +510,7 @@ fn serve() -> io::Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
     Register(PathBuf),
-    Changes(PathBuf, Checkpoint),
+    Changes(PathBuf, Checkpoint, bool),
     Stop,
 }
 
@@ -485,8 +522,8 @@ impl Request {
                 bytes.push(1);
                 push_path(&mut bytes, root)?;
             }
-            Self::Changes(root, cursor) => {
-                bytes.push(2);
+            Self::Changes(root, cursor, verified) => {
+                bytes.push(if *verified { 4 } else { 2 });
                 push_path(&mut bytes, root)?;
                 push_checkpoint(&mut bytes, cursor);
             }
@@ -500,7 +537,17 @@ impl Request {
         let opcode = frame.split_off_first().copied()?;
         let request = match opcode {
             1 => Self::Register(take_root(&mut frame)?),
-            2 => Self::Changes(take_root(&mut frame)?, take_checkpoint(&mut frame)?),
+            2 | 4 => {
+                let root = take_root(&mut frame)?;
+                let verified = opcode == 4;
+                if verified
+                    && (!cfg!(any(test, feature = "search-perf"))
+                        || volume_root_letter(&root).is_none())
+                {
+                    return None;
+                }
+                Self::Changes(root, take_checkpoint(&mut frame)?, verified)
+            }
             3 => Self::Stop,
             _ => return None,
         };
@@ -518,6 +565,15 @@ fn valid_root(root: &Path) -> bool {
                 Component::Prefix(_) | Component::RootDir | Component::Normal(_)
             )
         })
+}
+
+fn volume_root_letter(root: &Path) -> Option<u8> {
+    let letter = crate::browser::drive_letter(root)?;
+    let mut components = root.components();
+    (matches!(components.next(), Some(Component::Prefix(_)))
+        && components.next() == Some(Component::RootDir)
+        && components.next().is_none())
+    .then_some(letter)
 }
 
 fn relative(path: &Path) -> bool {
@@ -572,11 +628,11 @@ fn take_checkpoint(frame: &mut &[u8]) -> Option<Checkpoint> {
     })
 }
 
-fn encode_reply(cursor: &Checkpoint, paths: &[WatchChange]) -> Option<Vec<u8>> {
+fn encode_reply(cursor: &Checkpoint, paths: &[WatchChange], kind: u8) -> Option<Vec<u8>> {
     if paths.len() > MAX_CHANGES {
         return None;
     }
-    let mut bytes = vec![1];
+    let mut bytes = vec![kind];
     push_checkpoint(&mut bytes, cursor);
     bytes.extend((paths.len() as u16).to_le_bytes());
     for change in paths {
@@ -586,8 +642,8 @@ fn encode_reply(cursor: &Checkpoint, paths: &[WatchChange]) -> Option<Vec<u8>> {
     (bytes.len() <= MAX_REPLY).then_some(bytes)
 }
 
-fn decode_reply(mut frame: &[u8]) -> Option<(Checkpoint, Vec<WatchChange>)> {
-    if frame.split_off_first() != Some(&1) {
+fn decode_reply(mut frame: &[u8], kind: u8) -> Option<(Checkpoint, Vec<WatchChange>)> {
+    if frame.split_off_first() != Some(&kind) {
         return None;
     }
     let cursor = take_checkpoint(&mut frame)?;
@@ -615,6 +671,8 @@ struct RootIdentity {
     id: [u8; 16],
     attributes: u32,
     security: String,
+    #[cfg(any(test, feature = "search-perf"))]
+    volume_root: bool,
 }
 
 impl RootIdentity {
@@ -630,7 +688,8 @@ impl RootIdentity {
             return None;
         }
         // A path on a fixed drive may still lead to a remote drive via an ancestor link.
-        if !super::catalogue::fixed_drive(&fs::canonicalize(root).ok()?) {
+        let canonical = fs::canonicalize(root).ok()?;
+        if !super::catalogue::fixed_drive(&canonical) {
             return None;
         }
         let handle = HANDLE(file.as_raw_handle());
@@ -657,6 +716,11 @@ impl RootIdentity {
             id: identity.FileId.Identifier,
             attributes: metadata.file_attributes(),
             security: root_security(handle)?,
+            // A SUBST drive can open an ordinary NTFS directory. The native
+            // volume proof cannot cover its root name via a parent watcher.
+            #[cfg(any(test, feature = "search-perf"))]
+            volume_root: volume_root_letter(root)
+                .is_some_and(|letter| volume_root_letter(&canonical) == Some(letter)),
         })
     }
 }
@@ -732,13 +796,19 @@ impl Watches {
         &mut self,
         root: &Path,
         since: &Checkpoint,
+        verified: bool,
     ) -> Option<(Checkpoint, Vec<WatchChange>)> {
         let scope = self.roots.get_mut(root)?;
+        if verified && !scope.watch.uses_native_coverage() {
+            return None;
+        }
         if RootIdentity::open(root).as_ref() != Some(&scope.identity) {
             scope.journal.lock().unwrap().valid = false;
             return None;
         }
-        if !scope.security.drain() {
+        if !scope.watch.drain()
+            || (verified && RootIdentity::open(root).as_ref() != Some(&scope.identity))
+        {
             scope.journal.lock().unwrap().valid = false;
             return None;
         }
@@ -751,13 +821,59 @@ struct Scope {
     identity: RootIdentity,
     journal: Arc<Mutex<Journal>>,
     used: Instant,
-    security: security::Watch,
-    _watcher: RecommendedWatcher,
+    watch: ScopeWatch,
+}
+
+enum ScopeWatch {
+    #[cfg(any(test, feature = "search-perf"))]
+    Native(filtered_watch::Watch),
+    Legacy {
+        security: security::Watch,
+        _watcher: RecommendedWatcher,
+    },
+}
+
+impl ScopeWatch {
+    fn uses_native_coverage(&self) -> bool {
+        match self {
+            #[cfg(any(test, feature = "search-perf"))]
+            Self::Native(_) => true,
+            Self::Legacy { .. } => false,
+        }
+    }
+
+    fn drain(&self) -> bool {
+        match self {
+            #[cfg(any(test, feature = "search-perf"))]
+            Self::Native(watch) => watch.drain(),
+            Self::Legacy { security, .. } => security.drain(),
+        }
+    }
 }
 
 impl Scope {
     fn open(root: &Path, identity: RootIdentity) -> Option<Self> {
         let watch = unsafe { CoCreateGuid().ok()? }.to_u128().to_le_bytes();
+        #[cfg(any(test, feature = "search-perf"))]
+        if identity.volume_root
+            && std::env::var("ALTOVE_TEST_CHECKPOINT_PROJECTION").as_deref() == Ok("1")
+        {
+            let journal = Arc::new(Mutex::new(Journal::new(watch)));
+            let sink = journal.clone();
+            let target = root.to_owned();
+            if let Some(native) = filtered_watch::Watch::start(root, move |batch| {
+                sink.lock().unwrap().native_batch(&target, batch);
+            })
+            .filter(|native| native.watches_directory((identity.volume, identity.id)))
+            {
+                return (RootIdentity::open(root).as_ref() == Some(&identity)).then_some(Self {
+                    identity,
+                    journal,
+                    used: Instant::now(),
+                    watch: ScopeWatch::Native(native),
+                });
+            }
+        }
         let journal = Arc::new(Mutex::new(Journal::new(watch)));
         let security = security::Watch::start(root, journal.clone())?;
         let sink = journal.clone();
@@ -776,8 +892,10 @@ impl Scope {
             identity,
             journal,
             used: Instant::now(),
-            security,
-            _watcher: watcher,
+            watch: ScopeWatch::Legacy {
+                security,
+                _watcher: watcher,
+            },
         })
     }
 }
@@ -814,6 +932,23 @@ impl Journal {
             watch: self.watch,
             sequence: self.latest,
         })
+    }
+
+    #[cfg(any(test, feature = "search-perf"))]
+    fn native_batch(&mut self, root: &Path, batch: Option<filtered_watch::ChangeBatch>) {
+        let Some(batch) = batch else {
+            self.valid = false;
+            return;
+        };
+        for path in batch.paths {
+            if !relative(&path) {
+                self.valid = false;
+                return;
+            }
+            if !super::catalogue::is_cache_path(&root.join(&path)) {
+                self.push(path, batch.subtree);
+            }
+        }
     }
 
     fn event(&mut self, root: &Path, event: notify::Result<Event>) {
@@ -971,9 +1106,12 @@ mod tests {
             path: PathBuf::from(OsString::from_wide(&[b'x' as u16, 0xd800])),
             subtree: true,
         };
-        let reply = encode_reply(&point, std::slice::from_ref(&name)).unwrap();
-        assert_eq!(decode_reply(&reply), Some((point.clone(), vec![name])));
-        assert!(decode_reply(&reply[..reply.len() - 1]).is_none());
+        let reply = encode_reply(&point, std::slice::from_ref(&name), LEGACY_REPLY).unwrap();
+        assert_eq!(
+            decode_reply(&reply, LEGACY_REPLY),
+            Some((point.clone(), vec![name]))
+        );
+        assert!(decode_reply(&reply[..reply.len() - 1], LEGACY_REPLY).is_none());
         for path in [PathBuf::from(r"..\other"), PathBuf::from(r"C:\outside")] {
             assert!(
                 decode_reply(
@@ -982,9 +1120,11 @@ mod tests {
                         &[WatchChange {
                             path,
                             subtree: false
-                        }]
+                        }],
+                        LEGACY_REPLY,
                     )
-                    .unwrap()
+                    .unwrap(),
+                    LEGACY_REPLY,
                 )
                 .is_none()
             );
@@ -994,6 +1134,73 @@ mod tests {
             Some(Request::Stop)
         );
         assert!(Request::decode(b"ASW2\x03extra").is_none());
+    }
+
+    #[test]
+    fn verified_wire_requires_an_explicit_reply_and_volume_root() {
+        let point = Checkpoint {
+            watch: [4; 16],
+            sequence: 1,
+        };
+        let legacy = encode_reply(&point, &[], LEGACY_REPLY).unwrap();
+        let verified = encode_reply(&point, &[], VERIFIED_REPLY).unwrap();
+        assert!(decode_reply(&legacy, VERIFIED_REPLY).is_none());
+        assert!(decode_reply(&verified, LEGACY_REPLY).is_none());
+        assert!(decode_reply(&[0], VERIFIED_REPLY).is_none());
+        assert_eq!(
+            decode_reply(&verified, VERIFIED_REPLY),
+            Some((point.clone(), Vec::new()))
+        );
+
+        let root = PathBuf::from(r"C:\");
+        let legacy_request = Request::Changes(root.clone(), point.clone(), false);
+        let verified_request = Request::Changes(root, point.clone(), true);
+        assert_eq!(legacy_request.encode().unwrap()[MAGIC.len()], 2);
+        assert_eq!(verified_request.encode().unwrap()[MAGIC.len()], 4);
+        let subtree = Request::Changes(PathBuf::from(r"C:\folder"), point, true);
+        assert!(Request::decode(&subtree.encode().unwrap()).is_none());
+        assert_eq!(volume_root_letter(Path::new(r"C:\")), Some(b'C'));
+        assert_eq!(volume_root_letter(Path::new(r"\\?\C:\")), Some(b'C'));
+        assert_eq!(volume_root_letter(Path::new(r"C:\folder")), None);
+        assert_eq!(volume_root_letter(Path::new(r"\\server\share\")), None);
+    }
+
+    #[test]
+    fn native_batches_distinguish_metadata_and_invalidate_lost_coverage() {
+        let mut journal = Journal::new([5; 16]);
+        let initial = journal.cursor().unwrap();
+        let root = Path::new(r"C:\");
+        let path = PathBuf::from("altove-native-watch-fixture.txt");
+        journal.native_batch(
+            root,
+            Some(filtered_watch::ChangeBatch {
+                paths: vec![path.clone()],
+                subtree: false,
+            }),
+        );
+        assert_eq!(
+            journal.changes(&initial).unwrap().1,
+            [WatchChange {
+                path: path.clone(),
+                subtree: false,
+            }]
+        );
+        journal.native_batch(
+            root,
+            Some(filtered_watch::ChangeBatch {
+                paths: vec![path.clone()],
+                subtree: true,
+            }),
+        );
+        assert_eq!(
+            journal.changes(&initial).unwrap().1,
+            [WatchChange {
+                path,
+                subtree: true,
+            }]
+        );
+        journal.native_batch(root, None);
+        assert!(journal.changes(&initial).is_none());
     }
 
     #[test]

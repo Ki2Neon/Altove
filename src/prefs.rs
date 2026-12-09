@@ -753,6 +753,14 @@ impl PrefsStore {
             self.0.shared.available.notify_one();
         }
     }
+
+    pub fn remember_last_folder(&self, preferences: &mut Preferences, path: &Path) {
+        let folder = StoredPath::from_path(path);
+        if preferences.last_folder.as_ref() != Some(&folder) {
+            preferences.last_folder = Some(folder);
+            self.save(preferences);
+        }
+    }
 }
 
 impl Drop for Writer {
@@ -1339,6 +1347,34 @@ mod tests {
         missing.normalize_custom_themes();
         assert_eq!(missing.theme, ThemeChoice::default());
         assert!(missing.show_hidden);
+    }
+
+    #[test]
+    fn last_folder_is_saved_only_when_the_path_changes() {
+        let root = env::temp_dir().join(format!(
+            "altove-prefs-last-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed),
+        ));
+        let path = root.join("settings.json");
+        let first = Path::new(r"C:\前回");
+        let second = Path::new(r"C:\次回");
+        let mut preferences = Preferences {
+            last_folder: Some(StoredPath::from_path(first)),
+            ..Preferences::default()
+        };
+
+        let store = PrefsStore::for_path(Some(path.clone()));
+        store.remember_last_folder(&mut preferences, first);
+        drop(store);
+        assert!(!path.exists());
+
+        let store = PrefsStore::for_path(Some(path.clone()));
+        store.remember_last_folder(&mut preferences, second);
+        drop(store);
+        assert_eq!(read(&path).last_folder, Some(StoredPath::from_path(second)));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

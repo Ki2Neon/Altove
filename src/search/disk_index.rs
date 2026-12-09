@@ -616,6 +616,74 @@ pub(super) struct CataloguePages<'a> {
 }
 
 impl CataloguePages<'_> {
+    /// Visits bounded batches in sealed page order. A successful return
+    /// certifies EOF; a cancelled or declined visit cannot certify coverage.
+    #[cfg(any(test, all(windows, feature = "search-perf")))]
+    pub(super) fn visit<T: Send>(
+        self,
+        decode: impl Fn(&[u8]) -> Option<T> + Sync,
+        mut visit: impl FnMut(T) -> bool,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<bool> {
+        let workers = pool.map_or(1, rayon::ThreadPool::current_num_threads);
+        let per_guard = CATALOGUE_PAGE_LIMIT + self.scope.len() + size_of::<u64>() + 128;
+        let batch_size = (self.remaining.into_inner() / per_guard)
+            .min(workers.saturating_mul(2))
+            .min(self.count);
+        if batch_size == 0 {
+            return Ok(false);
+        }
+        let mut key = block_key(self.scope, 1);
+        let end = prefix_end(self.scope)?;
+        let mut records = self
+            .table
+            .range(key.as_slice()..end.as_slice())
+            .map_err(message)?;
+        let mut guards = Vec::with_capacity(batch_size);
+        for base in (1..=self.count).step_by(batch_size) {
+            if (self.should_stop)() {
+                return Ok(false);
+            }
+            let count = (self.count - base + 1).min(batch_size);
+            for ordinal in base..base + count {
+                set_block_key(&mut key, self.scope.len(), ordinal as u64);
+                let (record, page) = records.next().ok_or_else(invalid)?.map_err(message)?;
+                if record.value() != key.as_slice()
+                    || page.value().len() <= size_of::<u32>()
+                    || page.value().len() > CATALOGUE_PAGE_LIMIT + size_of::<u32>()
+                {
+                    return Err(invalid());
+                }
+                guards.push((record, page));
+            }
+            let pages: Vec<_> = guards
+                .iter()
+                .map(|(key, page)| (key.value(), page.value()))
+                .collect();
+            let parse = |&(key, page): &(&[u8], &[u8])| -> Result<Option<T>> {
+                if (self.should_stop)() {
+                    return Ok(None);
+                }
+                Ok(decode(checked_record(key, page)?))
+            };
+            let decoded: Result<Vec<_>> = match pool.filter(|_| count > 1) {
+                Some(pool) => pool.install(|| pages.par_iter().map(parse).collect()),
+                None => pages.iter().map(parse).collect(),
+            };
+            guards.clear();
+            for page in decoded? {
+                let Some(page) = page else { return Ok(false) };
+                if (self.should_stop)() || !visit(page) {
+                    return Ok(false);
+                }
+            }
+        }
+        if records.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(!(self.should_stop)())
+    }
+
     pub(super) fn decode<T: Send>(
         self,
         decode: impl Fn(&[u8]) -> Option<T> + Sync,
@@ -3007,6 +3075,42 @@ mod tests {
             .unwrap();
         assert_eq!(saved, pages);
 
+        let overhead = checkpoint.len() + pages.len() * size_of::<Vec<u8>>();
+        let guard = CATALOGUE_PAGE_LIMIT + scope.len() + size_of::<u64>() + 128;
+        let mut streamed = Vec::new();
+        let stream = read_catalogue(
+            &db,
+            &scope,
+            overhead + 2 * guard,
+            || false,
+            |_, pages| {
+                pages
+                    .visit(
+                        |page| Some(page.to_vec()),
+                        |page| {
+                            streamed.push(page);
+                            true
+                        },
+                        Some(&pool),
+                    )
+                    .map(Some)
+            },
+        )
+        .unwrap();
+        assert_eq!(stream, Some(true));
+        assert_eq!(streamed, pages);
+        for limit in [overhead + guard - 1, overhead + guard] {
+            let stream = read_catalogue(
+                &db,
+                &scope,
+                limit,
+                || false,
+                |_, pages| pages.visit(|_| Some(()), |_| false, None).map(Some),
+            )
+            .unwrap();
+            assert_eq!(stream, Some(false));
+        }
+
         let cancelled = AtomicBool::new(false);
         let stopped = read_catalogue(
             &db,
@@ -3047,6 +3151,16 @@ mod tests {
         }
         transaction.commit().unwrap();
         assert!(read_catalogue(&db, &scope, bytes, || false, accept).is_err());
+        assert!(
+            read_catalogue(
+                &db,
+                &scope,
+                overhead + guard,
+                || false,
+                |_, pages| pages.visit(|_| Some(()), |_| true, None).map(Some),
+            )
+            .is_err()
+        );
 
         let transaction = db.begin_write().unwrap();
         {

@@ -26,6 +26,8 @@ use crate::search::{
 };
 
 mod layout;
+#[cfg(any(test, all(windows, feature = "search-perf")))]
+pub(super) mod projection;
 use layout::{LayoutBuilder, RecordOrder, Run, Runs};
 
 const LEGACY_VERSION: u8 = 2;

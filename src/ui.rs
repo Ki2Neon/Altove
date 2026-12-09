@@ -48,7 +48,7 @@ use crate::{
     browser::{self, Browser, Entry, ListingOptions, RequestKey},
     input::{Input, InputEvent},
     native_menu::{self, NativeMenu},
-    prefs::{AddressClick, Column, Preferences, PrefsStore, Startup, StoredPath, ViewPrefs},
+    prefs::{AddressClick, Column, Preferences, PrefsStore, Startup, ViewPrefs},
     presentation::{self, KnownFolder, Presentation, ShellRow},
     search::{self, Search, SearchBackend},
     shell::{self, Shell},
@@ -110,6 +110,11 @@ impl Settings {
         let mut prefs = self.0.0.borrow_mut();
         patch(&mut prefs);
         self.0.1.save(&prefs);
+    }
+
+    fn remember_last_folder(&self, path: &Path) {
+        let (preferences, store) = self.0.as_ref();
+        store.remember_last_folder(&mut preferences.borrow_mut(), path);
     }
 }
 
@@ -1404,8 +1409,7 @@ impl Explorer {
             self.browser.watch(view, path.to_path_buf());
             if moved && index == self.active {
                 search::prepare_saved_volume(path, self.listing_options(path));
-                self.settings
-                    .change(|prefs| prefs.last_folder = Some(StoredPath::from_path(path)));
+                self.settings.remember_last_folder(path);
             }
         } else if moved {
             self.browser.close(view);
