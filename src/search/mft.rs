@@ -33,6 +33,8 @@ mod layout;
 mod matcher;
 #[cfg(windows)]
 mod namespace;
+#[cfg(all(windows, feature = "search-perf"))]
+mod ranges;
 #[cfg(windows)]
 mod resident;
 #[cfg(windows)]
@@ -114,6 +116,7 @@ use native::{
 enum AuditMode {
     Stream,
     Parallel,
+    Ranges,
     Resident,
     Namespace,
 }
@@ -505,6 +508,7 @@ mod native {
         pub(in crate::search) unresolved: u64,
         pub(in crate::search) resident: Option<ResidentTiming>,
         pub(in crate::search) namespace: Option<NamespaceTiming>,
+        pub(in crate::search) ranges: Option<super::ranges::Timing>,
     }
 
     #[cfg(feature = "search-perf")]
@@ -535,7 +539,7 @@ mod native {
         stop: impl Fn() -> bool,
         mut visit: impl FnMut(AuditName) -> bool,
     ) -> Result<AuditInventory, String> {
-        use super::{AuditMode, namespace};
+        use super::{AuditMode, namespace, ranges};
         use crate::search::{index_memory_limits, local_directory::mft_scope_binding};
 
         if !is_elevated() {
@@ -655,6 +659,36 @@ mod native {
                 build_ms,
                 resolve_ms: resolve_started.elapsed().as_secs_f64() * 1_000.0,
             });
+        } else if mode == AuditMode::Ranges {
+            let pool = crate::search::search_pool(crate::search::PARALLEL_THRESHOLD)
+                .ok_or("parallel MFT layout requires more than one search thread")?;
+            let Some(audit) = ranges::compare(
+                &volume.handle,
+                || {
+                    open_ntfs_volume_at(root, drive, Some(&scope_binding.volume_device))
+                        .map(|volume| volume.handle)
+                },
+                pool,
+                needle,
+                // This mode is a CLI diagnostic. Its runner cancels the
+                // process, including the independently opened volume handles.
+                || false,
+            )?
+            else {
+                return Ok(inventory);
+            };
+            inventory.visited = audit.names;
+            inventory.complete = !stop()
+                && audit.timing.inventory_match
+                && audit.matches.into_iter().all(|record| {
+                    resolve_live(
+                        record.file_ref,
+                        record.parent_ref,
+                        record.attributes,
+                        &record.name,
+                    )
+                });
+            inventory.ranges = Some(audit.timing);
         } else if mode == AuditMode::Parallel {
             let pool = crate::search::search_pool(crate::search::PARALLEL_THRESHOLD)
                 .ok_or("parallel MFT layout requires more than one search thread")?;

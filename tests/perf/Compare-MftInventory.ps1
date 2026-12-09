@@ -5,7 +5,8 @@ param(
     [ValidateRange(10, 600)][int] $TimeoutSeconds = 180,
     [switch] $CompareResident,
     [switch] $CompareNamespace,
-    [switch] $CompareParallel
+    [switch] $CompareParallel,
+    [switch] $CompareRanges
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +51,24 @@ $modes = @('stream')
 if ($CompareResident) { $modes += 'resident' }
 if ($CompareNamespace) { $modes += 'namespace' }
 if ($CompareParallel) { $modes += 'parallel' }
+if ($CompareRanges) { $modes += 'ranges' }
+
+function Get-RangeEvidenceProblem($Ranges) {
+    if ($Ranges.inventory_match -isnot [bool] -or !$Ranges.inventory_match) {
+        return 'The file-reference ranges did not have a verified inventory match against the unfiltered scan.'
+    }
+    if ($Ranges.workers -isnot [long] -or $Ranges.workers -lt 2 -or
+        $Ranges.record_slots -isnot [long] -or $Ranges.record_slots -lt 1) {
+        return 'The range audit did not report multiple workers and a positive MFT record-slot count.'
+    }
+    foreach ($field in 'scan_ms', 'reference_ms') {
+        $value = $Ranges[$field]
+        if (($value -isnot [long] -and $value -isnot [double]) -or
+            ![double]::IsFinite($value) -or $value -le 0) {
+            return "The range audit did not report a finite positive $field."
+        }
+    }
+}
 
 function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial, [string] $Mode) {
     $start = [Diagnostics.ProcessStartInfo]::new($pinned)
@@ -149,6 +168,12 @@ function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial, [string] $Mode) {
                 $result.status = 'error'
                 $result.reason = 'The namespace audit did not report a namespace build and candidate resolution.'
             }
+        } elseif ($Mode -ceq 'ranges') {
+            $problem = Get-RangeEvidenceProblem $audit.ranges
+            if ($problem) {
+                $result.status = 'inconclusive'
+                $result.reason = $problem
+            }
         }
     }
     $result
@@ -183,6 +208,7 @@ $report = Join-Path $run.FullName 'report.json'
     compared_resident = $CompareResident.IsPresent
     compared_namespace = $CompareNamespace.IsPresent
     compared_parallel = $CompareParallel.IsPresent
+    compared_ranges = $CompareRanges.IsPresent
     binary = $original; pinned_binary = $pinned
     fixture = [ordered]@{ source_path = $source; alias_path = $aliasPath; missing_name = $missingName }
     trials = $trials

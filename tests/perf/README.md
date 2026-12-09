@@ -138,6 +138,8 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 別の標準権限の実機比較では、同じ名前列挙 API と12ワーカーで、C:\ の約41万フォルダーと322万件の名前を走査した。絶対パス指定は4.24〜4.28秒、親からの相対指定は4.03〜4.09秒、ファイル ID で開いて現在のパスを照合する方式は4.80〜4.82秒。パス集合、一致1件・不一致0件、アクセス拒否48件は全方式で一致した。ID 方式の実装への採用は見送った。時間は列挙単体。
 
+C:\ の索引なし検索で `GetFileInformationByHandleEx` と `NtQueryDirectoryFileEx` を比較した。一致あり・該当なしと実行順を独立に切り替え、標準権限・メモリ上限解除の同一 Release ファイルで各方式8回ずつ計測した。全試行で結果と順序は一致した。全件確定の中央値は初回比較で5.46秒と5.32秒、終了条件を厳密にした版での再計測では5.32秒と5.49秒だった。通常検索は Win32 を使う。NT API の計測は `search-perf` ビルドで `ALTOVE_TEST_NT_DIRECTORY=1` を設定する。 [Windows のディレクトリ列挙](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfileex)
+
 実機の11組では、再起動と再検索264試行、索引なし88試行の全組でパスと順位が一致した。同一の約322万件の保存索引で1文字の全候補を抽出する中央値は1,272 msから488 ms、独立した32フォルダーを再照合する中央値は3.58 msから1.90 msに短縮した。C:\ の初回列挙のみを測った中央値は4.23秒から4.18秒。再起動直後の完全一致の確定描画は現行2.61秒、列挙・照合案4.87秒、ベクトル案5.07秒で、両案とも描画時間の採用基準を満たさなかった。通常設定は現行方式を使う。
 
 検索索引の固定長の行を40バイトに詰めた版を、実機 C:\ で標準権限・索引メモリ上限解除の Release ビルド同士で2組比較した。結果パスと順位は一致。索引なしの一致あり・該当なし各1試行で、確定描画時のプライベートメモリは77〜85 MiB減少し、確定描画は6.38秒から5.50秒、5.48秒から5.38秒だった。一致ありの最初の描画は約2.99秒で同等だった。再起動後は4試行でプライベートメモリが66〜107 MiB減少した。別試行ではフォルダー構成の変更で全行の順序を組み直し、確定描画に1.01秒かかった。
@@ -207,9 +209,12 @@ GUI を起動せず、乱数名のハードリンク1件と該当なしを、MFT
 
 `-CompareParallel` は MFT の読み出しと複数ワーカーでのバッチ解析を組み合わせる方式を追加する。直接列挙と並列解析のそれぞれで、標準権限のフォルダー列挙と結果が一致することを検証し、両方式のダイジェストも照合する。MFT の読み出しと候補確認にかかった時間は `trials[].audit.mft_all_ms`、プロセス起動と標準権限の照合も含む全体の時間は `trials[].process_wall_ms` に記録する。各方式は別プロセスで順に動く。Windows のファイルキャッシュは試行間で共有される。
 
+`-CompareRanges` は、NTFS のファイル参照番号を重複しない範囲に分け、複数ワーカーが別々のボリュームハンドルから同時に読み出す方式を追加する。範囲なしで列挙した名前の証跡と一致し、標準権限のフォルダー列挙とも結果が一致した場合だけ合格とする。`trials[].audit.ranges.scan_ms` は範囲列挙の時間、`reference_ms` は検証用の範囲なし列挙の時間。範囲列挙の速度比較には `scan_ms` を使う。GUI の全件確定時間は別途計測する。[ファイルレイアウトの範囲指定](https://learn.microsoft.com/ja-jp/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_query_file_layout_input)
+
 ```powershell
 & ./tests/perf/Compare-MftInventory.ps1 -Binary ./target/search-perf-build/release/altove.exe -CompareResident -CompareNamespace
 & ./tests/perf/Compare-MftInventory.ps1 -Binary ./target/search-perf-build/release/altove.exe -CompareParallel
+& ./tests/perf/Compare-MftInventory.ps1 -Binary ./target/search-perf-build/release/altove.exe -CompareRanges
 ```
 
 管理者権限のない環境でも、乱数名320万件を使ってメモリ内の初回一致、全候補の照合、不一致と、索引構築・使用量を測定できる。

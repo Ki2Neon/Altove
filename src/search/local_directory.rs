@@ -246,6 +246,13 @@ mod windows_directory {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
+    #[cfg(feature = "search-perf")]
+    use windows::Win32::{
+        Foundation::{
+            NTSTATUS, RtlNtStatusToDosError, STATUS_NO_MORE_FILES, STATUS_SUCCESS, UNICODE_STRING,
+        },
+        System::IO::{IO_STATUS_BLOCK, PIO_APC_ROUTINE},
+    };
     use windows::{
         Win32::{
             Foundation::{
@@ -538,7 +545,10 @@ mod windows_directory {
         static SPARE_BUFFER: RefCell<Option<Box<[u64]>>> = const { RefCell::new(None) };
     }
 
-    struct BatchBuffer(Box<[u64]>);
+    struct BatchBuffer {
+        words: Box<[u64]>,
+        filled: usize,
+    }
 
     impl BatchBuffer {
         fn new(bytes: usize) -> Self {
@@ -546,18 +556,21 @@ mod windows_directory {
             let words = SPARE_BUFFER
                 .with(|spare| spare.borrow_mut().take())
                 .filter(|words| words.len() == count);
-            Self(words.unwrap_or_else(|| vec![0; count].into_boxed_slice()))
+            Self {
+                words: words.unwrap_or_else(|| vec![0; count].into_boxed_slice()),
+                filled: 0,
+            }
         }
 
         fn bytes(&self) -> &[u8] {
             // The buffer is initialized and its u64 elements have no padding.
-            unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), size_of_val(&*self.0)) }
+            unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast(), self.filled) }
         }
     }
 
     impl Drop for BatchBuffer {
         fn drop(&mut self) {
-            let words = std::mem::take(&mut self.0);
+            let words = std::mem::take(&mut self.words);
             let _ = SPARE_BUFFER.try_with(|spare| {
                 spare.borrow_mut().get_or_insert(words);
             });
@@ -623,6 +636,7 @@ mod windows_directory {
         buffer: BatchBuffer,
         next: Option<usize>,
         with_ids: bool,
+        reader: DirectoryReader,
     }
 
     impl NativeDirectory {
@@ -643,6 +657,15 @@ mod windows_directory {
         }
 
         fn open_path(path: &Path, with_ids: bool, exact: bool) -> io::Result<Self> {
+            Self::open_with_reader(path, with_ids, exact, DirectoryReader::selected())
+        }
+
+        fn open_with_reader(
+            path: &Path,
+            with_ids: bool,
+            exact: bool,
+            reader: DirectoryReader,
+        ) -> io::Result<Self> {
             let (buffer_size, flags) = enumeration_options();
             let file = open_listable(path, flags, exact)?;
 
@@ -652,10 +675,27 @@ mod windows_directory {
                 buffer: BatchBuffer::new(buffer_size),
                 next: None,
                 with_ids,
+                reader,
             };
             // Probe the information class before returning any rows, so a
             // caller can use the standard reader if the filesystem declines it.
-            directory.fetch()?;
+            let initial = directory.fetch();
+            #[cfg(feature = "search-perf")]
+            if let (DirectoryReader::Nt, Err(_)) = (reader, &initial) {
+                // An unsuccessful NT query can move the directory cursor. Start
+                // the Win32 retry from a fresh no-follow handle before publishing.
+                static FIRST_RETRY: std::sync::Once = std::sync::Once::new();
+                FIRST_RETRY.call_once(|| {
+                    if crate::search::search_performance_trace() {
+                        eprintln!("altove_perf search_directory_reader nt_retry_win32");
+                    }
+                });
+                directory.file = Some(open_listable(path, flags, exact)?);
+                directory.reader = DirectoryReader::Win32;
+                directory.fetch()?;
+                return Ok(directory);
+            }
+            initial?;
             Ok(directory)
         }
 
@@ -663,36 +703,163 @@ mod windows_directory {
             let Some(file) = &self.file else {
                 return Ok(());
             };
-            let buffer = &mut self.buffer.0;
+            match self.reader.read(file, &mut self.buffer, self.with_ids) {
+                Ok(Some(bytes)) => {
+                    self.buffer.filled = bytes;
+                    self.next = Some(0);
+                    Ok(())
+                }
+                terminal => {
+                    profile::measure(profile::Api::Close, || self.file = None);
+                    terminal.map(|_| ())
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum DirectoryReader {
+        Win32,
+        #[cfg(feature = "search-perf")]
+        Nt,
+    }
+
+    impl DirectoryReader {
+        fn selected() -> Self {
+            #[cfg(feature = "search-perf")]
+            {
+                static NT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                    let enabled = std::env::var_os("ALTOVE_TEST_NT_DIRECTORY")
+                        .is_some_and(|value| value == "1");
+                    if enabled && crate::search::search_performance_trace() {
+                        eprintln!("altove_perf search_directory_reader nt");
+                    }
+                    enabled
+                });
+                if *NT {
+                    return Self::Nt;
+                }
+            }
+            Self::Win32
+        }
+
+        fn read(
+            self,
+            file: &File,
+            buffer: &mut BatchBuffer,
+            with_ids: bool,
+        ) -> io::Result<Option<usize>> {
+            #[cfg(feature = "search-perf")]
+            if let Self::Nt = self {
+                return read_nt(file, buffer, with_ids);
+            }
+            let words = &mut buffer.words;
+            let capacity = size_of_val(words.as_ref());
             // The initialized buffer is 8-byte aligned and lives through this
             // synchronous call. Entries are linked by offsets inside it.
             let result = profile::measure(profile::Api::Read, || unsafe {
                 GetFileInformationByHandleEx(
                     HANDLE(file.as_raw_handle()),
-                    if self.with_ids {
+                    if with_ids {
                         FileIdExtdDirectoryInfo
                     } else {
                         FileFullDirectoryInfo
                     },
-                    buffer.as_mut_ptr().cast(),
-                    size_of_val(buffer.as_ref()) as u32,
+                    words.as_mut_ptr().cast(),
+                    capacity as u32,
                 )
             });
             match result {
-                Ok(()) => {
-                    self.next = Some(0);
-                    Ok(())
-                }
+                Ok(()) => Ok(Some(capacity)),
                 Err(error) => {
-                    profile::measure(profile::Api::Close, || self.file = None);
                     let error = io_error(error);
                     if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.0 as i32) {
-                        Ok(())
+                        Ok(None)
                     } else {
                         Err(error)
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryDirectoryFileEx(
+            file: HANDLE,
+            event: HANDLE,
+            apc: PIO_APC_ROUTINE,
+            apc_context: *const std::ffi::c_void,
+            status: *mut IO_STATUS_BLOCK,
+            information: *mut std::ffi::c_void,
+            length: u32,
+            class: i32,
+            flags: u32,
+            name: *const UNICODE_STRING,
+        ) -> NTSTATUS;
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn read_nt(file: &File, buffer: &mut BatchBuffer, with_ids: bool) -> io::Result<Option<usize>> {
+        // Values of FILE_INFORMATION_CLASS, distinct from Win32's FILE_INFO_BY_HANDLE_CLASS.
+        const FULL_DIRECTORY_INFORMATION: i32 = 2;
+        const ID_EXTD_DIRECTORY_INFORMATION: i32 = 60;
+        let mut status = IO_STATUS_BLOCK::default();
+        let capacity = size_of_val(buffer.words.as_ref());
+        // open_listable uses a synchronous handle. The aligned output and status
+        // block remain live throughout the call.
+        let result = profile::measure(profile::Api::Read, || unsafe {
+            NtQueryDirectoryFileEx(
+                HANDLE(file.as_raw_handle()),
+                HANDLE::default(),
+                None,
+                std::ptr::null(),
+                &mut status,
+                buffer.words.as_mut_ptr().cast(),
+                capacity as u32,
+                if with_ids {
+                    ID_EXTD_DIRECTORY_INFORMATION
+                } else {
+                    FULL_DIRECTORY_INFORMATION
+                },
+                0,
+                std::ptr::null(),
+            )
+        });
+        nt_read_length(result, status.Information, capacity, with_ids)
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn nt_read_length(
+        status: NTSTATUS,
+        written: usize,
+        capacity: usize,
+        with_ids: bool,
+    ) -> io::Result<Option<usize>> {
+        match status {
+            STATUS_NO_MORE_FILES if written == 0 => Ok(None),
+            STATUS_SUCCESS => {
+                let header = if with_ids {
+                    offset_of!(FILE_ID_EXTD_DIR_INFO, FileName)
+                } else {
+                    HEADER_SIZE
+                };
+                if (header + size_of::<u16>()..=capacity).contains(&written) {
+                    Ok(Some(written))
+                } else {
+                    // NT can return STATUS_SUCCESS with zero bytes when the
+                    // remaining entry cannot fit. This is never a complete read.
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "NT の列挙結果サイズが不正です",
+                    ))
+                }
+            }
+            // SAFETY: the status is a value from a completed system call.
+            other => Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(other) } as i32,
+            )),
         }
     }
 
@@ -1196,6 +1363,75 @@ mod windows_directory {
                 .unwrap();
                 assert_eq!(actual, expected);
                 assert_eq!(actual.len(), 3);
+            }
+        }
+
+        #[cfg(feature = "search-perf")]
+        #[test]
+        fn nt_directory_length_never_treats_incomplete_batches_as_eof() {
+            use windows::Win32::Foundation::{
+                STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_NO_SUCH_FILE,
+            };
+
+            for with_ids in [false, true] {
+                let header = if with_ids {
+                    offset_of!(FILE_ID_EXTD_DIR_INFO, FileName)
+                } else {
+                    HEADER_SIZE
+                };
+                let enough = header + size_of::<u16>();
+                let read = |status, bytes| nt_read_length(status, bytes, BUFFER_SIZE, with_ids);
+                assert_eq!(read(STATUS_SUCCESS, enough).unwrap(), Some(enough));
+                assert!(read(STATUS_SUCCESS, 0).is_err());
+                assert!(read(STATUS_SUCCESS, enough - 1).is_err());
+                assert!(read(STATUS_SUCCESS, BUFFER_SIZE + 1).is_err());
+                assert!(read(STATUS_BUFFER_OVERFLOW, enough).is_err());
+                assert_eq!(read(STATUS_NO_MORE_FILES, 0).unwrap(), None);
+                assert!(read(STATUS_NO_MORE_FILES, enough).is_err());
+                assert!(read(STATUS_NO_SUCH_FILE, 0).is_err());
+                assert_eq!(
+                    read(STATUS_ACCESS_DENIED, 0).unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+            }
+        }
+
+        #[cfg(feature = "search-perf")]
+        #[test]
+        fn nt_directory_preserves_win32_order_metadata_ids_and_eof() {
+            let fixture = Fixture::new();
+            let root = &fixture.0;
+            let read = |reader, ids| {
+                let mut directory =
+                    NativeDirectory::open_with_reader(root, ids, false, reader).unwrap();
+                if matches!(reader, DirectoryReader::Nt) {
+                    assert!(matches!(directory.reader, DirectoryReader::Nt));
+                }
+                let entries = std::iter::from_fn(|| directory.next_identified())
+                    .collect::<io::Result<Vec<_>>>()
+                    .unwrap();
+                assert!(directory.next_identified().is_none());
+                entries
+            };
+            for ids in [false, true] {
+                assert!(read(DirectoryReader::Nt, ids).is_empty());
+            }
+
+            fs::create_dir(root.join("folder")).unwrap();
+            let first = root.join("小さい名前.txt");
+            fs::write(&first, b"content").unwrap();
+            fs::hard_link(&first, root.join("hardlink.txt")).unwrap();
+            // Long names put the listing across more than one 64 KiB batch.
+            let long = "あ".repeat(240);
+            for index in 0..128 {
+                fs::write(root.join(format!("{index:03}-{long}.txt")), []).unwrap();
+            }
+
+            for ids in [false, true] {
+                let actual = read(DirectoryReader::Nt, ids);
+                assert_eq!(actual.len(), 131);
+                assert_eq!(actual, read(DirectoryReader::Win32, ids));
+                assert!(actual.iter().all(|(_, id)| id.is_some() == ids));
             }
         }
     }

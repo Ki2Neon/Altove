@@ -29,6 +29,11 @@ use windows::{
 
 #[cfg(feature = "search-perf")]
 use rayon::{ThreadPool, prelude::*};
+#[cfg(feature = "search-perf")]
+use windows::Win32::System::Ioctl::{
+    FILE_REFERENCE_RANGE, QUERY_FILE_LAYOUT_FILTER_TYPE_FILEID, QUERY_FILE_LAYOUT_INPUT_0,
+    QUERY_FILE_LAYOUT_INPUT_1,
+};
 
 const BATCH_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 8 * BATCH_BYTES;
@@ -87,6 +92,35 @@ pub(super) fn scan(
 ) -> Result<ScanOutcome, LayoutError> {
     scan_with(
         |restart, output| read_layout(volume, restart, output),
+        stop,
+        visit,
+    )
+}
+
+/// Each range has its own volume file object and therefore its own cursor.
+#[cfg(feature = "search-perf")]
+pub(super) fn scan_range(
+    volume: &OwnedHandle,
+    range: FILE_REFERENCE_RANGE,
+    stop: impl Fn() -> bool,
+    visit: impl FnMut(LayoutName<'_>) -> bool,
+) -> Result<ScanOutcome, LayoutError> {
+    scan_with(
+        |restart, output| {
+            let input = QUERY_FILE_LAYOUT_INPUT {
+                Anonymous: QUERY_FILE_LAYOUT_INPUT_0 {
+                    FilterEntryCount: 1,
+                },
+                Flags: QUERY_FILE_LAYOUT_INCLUDE_NAMES
+                    | (u32::from(restart) * QUERY_FILE_LAYOUT_RESTART),
+                FilterType: QUERY_FILE_LAYOUT_FILTER_TYPE_FILEID,
+                Reserved: 0,
+                Filter: QUERY_FILE_LAYOUT_INPUT_1 {
+                    FileReferenceRanges: [range],
+                },
+            };
+            read_layout_input(volume, &input, output)
+        },
         stop,
         visit,
     )
@@ -382,13 +416,21 @@ fn read_layout(
         FilterType: QUERY_FILE_LAYOUT_FILTER_TYPE_NONE,
         ..Default::default()
     };
+    read_layout_input(volume, &input, output)
+}
+
+fn read_layout_input(
+    volume: &OwnedHandle,
+    input: &QUERY_FILE_LAYOUT_INPUT,
+    output: &mut [u64],
+) -> Result<ReadBatch, LayoutError> {
     let mut written = 0;
     // The aligned input and output remain live for the synchronous call.
     let result = unsafe {
         DeviceIoControl(
             HANDLE(volume.as_raw_handle()),
             FSCTL_QUERY_FILE_LAYOUT,
-            Some((&raw const input).cast()),
+            Some(std::ptr::from_ref(input).cast()),
             size_of::<QUERY_FILE_LAYOUT_INPUT>() as u32,
             Some(output.as_mut_ptr().cast()),
             size_of_val(output) as u32,

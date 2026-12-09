@@ -47,6 +47,7 @@ pub(in crate::search) fn run_worker(
             result["mode"] = json!(match mode {
                 AuditMode::Stream => "stream",
                 AuditMode::Parallel => "parallel",
+                AuditMode::Ranges => "ranges",
                 AuditMode::Resident => "resident",
                 AuditMode::Namespace => "namespace",
             });
@@ -73,6 +74,7 @@ fn parse_args(
     let mode = match arguments.next() {
         None => AuditMode::Stream,
         Some(flag) if flag == "--parallel" => AuditMode::Parallel,
+        Some(flag) if flag == "--ranges" => AuditMode::Ranges,
         Some(flag) if flag == "--resident" => AuditMode::Resident,
         Some(flag) if flag == "--namespace" => AuditMode::Namespace,
         Some(_) => return None,
@@ -161,6 +163,19 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
             );
         }
     };
+    if inventory
+        .ranges
+        .as_ref()
+        .is_some_and(|ranges| !ranges.inventory_match)
+    {
+        return (
+            1,
+            json!({
+                "status": "inconclusive", "reason": "range_inventory_mismatch",
+                "eof": false, "layout_rows": inventory.visited, "ranges": inventory.ranges,
+            }),
+        );
+    }
     let scope_after_mft =
         broker::with_audit_token(&token, || local_directory::mft_scope_binding(root))
             .ok()
@@ -232,6 +247,7 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
             "layout_rows": inventory.visited,
             "resident": inventory.resident,
             "namespace": inventory.namespace,
+            "ranges": inventory.ranges,
             "raw_matches": inventory.matched,
             "unresolved": unresolved,
             "layout_unresolved": inventory.unresolved,
@@ -561,6 +577,10 @@ mod tests {
         assert_eq!(
             parse(&[r"C:\", "報告", "--parallel"]),
             Some((PathBuf::from(r"C:\"), "報告".into(), AuditMode::Parallel))
+        );
+        assert_eq!(
+            parse(&[r"C:\", "報告", "--ranges"]),
+            Some((PathBuf::from(r"C:\"), "報告".into(), AuditMode::Ranges))
         );
         assert_eq!(
             parse(&[r"C:\", "報告", "--resident"]),

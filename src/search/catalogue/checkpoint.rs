@@ -730,48 +730,54 @@ fn assemble(
         let (entries, (files, loaded_order)) = pool.install(|| {
             rayon::join(
                 || {
-                    let mut directories = HashMap::with_capacity(capacity);
-                    let mut denied = HashMap::new();
-                    for (index, folder) in folders.iter().enumerate() {
-                        if index.is_multiple_of(1_024) {
-                            progress.check().ok()?;
-                        }
-                        match &folder.data {
-                            FolderData::Listed { rows, .. } => {
-                                directories.insert(folder.path.clone(), rows.clone());
+                    timed_assembly("listings", || {
+                        let mut directories = HashMap::with_capacity(capacity);
+                        let mut denied = HashMap::new();
+                        for (index, folder) in folders.iter().enumerate() {
+                            if index.is_multiple_of(1_024) {
+                                progress.check().ok()?;
                             }
-                            FolderData::Denied(error) => {
-                                denied.insert(folder.path.to_path_buf(), *error);
+                            match &folder.data {
+                                FolderData::Listed { rows, .. } => {
+                                    directories.insert(folder.path.clone(), rows.clone());
+                                }
+                                FolderData::Denied(error) => {
+                                    denied.insert(folder.path.to_path_buf(), *error);
+                                }
                             }
                         }
-                    }
-                    Some((directories, denied))
+                        Some((directories, denied))
+                    })
                 },
                 || {
                     rayon::join(
                         || {
-                            let mut files = HashMap::with_capacity(capacity);
-                            for (index, folder) in folders.iter().enumerate() {
-                                if index.is_multiple_of(1_024) {
-                                    progress.check().ok()?;
-                                }
-                                if let FolderData::Listed { ids, .. } = &folder.data {
-                                    files.insert(folder.path.clone(), ids.clone());
-                                }
-                            }
-                            Some(files)
-                        },
-                        || {
-                            let mut layout = layout.take();
-                            if let Some(builder) = &mut layout {
+                            timed_assembly("identities", || {
+                                let mut files = HashMap::with_capacity(capacity);
                                 for (index, folder) in folders.iter().enumerate() {
                                     if index.is_multiple_of(1_024) {
                                         progress.check().ok()?;
                                     }
-                                    folder.add_order(builder)?;
+                                    if let FolderData::Listed { ids, .. } = &folder.data {
+                                        files.insert(folder.path.clone(), ids.clone());
+                                    }
                                 }
-                            }
-                            Some(layout)
+                                Some(files)
+                            })
+                        },
+                        || {
+                            timed_assembly("order", || {
+                                let mut layout = layout.take();
+                                if let Some(builder) = &mut layout {
+                                    for (index, folder) in folders.iter().enumerate() {
+                                        if index.is_multiple_of(1_024) {
+                                            progress.check().ok()?;
+                                        }
+                                        folder.add_order(builder)?;
+                                    }
+                                }
+                                Some(layout)
+                            })
                         },
                     )
                 },
@@ -841,6 +847,18 @@ fn assemble(
         file_identities: Some(Arc::new(FileIdentities { files, denied })),
         restored: true,
     })
+}
+
+fn timed_assembly<T>(part: &str, assemble: impl FnOnce() -> T) -> T {
+    let started = super::catalogue_timing();
+    let value = assemble();
+    if let Some(started) = started {
+        eprintln!(
+            "altove_perf search_checkpoint_assembly_part {part} {:.3}",
+            super::elapsed_ms(started),
+        );
+    }
+    value
 }
 
 struct RestoredFolder {
