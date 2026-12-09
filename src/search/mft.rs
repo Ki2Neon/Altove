@@ -191,7 +191,7 @@ pub(super) fn experimental_exact(
     ignore_case: bool,
     prepared: bool,
     stop: &dyn Fn() -> bool,
-) -> Option<Option<crate::browser::Entry>> {
+) -> Option<Vec<crate::browser::Entry>> {
     use super::{local_directory::mft_scope_binding, preview_index::verify_mft_identified};
 
     if prepared
@@ -206,15 +206,26 @@ pub(super) fn experimental_exact(
         return None;
     }
 
-    let read_entry = |relative: Option<PathBuf>, root_identity| {
-        if stop() || mft_scope_binding(root)? != root_identity {
+    let read_entries = |matches: Vec<exact::ExactMatch>, root_identity| {
+        if matches.len() > super::RESULT_LIMIT
+            || stop()
+            || mft_scope_binding(root)? != root_identity
+        {
             return None;
         }
-        let entry = match relative {
-            Some(path) => verify_mft_identified(root, &path, options, &stop, None).map(Some),
-            None => Some(None),
-        }?;
-        (!stop() && mft_scope_binding(root) == Some(root_identity)).then_some(entry)
+        let entries = matches
+            .iter()
+            .map(|hit| {
+                verify_mft_identified(
+                    root,
+                    &hit.relative,
+                    options,
+                    &stop,
+                    Some((hit.parent_ref, hit.file_ref)),
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (!stop() && mft_scope_binding(root) == Some(root_identity)).then_some(entries)
     };
     if native::is_elevated() {
         // Reuse the same linked token that opened the prepared scope's watch.
@@ -225,7 +236,7 @@ pub(super) fn experimental_exact(
         } else {
             exact::complete(root, options, term, ignore_case, stop, token)
         }?;
-        broker::with_audit_token(token, || read_entry(relative, root_identity)).ok()?
+        broker::with_audit_token(token, || read_entries(relative, root_identity)).ok()?
     } else {
         let root_identity = mft_scope_binding(root)?;
         let relative = if prepared {
@@ -233,7 +244,7 @@ pub(super) fn experimental_exact(
         } else {
             broker::exact_candidate(root, options, term, ignore_case, stop)
         }?;
-        read_entry(relative, root_identity)
+        read_entries(relative, root_identity)
     }
 }
 

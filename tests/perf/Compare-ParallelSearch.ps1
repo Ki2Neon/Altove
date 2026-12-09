@@ -15,7 +15,8 @@ param(
     [switch] $CompareMft,
     [switch] $CompareMftFinal,
     [switch] $CompareMftPrepared,
-    [switch] $MftHardLink
+    [switch] $MftHardLink,
+    [switch] $MftMultiple
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,6 +24,7 @@ if (!$IsWindows) { throw 'The private desktop benchmark needs Windows.' }
 if ($CompareMftPrepared -and (!$CompareMft -or !$CompareMftFinal)) {
     throw 'Use -CompareMftPrepared together with -CompareMft and -CompareMftFinal.'
 }
+if ($MftMultiple -and !$CompareMftFinal) { throw 'Use -MftMultiple together with -CompareMftFinal.' }
 if ($MftHardLink -and !$CompareMft) { throw 'Use -MftHardLink together with -CompareMft.' }
 if ($CompareMftFinal -and !$CompareMft) { throw 'Use -CompareMftFinal together with -CompareMft.' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -110,9 +112,29 @@ if ($CompareMft) {
     } else {
         [IO.File]::Open($hitPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
     }
+    $hitRows = 1
+    if ($MftMultiple) {
+        # The second exact name is created after the first but sorts before it
+        # in the NTFS directory walk. The token-only hit tests the rank tier.
+        $secondExactPath = Join-Path $fixtureDirectory.CreateSubdirectory('before-nested').FullName $hitName
+        if ($MftHardLink) {
+            $null = New-Item -ItemType HardLink -Path $secondExactPath -Target $sourcePath
+            $manifest.hardlink_alias_paths = @($hitPath, $secondExactPath)
+        } else {
+            [IO.File]::Open($secondExactPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+        }
+        $tokenDirectory = $fixtureDirectory.CreateSubdirectory('00-token').FullName
+        $tokenPath = Join-Path $tokenDirectory "$hitName token.bin"
+        $nonmatchPath = Join-Path $tokenDirectory "prefix${hitName}suffix.bin"
+        [IO.File]::Open($tokenPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+        [IO.File]::Open($nonmatchPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+        $manifest.exact_paths = @($hitPath, $secondExactPath, $tokenPath)
+        $manifest.nonmatch_path = $nonmatchPath
+        $hitRows = $manifest.exact_paths.Count
+    }
     if ($CompareMftFinal) {
         $queries = [ordered]@{
-            exact = @{ query = $hitName; regex = $false; rows = 1 }
+            exact = @{ query = $hitName; regex = $false; rows = $hitRows }
             miss = @{ query = $missName; regex = $false; rows = 0 }
         }
     } else {
@@ -481,6 +503,7 @@ if ($CompareMft) { $result.compare_mft = $true }
 if ($CompareMftFinal) { $result.compare_mft_final = $true }
 if ($CompareMftPrepared) { $result.compare_mft_prepared = $true }
 if ($MftHardLink) { $result.mft_hardlink = $true }
+if ($MftMultiple) { $result.mft_multiple = $true }
 $result | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $report -Encoding utf8NoBOM
 Write-Output $report
 if ($failures.Count) { throw "$($failures.Count) benchmark trial(s) failed. Partial timing and artifacts are in $report." }

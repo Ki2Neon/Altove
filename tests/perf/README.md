@@ -149,7 +149,7 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 `-CompareMft -CompareMftFinal` を指定すると、正規表現を使わず、乱数名そのものを入力して MFT による全件確定を比較する。入力の途中で実行された検索は計測対象から除外する。MFT の試行は、件数の合う `search_mft_final complete` が確定描画より先に記録された場合に集計する。`mft_final_at_most_1s` は、全組の確定結果がフォルダー列挙と一致し、MFT の各試行が入力から確定描画まで1秒以内だった場合に有効となる。フォルダー列挙へ戻った試行もパス・順位を照合し、`directory_fallback` として時間を別集計する。1秒を超えた試行、フォールバック、照合失敗があれば、レポートを書き出した後に失敗として終了する。
 
-計測対象は、通常ユーザーから見える完全一致が0件または1件のライブ MFT 検索。複数一致や変更検知、期限超過は通常検索で確定する。アクセス権で除外したフォルダーの総数は、MFT で確定した試行では未計測と表示する。
+既定の試行では通常ユーザーから見える完全一致1件と不一致を比較する。MFT での確定上限は100件。上限超過、変更検知、期限超過は通常検索で確定する。アクセス権で除外したフォルダーの総数は、MFT で確定した試行では未計測と表示する。
 
 ```powershell
 & ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -Binary ./target/search-perf-build/release/altove.exe
@@ -159,6 +159,12 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 ```powershell
 & ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -CompareMftPrepared -Binary ./target/search-perf-build/release/altove.exe
+```
+
+`-MftMultiple` を追加すると、異なるフォルダーにある同名の完全一致2件と、ファイル名の空白区切り語が一致する1件を検索する。語の一部だけが一致するファイルも置き、除外されることを件数で確認する。全3件のパスと順位はフォルダー列挙のダイジェストと比較する。`-MftHardLink` を併用した場合、同名の2件は同じファイル実体への別パスになる。準備済み MFT でも同じ条件を使える。
+
+```powershell
+& ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -MftMultiple -MftHardLink -Binary ./target/search-perf-build/release/altove.exe
 ```
 
 常駐索引を使える設定では、計測ログに `search_mft_resident_built`（構築時間、行数、バイト数）と `search_mft_resident_query`（候補探索時間、親ディレクトリの照合試行数）が残る。構築済みの通常索引を使える検索は MFT の候補探索を省く。`-CompareMft` は検索ごとにプロセスを起動し直す。実データの常駐索引候補は下の全件監査、検索間の再利用は `search::mft::warm::tests` で確認する。

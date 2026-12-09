@@ -1172,7 +1172,7 @@ fn experimental_mft_outcome(
     let stop = || {
         request.cancelled.load(Ordering::Relaxed) || started.elapsed() >= Duration::from_millis(900)
     };
-    let candidate = mft::experimental_exact(
+    let candidates = mft::experimental_exact(
         root,
         *options,
         term,
@@ -1180,16 +1180,17 @@ fn experimental_mft_outcome(
         mode == MftExperiment::Prepared,
         &stop,
     );
-    let Some(candidate) = candidate.filter(|_| !stop()) else {
+    let Some(entries) = candidates.filter(|_| !stop()) else {
         if !request.cancelled.load(Ordering::Relaxed) {
             eprintln!("altove_perf search_mft_final fallback proof_unavailable");
         }
         return None;
     };
-    if candidate.as_ref().is_some_and(|entry| {
-        plan.matcher()
+    let mut matcher = plan.matcher();
+    if entries.iter().enumerate().any(|(index, entry)| {
+        matcher
             .rank_in_order(
-                RowOrder::base(0),
+                RowOrder::base(index),
                 &entry.name.to_string_lossy(),
                 entry.kind == EntryKind::File,
             )
@@ -1198,7 +1199,9 @@ fn experimental_mft_outcome(
         eprintln!("altove_perf search_mft_final fallback candidate_changed");
         return None;
     }
-    let entries: Vec<_> = candidate.into_iter().collect();
+    if stop() {
+        return None;
+    }
     let count = entries.len();
     let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
     let signal = match mode {

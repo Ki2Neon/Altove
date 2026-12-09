@@ -1,4 +1,4 @@
-//! Experimental completion of sparse exact Name queries from a live MFT walk.
+//! Experimental completion of bounded exact Name queries from a live MFT walk.
 //!
 //! The raw scan enumerates all possible candidates. The ordinary token checks
 //! the live namespace and visibility before any candidate can become a result.
@@ -16,13 +16,14 @@ use std::{
 use windows::Win32::Security::{GetTokenInformation, TOKEN_STATISTICS, TokenStatistics};
 
 use crate::search::{
-    EntryKind, ListingOptions, MatchPlan, Options, RowOrder, Target, journal, local_directory,
+    EntryKind, ListingOptions, MatchPlan, Options, RESULT_LIMIT, Rank, RowOrder, Target, journal,
+    local_directory,
 };
 use crate::startup;
 
 use super::{
     AuditInventory, AuditMode,
-    audit::{Verification, verify_name},
+    audit::{RankedVerification, verify_ranked_name},
     audit_names,
     broker::with_audit_token,
     capture_resident,
@@ -36,8 +37,15 @@ const PREPARED_LIFETIME: Duration = Duration::from_secs(30);
 static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// A proved empty result is distinct from an unproved result. Only the latter
-/// requires the ordinary traversal. Multiple eligible paths need its ordering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExactMatch {
+    pub(super) relative: PathBuf,
+    pub(super) parent_ref: u64,
+    pub(super) file_ref: u64,
+}
+
+/// An empty vector is a proved miss. The ordinary traversal handles queries
+/// for which the candidate set or its order could not be confirmed.
 pub(super) fn complete(
     root: &Path,
     options: ListingOptions,
@@ -45,7 +53,7 @@ pub(super) fn complete(
     ignore_case: bool,
     stop: &dyn Fn() -> bool,
     token: &OwnedHandle,
-) -> Option<Option<PathBuf>> {
+) -> Option<Vec<ExactMatch>> {
     if stop() || !single_term(term) {
         return None;
     }
@@ -115,7 +123,7 @@ pub(super) fn complete_prepared(
     ignore_case: bool,
     stop: &dyn Fn() -> bool,
     token: &OwnedHandle,
-) -> Option<Option<PathBuf>> {
+) -> Option<Vec<ExactMatch>> {
     if stop() || !single_term(term) {
         return None;
     }
@@ -299,7 +307,7 @@ impl ExactQuery<'_> {
         &self,
         proof: &Proof,
         resident: Option<&Resident>,
-    ) -> Option<(Option<PathBuf>, journal::Position)> {
+    ) -> Option<(Vec<ExactMatch>, journal::Position)> {
         if (self.stop)() || !single_term(self.term) {
             return None;
         }
@@ -311,33 +319,46 @@ impl ExactQuery<'_> {
         let mut matcher = plan.matcher();
         let needle = Needle::new(self.term, self.ignore_case);
         let scan_stop = || (self.stop)() || proof.fence.observed_change();
-        let mut matches = Matches::Empty;
+        let mut matches = Matches::default();
         let mut check = |candidate: super::AuditName| {
             let checked = with_audit_token(self.token, || {
-                verify_name(self.root, proof.scope.identity.0, self.options, &candidate)
+                verify_ranked_name(
+                    self.root,
+                    proof.scope.identity.0,
+                    self.options,
+                    &candidate,
+                    &scan_stop,
+                )
             });
             match checked {
-                Ok(Verification::Listed(entry)) => {
+                Ok(RankedVerification::Listed(entry, ordinals)) => {
                     if entry.metadata.attributes != candidate.attributes
                         || entry.path.strip_prefix(self.root).ok()
                             != Some(candidate.relative.as_path())
                     {
                         return matches.reject();
                     }
-                    if matcher
-                        .rank_in_order(
-                            RowOrder::base(0),
-                            &entry.name.to_string_lossy(),
-                            entry.kind == EntryKind::File,
-                        )
-                        .is_some()
-                    {
-                        return matches.record(candidate.relative);
+                    // The live DFS ordinals supply the final tiebreaker. Use
+                    // the same placeholder row for every matcher's rank.
+                    if let Some(rank) = matcher.rank_in_order(
+                        RowOrder::base(0),
+                        &entry.name.to_string_lossy(),
+                        entry.kind == EntryKind::File,
+                    ) {
+                        return matches.record(
+                            ExactMatch {
+                                relative: candidate.relative,
+                                parent_ref: candidate.parent_ref,
+                                file_ref: candidate.file_ref,
+                            },
+                            rank,
+                            ordinals,
+                        );
                     }
                     true
                 }
-                Ok(Verification::Excluded) => true,
-                Ok(Verification::Unresolved) | Err(_) => matches.reject(),
+                Ok(RankedVerification::Excluded) => true,
+                Ok(RankedVerification::Unresolved) | Err(_) => matches.reject(),
             }
         };
         let inventory = if let Some(resident) = resident {
@@ -374,26 +395,48 @@ fn valid_inventory(inventory: &AuditInventory) -> bool {
     inventory.complete && inventory.visited > 0 && inventory.unresolved == 0
 }
 
-enum Matches {
-    Empty,
-    One(PathBuf),
-    Rejected,
+#[derive(Default)]
+struct Matches {
+    hits: Vec<Hit>,
+    rejected: bool,
+}
+
+struct Hit {
+    result: ExactMatch,
+    rank: Rank,
+    ordinals: Vec<usize>,
 }
 
 impl Matches {
-    fn record(&mut self, relative: PathBuf) -> bool {
-        match self {
-            Self::Empty => {
-                *self = Self::One(relative);
-                true
-            }
-            Self::One(previous) if *previous == relative => true,
-            Self::One(_) | Self::Rejected => self.reject(),
+    fn record(&mut self, result: ExactMatch, rank: Rank, ordinals: Vec<usize>) -> bool {
+        if self.rejected || ordinals.is_empty() || result.parent_ref == 0 || result.file_ref == 0 {
+            return self.reject();
         }
+        if let Some(hit) = self
+            .hits
+            .iter()
+            .find(|hit| hit.result.relative == result.relative || hit.ordinals == ordinals)
+        {
+            if hit.result == result && hit.rank == rank && hit.ordinals == ordinals {
+                return true;
+            }
+            // A single path and a DFS position must identify the same row on
+            // every observation. An inconsistent listing cannot prove order.
+            return self.reject();
+        }
+        if self.hits.len() == RESULT_LIMIT {
+            return self.reject();
+        }
+        self.hits.push(Hit {
+            result,
+            rank,
+            ordinals,
+        });
+        true
     }
 
     fn reject(&mut self) -> bool {
-        *self = Self::Rejected;
+        self.rejected = true;
         false
     }
 }
@@ -407,15 +450,17 @@ fn continued(
     !cancelled && scope_stable && watch_stable && journal == journal::NameStability::Stable
 }
 
-fn finish(matches: Matches, inventory: &AuditInventory) -> Option<Option<PathBuf>> {
-    if !valid_inventory(inventory) {
+fn finish(mut matches: Matches, inventory: &AuditInventory) -> Option<Vec<ExactMatch>> {
+    if matches.rejected || !valid_inventory(inventory) {
         return None;
     }
-    match matches {
-        Matches::Empty => Some(None),
-        Matches::One(path) => Some(Some(path)),
-        Matches::Rejected => None,
-    }
+    matches.hits.sort_unstable_by(|left, right| {
+        right
+            .rank
+            .cmp(&left.rank)
+            .then_with(|| left.ordinals.cmp(&right.ordinals))
+    });
+    Some(matches.hits.into_iter().map(|hit| hit.result).collect())
 }
 
 #[cfg(test)]
@@ -439,21 +484,94 @@ mod tests {
     }
 
     #[test]
-    fn exact_mft_distinguishes_empty_one_and_multiple_visible_paths() {
+    fn exact_mft_orders_all_matches_by_rank_then_depth_first_position() {
         let inventory = complete_inventory();
-        let proved = |matches| finish(matches, &inventory);
-        assert_eq!(proved(Matches::Empty), Some(None));
+        assert_eq!(finish(Matches::default(), &inventory), Some(Vec::new()));
 
-        let relative = PathBuf::from(r"one\name.txt");
-        let mut matches = Matches::Empty;
-        assert!(matches.record(relative.clone()));
-        assert!(matches.record(relative.clone()));
-        assert_eq!(proved(matches), Some(Some(relative.clone())));
+        let plan = MatchPlan::new("report", Options::default(), Target::Name).unwrap();
+        let mut matcher = plan.matcher();
+        let exact = matcher
+            .rank_in_order(RowOrder::base(0), "report", false)
+            .unwrap();
+        let stem = matcher
+            .rank_in_order(RowOrder::base(0), "report.txt", true)
+            .unwrap();
+        let mut matches = Matches::default();
+        let row = |relative: &str, parent_ref, file_ref| ExactMatch {
+            relative: relative.into(),
+            parent_ref,
+            file_ref,
+        };
+        let last = row(r"z\report", 11, 12);
+        let nested = row(r"a\report\report", 22, 23);
+        let stem_other = row(r"b\report.txt", 30, 21);
+        let stem_first = row(r"a\report.txt", 20, 21);
+        let first = row(r"a\report", 20, 22);
+        for (result, rank, ordinals) in [
+            (last.clone(), exact, vec![5, 4]),
+            (nested.clone(), exact, vec![1, 4, 0]),
+            (stem_other.clone(), stem, vec![2, 0]),
+            (stem_first.clone(), stem, vec![1, 3]),
+            (first.clone(), exact, vec![1, 4]),
+            (last.clone(), exact, vec![5, 4]),
+        ] {
+            assert!(matches.record(result, rank, ordinals));
+        }
+        assert_eq!(
+            finish(matches, &inventory),
+            Some(vec![first, nested, last, stem_first, stem_other]),
+        );
+    }
 
-        let mut matches = Matches::One(relative);
-        assert!(!matches.record(PathBuf::from(r"two\name.txt")));
-        assert_eq!(proved(matches), None);
-        assert_eq!(proved(Matches::Rejected), None);
+    #[test]
+    fn exact_mft_rejects_conflicting_order_and_unbounded_matches() {
+        let inventory = complete_inventory();
+        let plan = MatchPlan::new("report", Options::default(), Target::Name).unwrap();
+        let rank = plan
+            .matcher()
+            .rank_in_order(RowOrder::base(0), "report", false)
+            .unwrap();
+        let path = |ordinal| ExactMatch {
+            relative: PathBuf::from(format!(r"{ordinal}\report")),
+            parent_ref: 1,
+            file_ref: 2,
+        };
+        let mut conflicts = Matches::default();
+        assert!(conflicts.record(path(0), rank, vec![0, 0]));
+        assert!(!conflicts.record(path(1), rank, vec![0, 0]));
+        assert_eq!(finish(conflicts, &inventory), None);
+
+        let mut conflicts = Matches::default();
+        assert!(conflicts.record(path(0), rank, vec![0, 0]));
+        assert!(!conflicts.record(path(0), rank, vec![1, 0]));
+        assert_eq!(finish(conflicts, &inventory), None);
+
+        let mut conflicts = Matches::default();
+        assert!(conflicts.record(path(0), rank, vec![0, 0]));
+        let mut changed_file = path(0);
+        changed_file.file_ref = 3;
+        assert!(!conflicts.record(changed_file, rank, vec![0, 0]));
+        assert_eq!(finish(conflicts, &inventory), None);
+
+        let mut conflicts = Matches::default();
+        assert!(conflicts.record(path(0), rank, vec![0, 0]));
+        let mut changed_parent = path(0);
+        changed_parent.parent_ref = 3;
+        assert!(!conflicts.record(changed_parent, rank, vec![0, 0]));
+        assert_eq!(finish(conflicts, &inventory), None);
+
+        let at_limit = || {
+            let mut matches = Matches::default();
+            for ordinal in 0..RESULT_LIMIT {
+                assert!(matches.record(path(ordinal), rank, vec![ordinal, 0]));
+            }
+            assert!(matches.record(path(0), rank, vec![0, 0]));
+            matches
+        };
+        assert_eq!(finish(at_limit(), &inventory).unwrap().len(), RESULT_LIMIT);
+        let mut over_limit = at_limit();
+        assert!(!over_limit.record(path(RESULT_LIMIT), rank, vec![RESULT_LIMIT, 0]));
+        assert_eq!(finish(over_limit, &inventory), None);
     }
 
     #[test]
@@ -483,7 +601,7 @@ mod tests {
                 ..complete_inventory()
             },
         ] {
-            assert_eq!(finish(Matches::Empty, &incomplete), None);
+            assert_eq!(finish(Matches::default(), &incomplete), None);
         }
     }
 

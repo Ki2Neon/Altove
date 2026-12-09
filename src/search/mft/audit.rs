@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 
 use crate::search::{
     Entry, EntryKind, ListingOptions, MatchPlan, Options, RowOrder, Target, catalogue, journal,
-    local_directory, tree_folder, visible_tree_entry, walk_tree,
+    local_directory::{self, ChildPaths, DirectoryName},
+    tree_folder, visible_tree_entry, walk_tree,
 };
 
 use super::{
@@ -127,9 +128,9 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
         || false,
         |name| {
             match broker::with_audit_token(&token, || {
-                verify_name(root, scope_before.identity.0, options, &name)
+                verify_ranked_name(root, scope_before.identity.0, options, &name, &|| false)
             }) {
-                Ok(Verification::Listed(entry)) => {
+                Ok(RankedVerification::Listed(entry, _)) => {
                     attribute_disagreements +=
                         u64::from(entry.metadata.attributes != name.attributes);
                     if mft_match
@@ -144,8 +145,8 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
                         verification_unresolved += 1;
                     }
                 }
-                Ok(Verification::Excluded) => excluded += 1,
-                Ok(Verification::Unresolved) | Err(_) => verification_unresolved += 1,
+                Ok(RankedVerification::Excluded) => excluded += 1,
+                Ok(RankedVerification::Unresolved) | Err(_) => verification_unresolved += 1,
             }
             true
         },
@@ -291,66 +292,87 @@ fn compare(
     (1, "inconclusive", Some(reason))
 }
 
-pub(super) enum Verification {
-    Listed(Entry),
+pub(super) enum RankedVerification {
+    Listed(Entry, Vec<usize>),
     Excluded,
     Unresolved,
 }
 
-pub(super) fn verify_name(
+pub(super) fn verify_ranked_name(
     root: &Path,
     volume: u64,
     options: ListingOptions,
     candidate: &AuditName,
-) -> Verification {
+    stop: &dyn Fn() -> bool,
+) -> RankedVerification {
     if !ordinary_relative(&candidate.relative) {
-        return Verification::Unresolved;
+        return RankedVerification::Unresolved;
     }
     let mut components = candidate.relative.components().peekable();
     let mut parent = root.to_path_buf();
+    let mut ordinals = Vec::new();
     while let Some(Component::Normal(name)) = components.next() {
+        if stop() {
+            return RankedVerification::Unresolved;
+        }
         let terminal = components.peek().is_none();
         let mut listing = match local_directory::read_mft_candidate_identified(&parent) {
             Ok(listing) => listing,
             Err(error)
                 if error.kind() == io::ErrorKind::PermissionDenied && proven_denied(&parent) =>
             {
-                return Verification::Excluded;
+                return RankedVerification::Excluded;
             }
-            Err(_) => return Verification::Unresolved,
+            Err(_) => return RankedVerification::Unresolved,
         };
         if terminal
             && listing.mft_candidate_directory_identity() != Some((volume, candidate.parent_ref))
         {
-            return Verification::Unresolved;
+            return RankedVerification::Unresolved;
         }
+        let wide_name: Vec<_> = name.encode_wide().collect();
+        let mut ordinal = 0;
         let found = loop {
-            match listing.next_identified() {
-                Some(Ok((entry, identity))) if entry.name == name => break Some((entry, identity)),
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => break None,
+            if stop() {
+                return RankedVerification::Unresolved;
+            }
+            match listing.map_next(|row| {
+                let matches = match row.name {
+                    DirectoryName::Wide(units) => units == wide_name,
+                    DirectoryName::Os(value) => value == name,
+                };
+                matches.then_some((row.kind, row.metadata, row.file_id))
+            }) {
+                Some(Ok(Some(row))) => break row,
+                Some(Ok(None)) => ordinal += 1,
+                Some(Err(_)) | None => return RankedVerification::Unresolved,
             }
         };
-        let Some((entry, identity)) = found else {
-            return Verification::Unresolved;
+        let (kind, metadata, identity) = found;
+        let entry = Entry {
+            path: ChildPaths::new(&parent).join(name),
+            name: name.to_owned(),
+            kind,
+            metadata,
         };
         if !visible_tree_entry(&entry, options) || (!terminal && entry.metadata.is_reparse_point())
         {
-            return Verification::Excluded;
+            return RankedVerification::Excluded;
         }
+        ordinals.push(ordinal);
         if terminal {
             return if identity == Some(candidate.file_ref) {
-                Verification::Listed(entry)
+                RankedVerification::Listed(entry, ordinals)
             } else {
-                Verification::Unresolved
+                RankedVerification::Unresolved
             };
         }
         if !tree_folder(&entry) {
-            return Verification::Unresolved;
+            return RankedVerification::Unresolved;
         }
         parent = entry.path;
     }
-    Verification::Unresolved
+    RankedVerification::Unresolved
 }
 
 fn proven_denied(path: &Path) -> bool {
@@ -407,6 +429,95 @@ fn elapsed_ms(started: Instant) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranked_candidates_follow_the_ordinary_walk_across_hard_links_and_nested_paths() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "altove-ranked-mft-{}-{timestamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let root = &fixture.0;
+        for directory in ["z", "a", "needle"] {
+            fs::create_dir(root.join(directory)).unwrap();
+        }
+        let source = root.join(r"z\needle.txt");
+        let alias = root.join(r"a\needle.txt");
+        fs::write(&source, "").unwrap();
+        fs::hard_link(&source, &alias).unwrap();
+        fs::write(root.join(r"needle\needle.txt"), "").unwrap();
+        fs::write(root.join(r"needle\001-decoy"), "").unwrap();
+        assert_eq!(
+            local_directory::file_id(&source),
+            local_directory::file_id(&alias)
+        );
+
+        let options = ListingOptions::default();
+        let cancelled = AtomicBool::new(false);
+        let mut expected = Vec::new();
+        walk_tree(root, options, &cancelled, None, |_, entry| {
+            if entry.name == "needle" || entry.name == "needle.txt" {
+                expected.push(entry);
+            }
+        })
+        .unwrap();
+        assert_eq!(expected.len(), 4);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut native_paths = Vec::new();
+        crate::search::walk_local_tree(root, options, &cancelled, &pool, |_, entry| {
+            if entry.name == "needle" || entry.name == "needle.txt" {
+                native_paths.push(entry.path);
+            }
+        })
+        .unwrap();
+        assert!(
+            native_paths
+                .iter()
+                .eq(expected.iter().map(|entry| &entry.path))
+        );
+
+        let volume = local_directory::mft_scope_identity(root).unwrap().0;
+        let mut observed = Vec::new();
+        for entry in expected.iter().rev() {
+            let candidate = AuditName {
+                relative: entry.path.strip_prefix(root).unwrap().to_owned(),
+                file_ref: local_directory::file_id(&entry.path).unwrap(),
+                parent_ref: local_directory::mft_scope_identity(entry.path.parent().unwrap())
+                    .unwrap()
+                    .1,
+                attributes: entry.metadata.attributes,
+            };
+            let RankedVerification::Listed(found, ordinals) =
+                verify_ranked_name(root, volume, options, &candidate, &|| false)
+            else {
+                panic!("ordinary path was not verified: {:?}", entry.path);
+            };
+            observed.push((ordinals, found.path));
+        }
+        observed.sort_unstable();
+        assert!(observed.windows(2).all(|rows| rows[0].0 != rows[1].0));
+        assert!(
+            observed
+                .iter()
+                .map(|(_, path)| path)
+                .eq(expected.iter().map(|entry| &entry.path))
+        );
+    }
 
     #[test]
     fn equal_paths_need_a_complete_and_stable_layout() {

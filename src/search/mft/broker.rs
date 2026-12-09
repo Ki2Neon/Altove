@@ -2,6 +2,8 @@
 //! The file system is always checked using that process's regular token before
 //! a candidate path leaves the worker.
 
+#[cfg(feature = "search-perf")]
+use std::collections::HashSet;
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -51,21 +53,25 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
+#[cfg(feature = "search-perf")]
+use crate::search::RESULT_LIMIT;
 use crate::{
     browser::ListingOptions,
     search::{INDEX_MEMORY_PRESETS_MIB, mft_resident_budget_mib, preview_index},
     startup,
 };
 
+#[cfg(feature = "search-perf")]
+use super::exact::ExactMatch;
 use super::native;
 
 const WORKER: &str = "--search-mft-worker";
-const READY: &[u8; 4] = b"MFR4";
-const QUERY: &[u8; 4] = b"MFQ4";
+const READY: &[u8; 4] = b"MFR5";
+const QUERY: &[u8; 4] = b"MFQ5";
 const END: u8 = 0;
 const PATH: u8 = 1;
 #[cfg(feature = "search-perf")]
-const EXACT_COMPLETE: u8 = 2;
+const EXACT_COMPLETE: u8 = 4;
 #[cfg(feature = "search-perf")]
 const EXACT_PREPARED: u8 = 3;
 #[cfg(any(test, feature = "search-perf"))]
@@ -79,6 +85,10 @@ const MAX_LITERAL_BYTES: usize = 1_024;
 const REQUEST_HEADER: usize = QUERY.len() + 5 + size_of::<u32>();
 const MAX_REQUEST_BYTES: usize = REQUEST_HEADER + MAX_PATH_UNITS * 2 + MAX_LITERAL_BYTES;
 const MAX_REPLY_BYTES: usize = 1 + MAX_PATH_UNITS * 2;
+#[cfg(feature = "search-perf")]
+const EXACT_REPLY_HEADER: usize = 1 + size_of::<u16>();
+#[cfg(feature = "search-perf")]
+const EXACT_MATCH_HEADER: usize = size_of::<u16>() + 2 * size_of::<u64>();
 const READY_TIMEOUT_MS: u32 = 5_000;
 const REQUEST_TIME: Duration = Duration::from_millis(1_700);
 #[cfg(feature = "search-perf")]
@@ -255,7 +265,7 @@ pub(super) fn exact_candidate(
     term: &str,
     ignore_case: bool,
     stop: impl Fn() -> bool,
-) -> Option<Option<PathBuf>> {
+) -> Option<Vec<ExactMatch>> {
     request_exact(root, options, term, ignore_case, stop, QueryKind::Exact)
 }
 
@@ -296,7 +306,7 @@ pub(super) fn prepared_exact_candidate(
     term: &str,
     ignore_case: bool,
     stop: impl Fn() -> bool,
-) -> Option<Option<PathBuf>> {
+) -> Option<Vec<ExactMatch>> {
     request_exact(
         root,
         options,
@@ -315,7 +325,7 @@ fn request_exact(
     ignore_case: bool,
     stop: impl Fn() -> bool,
     kind: QueryKind,
-) -> Option<Option<PathBuf>> {
+) -> Option<Vec<ExactMatch>> {
     let session = current_session()?;
     let request = encode_request(root, term, ignore_case, options, 0, kind)?;
     let mut reply = vec![0; MAX_REPLY_BYTES];
@@ -514,7 +524,7 @@ fn serve_query(
             &stop,
             token,
         );
-        let reply = encode_exact_reply(if stop() { None } else { result });
+        let reply = encode_exact_reply(if stop() { None } else { result.as_deref() });
         return startup::write(pipe, &reply);
     }
     let mut failure = None;
@@ -568,36 +578,90 @@ fn decode_prepare_reply(frame: &[u8]) -> io::Result<bool> {
 }
 
 #[cfg(feature = "search-perf")]
-fn encode_exact_reply(result: Option<Option<PathBuf>>) -> Vec<u8> {
-    match result {
-        None => vec![END],
-        Some(None) => vec![EXACT_COMPLETE],
-        Some(Some(path)) if valid_relative(&path) => {
-            let units = path.as_os_str().encode_wide();
-            let count = units.clone().count();
-            if count > MAX_PATH_UNITS {
-                return vec![END];
-            }
-            let mut frame = Vec::with_capacity(1 + count * 2);
-            frame.push(EXACT_COMPLETE);
-            frame.extend(units.flat_map(u16::to_le_bytes));
-            frame
+fn encode_exact_reply(result: Option<&[ExactMatch]>) -> Vec<u8> {
+    let Some(matches) = result.filter(|matches| matches.len() <= RESULT_LIMIT) else {
+        return vec![END];
+    };
+    let mut seen = HashSet::with_capacity(matches.len());
+    let mut lengths = [0; RESULT_LIMIT];
+    let mut bytes = EXACT_REPLY_HEADER;
+    for (item, length) in matches.iter().zip(&mut lengths) {
+        let path = &item.relative;
+        let units = path.as_os_str().encode_wide().count();
+        if item.parent_ref == 0
+            || item.file_ref == 0
+            || units > MAX_PATH_UNITS
+            || !valid_relative(path)
+            || !seen.insert(path.as_path())
+        {
+            return vec![END];
         }
-        Some(Some(_)) => vec![END],
+        bytes += EXACT_MATCH_HEADER + units * size_of::<u16>();
+        if bytes > MAX_REPLY_BYTES {
+            return vec![END];
+        }
+        *length = units as u16;
     }
+
+    let mut frame = Vec::with_capacity(bytes);
+    frame.push(EXACT_COMPLETE);
+    frame.extend_from_slice(&(matches.len() as u16).to_le_bytes());
+    for (item, length) in matches.iter().zip(lengths) {
+        frame.extend_from_slice(&length.to_le_bytes());
+        frame.extend_from_slice(&item.parent_ref.to_le_bytes());
+        frame.extend_from_slice(&item.file_ref.to_le_bytes());
+        frame.extend(
+            item.relative
+                .as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes),
+        );
+    }
+    frame
 }
 
 #[cfg(feature = "search-perf")]
-fn decode_exact_reply(frame: &[u8]) -> io::Result<Option<Option<PathBuf>>> {
-    match frame {
-        [END] => Ok(None),
-        [EXACT_COMPLETE] => Ok(Some(None)),
-        [EXACT_COMPLETE, path @ ..] => decode_path(path)
-            .filter(|path| valid_relative(path))
-            .map(|path| Some(Some(path)))
-            .ok_or_else(protocol_error),
-        _ => Err(protocol_error()),
+fn decode_exact_reply(frame: &[u8]) -> io::Result<Option<Vec<ExactMatch>>> {
+    if frame == [END] {
+        return Ok(None);
     }
+    let [EXACT_COMPLETE, body @ ..] = frame else {
+        return Err(protocol_error());
+    };
+    let (count, mut body) = body.split_first_chunk::<2>().ok_or_else(protocol_error)?;
+    let count = usize::from(u16::from_le_bytes(*count));
+    if frame.len() > MAX_REPLY_BYTES || count > RESULT_LIMIT {
+        return Err(protocol_error());
+    }
+    let mut seen = HashSet::with_capacity(count);
+    let mut matches = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (length, rest) = body.split_first_chunk::<2>().ok_or_else(protocol_error)?;
+        let (parent_ref, rest) = rest.split_first_chunk::<8>().ok_or_else(protocol_error)?;
+        let (file_ref, rest) = rest.split_first_chunk::<8>().ok_or_else(protocol_error)?;
+        let length = usize::from(u16::from_le_bytes(*length));
+        let parent_ref = u64::from_le_bytes(*parent_ref);
+        let file_ref = u64::from_le_bytes(*file_ref);
+        let (name, rest) = rest
+            .split_at_checked(length * 2)
+            .ok_or_else(protocol_error)?;
+        if parent_ref == 0 || file_ref == 0 || !seen.insert(name) {
+            return Err(protocol_error());
+        }
+        let relative = decode_path(name)
+            .filter(|path| valid_relative(path))
+            .ok_or_else(protocol_error)?;
+        matches.push(ExactMatch {
+            relative,
+            parent_ref,
+            file_ref,
+        });
+        body = rest;
+    }
+    if !body.is_empty() {
+        return Err(protocol_error());
+    }
+    Ok(Some(matches))
 }
 
 fn send_path(pipe: HANDLE, relative: &Path) -> io::Result<bool> {
@@ -1016,7 +1080,7 @@ mod tests {
             .is_none()
         );
         let mut malformed = request.clone();
-        malformed[..QUERY.len()].copy_from_slice(b"MFQ3");
+        malformed[..QUERY.len()].copy_from_slice(b"MFQ4");
         assert!(decode_request(&malformed).is_none());
         malformed = request.clone();
         malformed[QUERY.len()] = PREPARED_EXACT_REQUEST << 1;
@@ -1177,37 +1241,144 @@ mod tests {
     }
 
     #[cfg(feature = "search-perf")]
+    fn exact_match(relative: impl Into<PathBuf>, parent_ref: u64, file_ref: u64) -> ExactMatch {
+        ExactMatch {
+            relative: relative.into(),
+            parent_ref,
+            file_ref,
+        }
+    }
+
+    #[cfg(feature = "search-perf")]
     #[test]
-    fn mft_broker_exact_reply_distinguishes_unavailable_empty_and_one_relative_result() {
+    fn mft_broker_exact_reply_distinguishes_unavailable_empty_and_ordered_paths() {
         assert_eq!(decode_exact_reply(&encode_exact_reply(None)).unwrap(), None);
-        assert_eq!(
-            decode_exact_reply(&encode_exact_reply(Some(None))).unwrap(),
-            Some(None)
-        );
+        let empty = encode_exact_reply(Some(&[]));
+        assert_eq!(empty.as_slice(), &[EXACT_COMPLETE, 0, 0]);
+        assert_eq!(decode_exact_reply(&empty).unwrap(), Some(Vec::new()));
         let relative = PathBuf::from(OsString::from_wide(&[0xd800, b'\\' as u16, b'n' as u16]));
-        let reply = encode_exact_reply(Some(Some(relative.clone())));
-        assert_eq!(decode_exact_reply(&reply).unwrap(), Some(Some(relative)));
-        assert!(decode_exact_reply(&reply[..reply.len() - 1]).is_err());
+        let matches = vec![
+            exact_match(r"z\月.txt", 0x8765_4321_0123_4567, 0x1020_3040_5060_7080),
+            exact_match(relative, 1, 2),
+            exact_match(r"a\月.txt", 2, 0x1020_3040_5060_7080),
+        ];
+        let reply = encode_exact_reply(Some(&matches));
+        let parent_start = EXACT_REPLY_HEADER + size_of::<u16>();
+        assert_eq!(
+            &reply[parent_start..parent_start + 16],
+            &[
+                0x67, 0x45, 0x23, 0x01, 0x21, 0x43, 0x65, 0x87, 0x80, 0x70, 0x60, 0x50, 0x40, 0x30,
+                0x20, 0x10
+            ],
+        );
+        assert_eq!(decode_exact_reply(&reply).unwrap(), Some(matches));
+        for end in 0..reply.len() {
+            assert!(decode_exact_reply(&reply[..end]).is_err());
+        }
         for invalid in [
             Vec::new(),
             vec![END, 0],
             vec![PATH, b'x', 0],
-            vec![EXACT_COMPLETE, 0, 0],
+            vec![EXACT_PREPARED],
+            vec![2],          // MFQ4 empty response.
+            vec![2, b'x', 0], // MFQ4 path response.
+            vec![EXACT_COMPLETE, 0, 0, 0],
+            vec![EXACT_COMPLETE, 1, 0, 0, 0],
         ] {
             assert!(decode_exact_reply(&invalid).is_err());
         }
-        for invalid in [r"C:\x", r"a\..\x", "a:stream", r"\\server\share"] {
-            let mut frame = vec![EXACT_COMPLETE];
+        let mut extra = reply.clone();
+        extra.push(0);
+        assert!(decode_exact_reply(&extra).is_err());
+        for wrong_count in [2_u16, 4] {
+            let mut wrong = reply.clone();
+            wrong[1..EXACT_REPLY_HEADER].copy_from_slice(&wrong_count.to_le_bytes());
+            assert!(decode_exact_reply(&wrong).is_err());
+        }
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_broker_exact_reply_rejects_invalid_paths_zero_ids_and_duplicates() {
+        for invalid in [
+            r"C:\x",
+            r"a\..\x",
+            "a:stream",
+            r"\\server\share",
+            "bad\0file",
+        ] {
+            let length = invalid.encode_utf16().count() as u16;
+            let mut frame = vec![EXACT_COMPLETE, 1, 0];
+            frame.extend_from_slice(&length.to_le_bytes());
+            frame.extend_from_slice(&3_u64.to_le_bytes());
+            frame.extend_from_slice(&5_u64.to_le_bytes());
             frame.extend(invalid.encode_utf16().flat_map(u16::to_le_bytes));
             assert!(decode_exact_reply(&frame).is_err());
             assert_eq!(
-                encode_exact_reply(Some(Some(PathBuf::from(invalid)))),
+                encode_exact_reply(Some(&[exact_match(invalid, 3, 5)])),
                 [END]
             );
         }
-        let limit = PathBuf::from("x".repeat(MAX_PATH_UNITS));
-        assert_eq!(encode_exact_reply(Some(Some(limit))).len(), MAX_REPLY_BYTES);
-        let over_limit = PathBuf::from("x".repeat(MAX_PATH_UNITS + 1));
-        assert_eq!(encode_exact_reply(Some(Some(over_limit))), [END]);
+        let path = r"a\same.txt";
+        assert_eq!(
+            encode_exact_reply(Some(&[exact_match(path, 3, 5), exact_match(path, 3, 6)])),
+            [END]
+        );
+        let one = encode_exact_reply(Some(&[exact_match(path, 3, 5)]));
+        let different_id = encode_exact_reply(Some(&[exact_match(path, 3, 6)]));
+        let mut repeated = one.clone();
+        repeated[1..EXACT_REPLY_HEADER].copy_from_slice(&2_u16.to_le_bytes());
+        repeated.extend_from_slice(&different_id[EXACT_REPLY_HEADER..]);
+        assert!(decode_exact_reply(&repeated).is_err());
+
+        for (parent_ref, file_ref) in [(0, 5), (3, 0)] {
+            assert_eq!(
+                encode_exact_reply(Some(&[exact_match(path, parent_ref, file_ref)])),
+                [END]
+            );
+        }
+        let parent_start = EXACT_REPLY_HEADER + size_of::<u16>();
+        for offset in [parent_start, parent_start + size_of::<u64>()] {
+            let mut invalid = one.clone();
+            invalid[offset..offset + size_of::<u64>()].fill(0);
+            assert!(decode_exact_reply(&invalid).is_err());
+        }
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_broker_exact_reply_caps_result_count_and_total_bytes() {
+        let mut matches: Vec<_> = (0..RESULT_LIMIT)
+            .map(|index| exact_match(format!("{index}\\same.txt"), index as u64 + 1, 37))
+            .collect();
+        let at_count_limit = encode_exact_reply(Some(&matches));
+        assert_eq!(
+            decode_exact_reply(&at_count_limit).unwrap().as_deref(),
+            Some(matches.as_slice())
+        );
+        matches.push(exact_match("over-count.txt", 1, 2));
+        assert_eq!(encode_exact_reply(Some(&matches)), [END]);
+        let over_limit_count = ((RESULT_LIMIT + 1) as u16).to_le_bytes();
+        assert!(
+            decode_exact_reply(&[EXACT_COMPLETE, over_limit_count[0], over_limit_count[1]])
+                .is_err()
+        );
+
+        let units = (MAX_REPLY_BYTES - EXACT_REPLY_HEADER - EXACT_MATCH_HEADER) / 2;
+        let limit = exact_match("x".repeat(units), 3, 5);
+        let mut at_byte_limit = encode_exact_reply(Some(std::slice::from_ref(&limit)));
+        assert_eq!(at_byte_limit.len(), MAX_REPLY_BYTES);
+        assert_eq!(
+            decode_exact_reply(&at_byte_limit).unwrap().as_deref(),
+            Some(std::slice::from_ref(&limit))
+        );
+        at_byte_limit.push(0);
+        assert!(decode_exact_reply(&at_byte_limit).is_err());
+        assert_eq!(
+            encode_exact_reply(Some(&[limit, exact_match("y", 3, 7)])),
+            [END]
+        );
+        let over_path_limit = exact_match("x".repeat(MAX_PATH_UNITS + 1), 1, 2);
+        assert_eq!(encode_exact_reply(Some(&[over_path_limit])), [END]);
     }
 }
