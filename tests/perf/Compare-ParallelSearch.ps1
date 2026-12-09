@@ -7,21 +7,37 @@ param(
     [string] $OutputRoot = 'target/parallel-search',
     [ValidateRange(1, 99)][int] $Pairs = 11,
     [ValidateRange(1, 999)][int] $StartPair = 1,
-    [ValidateSet('baseline', 'catalogue', 'vectors', 'both')][string[]] $Modes = @('baseline','catalogue','vectors'),
+    [ValidateSet('baseline', 'catalogue', 'vectors', 'both', 'mft')][string[]] $Modes = @('baseline','catalogue','vectors'),
     [ValidateSet('exact', 'partial', 'common', 'miss')][string[]] $Cases = @('exact','partial','common','miss'),
     [ValidateSet('clean', 'restart', 'warm')][string[]] $Phases = @('clean','restart','warm'),
     [ValidatePattern('^[a-zA-Z]$')][string] $CommonCharacter = 'q',
-    [switch] $GroupedRestart
+    [switch] $GroupedRestart,
+    [switch] $CompareMft
 )
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The private desktop benchmark needs Windows.' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
-    if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'Run from a standard, non-elevated Windows process.'
-    }
+    $elevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
 } finally { $identity.Dispose() }
+if ($CompareMft) {
+    if (!$elevated) { throw 'Use -CompareMft from an already elevated PowerShell. The benchmark does not request elevation.' }
+    if ($Fixture -or $SeedDatabase -or $GroupedRestart -or $PSBoundParameters.ContainsKey('Modes') -or
+        $PSBoundParameters.ContainsKey('Cases') -or $PSBoundParameters.ContainsKey('Phases')) {
+        throw '-CompareMft creates its own exact and miss cases and runs both modes with a new index-free profile per trial.'
+    }
+    $Modes = @('baseline', 'mft')
+    $Cases = @('exact', 'miss')
+    $Phases = @('clean')
+    if (!$PSBoundParameters.ContainsKey('Pairs')) { $Pairs = 2 }
+    if (!$PSBoundParameters.ContainsKey('OutputRoot')) { $OutputRoot = 'target/mft-layout-search' }
+} elseif ($elevated) {
+    throw 'Run from a standard, non-elevated Windows process.'
+} elseif ($Modes -contains 'mft') {
+    throw 'Use -CompareMft for the MFT comparison.'
+}
 if ($Modes -notcontains 'baseline' -or ($Modes | Select-Object -Unique).Count -ne $Modes.Count -or
     ($Cases | Select-Object -Unique).Count -ne $Cases.Count -or ($Phases | Select-Object -Unique).Count -ne $Phases.Count) {
     throw 'Include baseline and use unique modes, cases, and phases.'
@@ -30,35 +46,56 @@ if ($SeedDatabase -and $Phases -contains 'clean') { throw 'Use a seed with resta
 if ($GroupedRestart -and ($Phases -contains 'clean' -or $Phases -notcontains 'restart')) {
     throw 'Use -GroupedRestart with -Phases restart or -Phases restart,warm.'
 }
-$Modes = @('baseline','catalogue','vectors','both' | Where-Object { $Modes -contains $_ })
+$Modes = @('baseline','catalogue','vectors','both','mft' | Where-Object { $Modes -contains $_ })
 $Cases = @('exact','partial','common','miss' | Where-Object { $Cases -contains $_ })
 $Phases = @('clean','restart','warm' | Where-Object { $Phases -contains $_ })
 $diskIndexGiB = if ($Phases.Count -eq 1 -and $Phases[0] -eq 'clean') { 0 } else { 4 }
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $caseRunner = Join-Path $repo 'tests/ui/Run-Case.ps1'
-if (!$Fixture) { $Fixture = Join-Path $repo 'target/random-engine/fixture.json' }
-$manifest = Get-FileHash -LiteralPath $Fixture
-$data = Get-Content -LiteralPath $manifest.Path -Raw | ConvertFrom-Json -AsHashtable
-$exact = @($data.cases | Where-Object id -eq 'exact-a')
-$partial = @($data.cases | Where-Object id -eq 'partial-8')
-if ($data.root -cne 'C:\' -or $exact.Count -ne 1 -or $partial.Count -ne 1 -or
-    !$exact[0].regex -or !$partial[0].regex -or $exact[0].path -or $partial[0].path -or
-    $exact[0].expected.Count -ne 1 -or $partial[0].expected.Count -ne 8) {
-    throw 'Use the C:\ random-name fixture with exact-a and partial-8 cases.'
-}
-foreach ($path in ($exact[0].expected + $partial[0].expected)) {
-    if (!(Test-Path -LiteralPath (Join-Path $data.root $path) -PathType Leaf)) { throw "Missing fixture file: $path" }
-}
-$queries = [ordered]@{
-    exact = @{ query = '(?:' + $exact[0].query + ')'; regex = $true; rows = 1 }
-    partial = @{ query = '(?:' + $partial[0].query + ')'; regex = $true; rows = 8 }
-    common = @{ query = '(?:' + $CommonCharacter + ')'; regex = $true; rows = 100 }
-    miss = @{ query = '(?:^51fa5e2e538e4013ba5de212117209cb\.altove$)'; regex = $true; rows = 0 }
+$scope = 'C:\'
+$manifest = $null
+if (!$CompareMft) {
+    if (!$Fixture) { $Fixture = Join-Path $repo 'target/random-engine/fixture.json' }
+    $manifest = Get-FileHash -LiteralPath $Fixture
+    $data = Get-Content -LiteralPath $manifest.Path -Raw | ConvertFrom-Json -AsHashtable
+    $exact = @($data.cases | Where-Object id -eq 'exact-a')
+    $partial = @($data.cases | Where-Object id -eq 'partial-8')
+    if ($data.root -cne $scope -or $exact.Count -ne 1 -or $partial.Count -ne 1 -or
+        !$exact[0].regex -or !$partial[0].regex -or $exact[0].path -or $partial[0].path -or
+        $exact[0].expected.Count -ne 1 -or $partial[0].expected.Count -ne 8) {
+        throw 'Use the C:\ random-name fixture with exact-a and partial-8 cases.'
+    }
+    foreach ($path in ($exact[0].expected + $partial[0].expected)) {
+        if (!(Test-Path -LiteralPath (Join-Path $scope $path) -PathType Leaf)) { throw "Missing fixture file: $path" }
+    }
+    $queries = [ordered]@{
+        exact = @{ query = '(?:' + $exact[0].query + ')'; regex = $true; rows = 1 }
+        partial = @{ query = '(?:' + $partial[0].query + ')'; regex = $true; rows = 8 }
+        common = @{ query = '(?:' + $CommonCharacter + ')'; regex = $true; rows = 100 }
+        miss = @{ query = '(?:^51fa5e2e538e4013ba5de212117209cb\.altove$)'; regex = $true; rows = 0 }
+    }
 }
 $original = Get-FileHash -LiteralPath $Binary
 $seed = if ($SeedDatabase) { Get-FileHash -LiteralPath $SeedDatabase }
-$output = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot))
+$outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
+if ($CompareMft -and [IO.Path]::GetPathRoot($outputPath) -ne $scope) {
+    throw 'Use an output directory on C:\ for the MFT fixture.'
+}
+$output = [IO.Directory]::CreateDirectory($outputPath)
 $run = $output.CreateSubdirectory((Get-Date -Format yyyyMMdd-HHmmss) + '-' + [guid]::NewGuid().ToString('N').Substring(0, 7))
+if ($CompareMft) {
+    $fixtureDirectory = $run.CreateSubdirectory('fixture').CreateSubdirectory('nested')
+    $hitName = [guid]::NewGuid().ToString('N') + '.txt'
+    $missName = [guid]::NewGuid().ToString('N') + '.txt'
+    $hitPath = Join-Path $fixtureDirectory.FullName $hitName
+    [IO.File]::Open($hitPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+    # No proper prefix of these expressions is a valid query.
+    $queries = [ordered]@{
+        exact = @{ query = '(?:^' + [regex]::Escape($hitName) + '$)'; regex = $true; rows = 1 }
+        miss = @{ query = '(?:^' + [regex]::Escape($missName) + '$)'; regex = $true; rows = 0 }
+    }
+    $manifest = [ordered]@{ exact_path = $hitPath; exact_name = $hitName; missing_name = $missName }
+}
 $pinned = Join-Path $run.FullName 'altove-benchmark.exe'
 Copy-Item -LiteralPath $original.Path -Destination $pinned
 if ((Get-FileHash -LiteralPath $pinned).Hash -cne $original.Hash) { throw 'The pinned benchmark copy differs.' }
@@ -85,6 +122,10 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
         Phases = $Phases; Seeded = [bool]$seed
     }
     if ($GroupedRestart) { $settings.Queries = $caseSpecifications }
+    if ($CompareMft) {
+        $settings.Mode = 'baseline'
+        $settings.SearchBackend = if ($Mode -eq 'mft') { 'mft' } else { 'directory' }
+    }
     $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $workload -Encoding utf8NoBOM
 
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
@@ -96,7 +137,7 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
     $start.Environment['ALTOVE_PARALLEL_RENDER_FIXTURE'] = $workload
     $start.Environment['ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY'] = '1'
     $null = $start.Environment.Remove('ALTOVE_CHECKPOINT_PROFILE_BRANCHES')
-    if ($Mode -eq 'baseline') { $null = $start.Environment.Remove('ALTOVE_TEST_PARALLEL_SEARCH') }
+    if ($settings.Mode -eq 'baseline') { $null = $start.Environment.Remove('ALTOVE_TEST_PARALLEL_SEARCH') }
     else { $start.Environment['ALTOVE_TEST_PARALLEL_SEARCH'] = $Mode }
     foreach ($argument in @(
         '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $caseRunner,
@@ -129,12 +170,38 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
             continue
         }
         $timing = Get-Content -LiteralPath $timingPath -Raw | ConvertFrom-Json -AsHashtable
-        if ($timing.binary_sha256 -cne $original.Hash -or $timing.scope -cne $data.root -or
-            $timing.Id -cne $query.Id -or $timing.Mode -cne $Mode -or $timing.Seeded -ne [bool]$seed -or
+        if ($timing.binary_sha256 -cne $original.Hash -or $timing.scope -cne $scope -or
+            $timing.Id -cne $query.Id -or $timing.Mode -cne $settings.Mode -or $timing.Seeded -ne [bool]$seed -or
             [bool]$timing.grouped_restart -ne [bool]$GroupedRestart -or
             ($Phases -contains 'restart' -and !$timing.watcher_pids.Count)) {
             $problems.Add("Unexpected benchmark setup; see $timingPath.")
             continue
+        }
+        if ($CompareMft) {
+            $stored = Get-Content -LiteralPath (Join-Path $profile.FullName 'Altove/settings.json') -Raw |
+                ConvertFrom-Json -AsHashtable
+            if ($stored.search_backend -cne $settings.SearchBackend -or $stored.search_index_disk_gib -ne 0 -or
+                (Test-Path -LiteralPath (Join-Path $cache.FullName 'names-v2.redb'))) {
+                $problems.Add("The configured backend or empty disk index was not verified; see $timingPath.")
+                continue
+            }
+            $trace = Get-Content -LiteralPath (Join-Path $directory 'stderr.log') -Raw
+            $layouts = @(foreach ($match in [regex]::Matches($trace,
+                '(?m)^altove_perf search_mft_layout (eof|stopped|error) ([0-9]+(?:\.[0-9]+)?) ([0-9]+) (journal_same|journal_changed|journal_unavailable)\r?$')) {
+                [ordered]@{
+                    status = $match.Groups[1].Value
+                    elapsed_ms = [double]::Parse($match.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture)
+                    names_delivered = [long]$match.Groups[3].Value
+                    journal = $match.Groups[4].Value
+                }
+            })
+            $layoutVerified = @($layouts.Where({ $_.status -in 'eof', 'stopped' -and $_.names_delivered -gt 0 })).Count -gt 0
+            if ($Mode -eq 'mft' -and !$layoutVerified) {
+                $problems.Add("MFT did not enumerate valid layout names; see $directory\stderr.log.")
+            } elseif ($Mode -eq 'baseline' -and ($layouts.Count -gt 0 -or
+                $trace -cnotmatch '(?m)^altove_perf search_catalogue_enumeration ')) {
+                $problems.Add("Directory enumeration was not isolated from MFT; see $directory\stderr.log.")
+            }
         }
         if ($GroupedRestart) {
             $guiPids = @($timing.samples | ForEach-Object gui_pid | Select-Object -Unique)
@@ -163,6 +230,11 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
             $sample.watcher_working_set_bytes = $timing.watcher_working_set_bytes
             $sample.watcher_pids = $timing.watcher_pids
             $sample.prime_gui_pid = $timing.prime_gui_pid
+            if ($CompareMft) {
+                $sample.search_backend = $settings.SearchBackend
+                $sample.mft_layout_verified = $layoutVerified
+                $sample.mft_layout_scans = $layouts
+            }
             $sample
         }
         if ($seenPhases.Count -ne $Phases.Count) { $problems.Add("Incomplete timing at $timingPath") }
@@ -234,7 +306,7 @@ $summary = @(
                         $final50 -le (Percentile $beforeFinal 0.5) * 1.05 -and
                         $final95 -le (Percentile $beforeFinal 0.95) * 1.05
                 }
-                [ordered]@{
+                $result = [ordered]@{
                     case = $case; phase = $phase; mode = $mode; samples = $rows.Count; baseline_samples = $before.Count
                     first_p50_ms = $first50; first_p95_ms = $first95
                     final_p50_ms = $final50; final_p95_ms = $final95
@@ -243,16 +315,26 @@ $summary = @(
                     render_budget_met = $renderBudgetMet
                     final_p95_faster = if ($mode -ne 'baseline' -and $ordered) { $final95 -lt (Percentile @($before.final_ms) 0.95) }
                 }
+                if ($CompareMft) {
+                    $result.verified_mft_layout_samples = @($rows.Where({ $_.mft_layout_verified })).Count
+                    if ($mode -eq 'mft' -and !$ordered) {
+                        $failures.Add([ordered]@{ case = $case; mode = $mode
+                            reason = 'Missing paired samples or different final ordered result digests.' })
+                    }
+                }
+                $result
             }
         }
     }
 )
 $report = Join-Path $run.FullName 'report.json'
-[ordered]@{
-    scope = $data.root; standard_user_token = $true; unlimited_search_memory = $true; search_disk_index_gib = $diskIndexGiB
+$result = [ordered]@{
+    scope = $scope; standard_user_token = !$elevated; unlimited_search_memory = $true; search_disk_index_gib = $diskIndexGiB
     binary = $original; pinned_binary = $pinned; fixture = $manifest; seed = $seed; pairs = $Pairs; start_pair = $StartPair
     modes = $Modes; cases = $Cases; phases = $Phases; grouped_restart = [bool]$GroupedRestart; queries = $queries
     summary = $summary; failures = $failures; samples = $samples
-} | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $report -Encoding utf8NoBOM
+}
+if ($CompareMft) { $result.compare_mft = $true }
+$result | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $report -Encoding utf8NoBOM
 Write-Output $report
 if ($failures.Count) { throw "$($failures.Count) benchmark trial(s) failed. Partial timing and artifacts are in $report." }

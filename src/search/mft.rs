@@ -11,6 +11,10 @@ use crate::browser::ListingOptions;
 
 #[cfg(windows)]
 mod broker;
+#[cfg(windows)]
+mod layout;
+#[cfg(windows)]
+mod matcher;
 
 #[cfg(windows)]
 pub(super) use broker::{available, release_access, request_access};
@@ -70,7 +74,7 @@ pub(super) fn candidates(
     visit: impl FnMut(PathBuf) -> bool,
 ) -> bool {
     if native::is_elevated() {
-        native::candidates(root, literal, ignore_case, stop, visit);
+        native::candidates(root, options, literal, ignore_case, stop, visit);
         true
     } else {
         broker::candidates(root, options, literal, ignore_case, stop, visit)
@@ -110,7 +114,7 @@ mod native {
         core::PCWSTR,
     };
 
-    use super::{Path, PathBuf};
+    use super::{ListingOptions, Path, PathBuf, layout, matcher::Needle};
     use crate::browser::REPARSE_POINT;
 
     const BATCH_BYTES: usize = 1024 * 1024;
@@ -147,6 +151,7 @@ mod native {
 
     pub(in crate::search) fn candidates(
         root: &Path,
+        options: ListingOptions,
         literal: &str,
         ignore_case: bool,
         stop: impl Fn() -> bool,
@@ -163,13 +168,80 @@ mod native {
         };
         let volume_handle = HANDLE(volume.as_raw_handle());
         let needle = Needle::new(literal, ignore_case);
-        let mut output = vec![0_u64; BATCH_BYTES / size_of::<u64>()];
         let mut parent_name = vec![0_u16; 512];
         let mut name = Vec::new();
-        let mut cursor = 0;
         let mut lookups = 0;
+        let mut resolve = |parent, bytes: &[u8], file_ref: Option<u64>| {
+            let units = || wide_units(bytes);
+            if parent == 0 || !needle.matches(bytes) || !ordinary_name(units()) {
+                return true;
+            }
+            if lookups >= MAX_PARENT_LOOKUPS || stop() {
+                return false;
+            }
+            lookups += 1;
+            let Some(parent) = relative_parent(volume_handle, parent, &mut parent_name) else {
+                return true;
+            };
+            let Ok(parent) = parent.strip_prefix(&relative_scope) else {
+                return true;
+            };
+            name.clear();
+            name.extend(units());
+            let relative = parent.join(OsString::from_wide(&name));
+            if file_ref.is_some_and(|file_ref| {
+                crate::search::local_directory::file_id(&root.join(&relative)) != Some(file_ref)
+            }) {
+                return true;
+            }
+            !stop() && visit(relative)
+        };
+
+        #[cfg(feature = "search-perf")]
+        let started = crate::search::search_performance_trace().then(std::time::Instant::now);
+        #[cfg(feature = "search-perf")]
+        let before = started.and_then(|_| crate::search::journal::position(root));
+        #[cfg(feature = "search-perf")]
+        let mut visited = 0_u64;
+        let layout = layout::scan(volume_handle, &stop, |name| {
+            #[cfg(feature = "search-perf")]
+            if started.is_some() {
+                visited += 1;
+            }
+            !options.is_visible_attributes(name.attributes)
+                || resolve(name.parent_ref, name.name_bytes(), Some(name.file_ref))
+        });
+        #[cfg(feature = "search-perf")]
+        if let Some(started) = started {
+            let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+            let journal = match (before, crate::search::journal::position(root)) {
+                (Some(before), Some(after)) if before == after => "journal_same",
+                (Some(_), Some(_)) => "journal_changed",
+                _ => "journal_unavailable",
+            };
+            let status = match &layout {
+                Ok(layout::ScanOutcome::Complete) => "eof",
+                Ok(layout::ScanOutcome::Stopped) => "stopped",
+                Err(_) => "error",
+            };
+            eprintln!("altove_perf search_mft_layout {status} {elapsed:.3} {visited} {journal}");
+        }
+        if layout.is_err() && !stop() {
+            usn_candidates(volume_handle, &stop, |parent, bytes| {
+                resolve(parent, bytes, None)
+            });
+        }
+    }
+
+    fn usn_candidates(
+        volume: HANDLE,
+        stop: impl Fn() -> bool,
+        mut resolve: impl FnMut(u64, &[u8]) -> bool,
+    ) {
+        let mut output = vec![0_u64; BATCH_BYTES / size_of::<u64>()];
+        let mut cursor = 0;
         while !stop() {
-            let Some(batch) = read_batch(volume_handle, cursor, &mut output) else {
+            let Some(batch) = read_batch(volume, cursor, &mut output) else {
                 return;
             };
             let Some((next, mut records)) = batch.split_first_chunk::<8>() else {
@@ -190,26 +262,7 @@ mod native {
                 };
                 records = remaining;
                 processed += 1;
-                if record.parent == 0
-                    || !needle.matches(&record)
-                    || !ordinary_name(record.name_units())
-                {
-                    continue;
-                }
-                if lookups >= MAX_PARENT_LOOKUPS || stop() {
-                    return;
-                }
-                lookups += 1;
-                let Some(parent) = relative_parent(volume_handle, record.parent, &mut parent_name)
-                else {
-                    continue;
-                };
-                let Ok(parent) = parent.strip_prefix(&relative_scope) else {
-                    continue;
-                };
-                name.clear();
-                name.extend(record.name_units());
-                if stop() || !visit(parent.join(OsString::from_wide(&name))) {
+                if !resolve(record.parent, record.name) {
                     return;
                 }
             }
@@ -426,74 +479,16 @@ mod native {
             let parent = u64::from_le_bytes(field(record, 16)?);
             Some((Self { parent, name }, remaining))
         }
+    }
 
-        fn name_units(&self) -> impl Iterator<Item = u16> + Clone + '_ {
-            self.name
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        }
+    fn wide_units(bytes: &[u8]) -> impl Iterator<Item = u16> + Clone + '_ {
+        bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
     }
 
     fn field<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
         bytes.get(offset..offset.checked_add(N)?)?.try_into().ok()
-    }
-
-    struct Needle {
-        chars: Vec<char>,
-        prefix: Vec<usize>,
-        ignore_case: bool,
-    }
-
-    impl Needle {
-        fn new(literal: &str, ignore_case: bool) -> Self {
-            let chars: Vec<_> = if ignore_case {
-                literal.chars().flat_map(char::to_lowercase).collect()
-            } else {
-                literal.chars().collect()
-            };
-            let mut prefix = vec![0; chars.len()];
-            let mut matched = 0;
-            for index in 1..chars.len() {
-                while matched > 0 && chars[matched] != chars[index] {
-                    matched = prefix[matched - 1];
-                }
-                if chars[matched] == chars[index] {
-                    matched += 1;
-                }
-                prefix[index] = matched;
-            }
-            Self {
-                chars,
-                prefix,
-                ignore_case,
-            }
-        }
-
-        fn matches(&self, record: &Record<'_>) -> bool {
-            let chars = char::decode_utf16(record.name_units())
-                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER));
-            if self.ignore_case {
-                self.contains(chars.flat_map(char::to_lowercase))
-            } else {
-                self.contains(chars)
-            }
-        }
-
-        fn contains(&self, chars: impl Iterator<Item = char>) -> bool {
-            let mut matched = 0;
-            for ch in chars {
-                while matched > 0 && self.chars[matched] != ch {
-                    matched = self.prefix[matched - 1];
-                }
-                if self.chars[matched] == ch {
-                    matched += 1;
-                    if matched == self.chars.len() {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
     }
 
     #[cfg(test)]
@@ -521,7 +516,7 @@ mod native {
             let (record, remaining) = Record::parse(&bytes).unwrap();
             assert!(remaining.is_empty());
             assert_eq!(record.parent, 42);
-            assert!(record.name_units().eq([0xd800, b'x' as u16]));
+            assert!(wide_units(record.name).eq([0xd800, b'x' as u16]));
             assert!(Record::parse(&bytes[..bytes.len() - 1]).is_none());
 
             bytes[56..58].copy_from_slice(&3_u16.to_le_bytes());
@@ -554,7 +549,7 @@ mod native {
             for invalid in ["", ".", "..", r"a\b", "n\0x"] {
                 let bytes = usn_record(&invalid.encode_utf16().collect::<Vec<_>>());
                 let (record, _) = Record::parse(&bytes).unwrap();
-                assert!(!ordinary_name(record.name_units()));
+                assert!(!ordinary_name(wide_units(record.name)));
             }
             assert_eq!(volume_relative_path(&[SEPARATOR]), Some(PathBuf::new()));
             assert_eq!(
@@ -567,11 +562,11 @@ mod native {
         fn mft_basename_prefilter_handles_overlap_and_case_folding() {
             let name = usn_record(&"AAaAbA-İ-報告.txt".encode_utf16().collect::<Vec<_>>());
             let (record, _) = Record::parse(&name).unwrap();
-            assert!(Needle::new("aaaba", true).matches(&record));
-            assert!(!Needle::new("aaaba", false).matches(&record));
-            assert!(Needle::new("i\u{307}", true).matches(&record));
-            assert!(Needle::new("報告", false).matches(&record));
-            assert!(!Needle::new("報告.csv", true).matches(&record));
+            assert!(Needle::new("aaaba", true).matches(record.name));
+            assert!(!Needle::new("aaaba", false).matches(record.name));
+            assert!(Needle::new("i\u{307}", true).matches(record.name));
+            assert!(Needle::new("報告", false).matches(record.name));
+            assert!(!Needle::new("報告.csv", true).matches(record.name));
         }
     }
 }

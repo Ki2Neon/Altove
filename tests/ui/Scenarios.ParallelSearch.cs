@@ -25,7 +25,7 @@ public static partial class Scenarios
     private sealed record ParallelRenderCase(string Id, string Query, bool Regex, int Rows);
     private sealed record ParallelRenderFixture(
         string Id, string Query, bool Regex, int Rows, string Mode, string[] Phases, bool Seeded,
-        ParallelRenderCase[]? Queries = null);
+        ParallelRenderCase[]? Queries = null, string? SearchBackend = null);
 
     private static void ParallelSearchRender(string executable, string artifacts, string? profile, int diskIndexGiB)
     {
@@ -45,10 +45,13 @@ public static partial class Scenarios
                 || !Regex.IsMatch(query.Id, "^[a-z]+$"))
             || cases.Select(query => query.Id).Distinct().Count() != cases.Length
             || workload.Phases.Length == 0 || workload.Phases.Any(phase => phase is not ("clean" or "restart" or "warm"))
-            || ((grouped || workload.Seeded) && workload.Phases.Contains("clean")) || (grouped && !restart))
+            || ((grouped || workload.Seeded) && workload.Phases.Contains("clean")) || (grouped && !restart)
+            || workload.SearchBackend is not (null or "directory" or "mft")
+            || (workload.SearchBackend != null && !IsUserAnAdmin()))
             throw new InvalidOperationException("Invalid parallel render workload or profile.");
+        string backend = workload.SearchBackend == null ? "" : $",\"search_backend\":\"{workload.SearchBackend}\"";
         string settings = DraculaSettings[..^1]
-            + $",\"search_index_memory_mib\":{memoryMiB},\"search_index_disk_gib\":{diskIndexGiB},\"watch_search_after_exit\":{(restart ? "true" : "false")}}}";
+            + $",\"search_index_memory_mib\":{memoryMiB},\"search_index_disk_gib\":{diskIndexGiB},\"watch_search_after_exit\":{(restart ? "true" : "false")}{backend}}}";
         using var desktop = new PrivateDesktop(executable, scope, artifacts, settings,
             isolatedProfile: profile, searchBenchmark: true);
         var samples = new List<object>();
@@ -287,6 +290,9 @@ public static partial class Scenarios
                 throw new InvalidOperationException("The original watcher did not survive the restart.");
         }
         if (workload.Phases.Contains("warm")) samples.Add(MeasureWarm(single, artifacts));
+        if (workload.SearchBackend == "mft")
+            WaitForState(() => desktop.ReadStandardError().Contains("altove_perf search_mft_layout "),
+                "The MFT layout did not report before the private Altove process closed.");
         RequireCleanExit(desktop, closeTimeout);
         File.Copy(desktop.StandardErrorPath, Path.Combine(artifacts, "stderr.log"));
         SaveTiming(single, artifacts, samples, watcherPids, watcherBytes, desktop.BackgroundHelpers().Pids, initialPid);

@@ -339,6 +339,7 @@ fn serve_query(
     let mut failure = None;
     native::candidates(
         &request.root,
+        request.options,
         request.literal,
         request.ignore_case,
         stop,

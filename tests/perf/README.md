@@ -132,6 +132,19 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 実機の11組では、再起動と再検索264試行、索引なし88試行の全組でパスと順位が一致した。同一の約322万件の保存索引で1文字の全候補を抽出する中央値は1,272 msから488 ms、独立した32フォルダーを再照合する中央値は3.58 msから1.90 msに短縮した。C:\ の初回列挙のみを測った中央値は4.23秒から4.18秒。再起動直後の完全一致の確定描画は現行2.61秒、列挙・照合案4.87秒、ベクトル案5.07秒で、両案とも描画時間の採用基準を満たさなかった。通常設定は現行方式を使う。
 
+### C:\ で MFT とフォルダー列挙を比較
+
+`search-perf` を有効にした同じ Release バイナリを使う。計測だけを、すでに管理者権限で開いている PowerShell から実行する。
+
+```powershell
+cargo build --locked --release --features search-perf --target-dir target/search-perf-build
+& ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -Binary ./target/search-perf-build/release/altove.exe
+```
+
+両方式に同じ乱数ファイル名を入力し、完全一致1件と該当なしを計測する。各試行で分離プロファイルを使い、Altove のディスク索引を無効にする。既定は2組で、組ごとに実行順を入れ替える。画面は非表示デスクトップで取得する。
+
+`report.json` には確定描画までの時間と全件のパス・順位のダイジェストが残る。MFT 試行は、レイアウト API が1件以上の名前を列挙して正常終了または中断したことをログで確認する。走査中の USN ジャーナルの状態も記録する。Windows のファイルキャッシュは試行間で共有される。
+
 ## Windows での測定例
 
 Ryzen 7 7800X3D（8 コア・16 論理プロセッサ）、NTFS、既定のメモリ上限を使った Altove Release と Everything 1.4.1.1028 の分離フォルダー索引。1 条件につき 60 回測定し、全試行で結果パスの集合が一致した。表の各範囲は 10 条件それぞれの p95 の最小値と最大値。
