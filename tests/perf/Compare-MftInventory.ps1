@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Binary,
-    [ValidateRange(10, 600)][int] $TimeoutSeconds = 180
+    [ValidateRange(10, 600)][int] $TimeoutSeconds = 180,
+    [switch] $CompareResident
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,11 +45,15 @@ $cases = @(
     @{ id = 'miss'; query = $missingName; rows = 0 }
 )
 
-function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial) {
+function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial, [string] $Mode) {
     $start = [Diagnostics.ProcessStartInfo]::new($pinned)
     $start.ArgumentList.Add('--audit-mft-names')
     $start.ArgumentList.Add($scope)
     $start.ArgumentList.Add($Case.query)
+    if ($Mode -ceq 'resident') {
+        $start.ArgumentList.Add('--resident')
+        $start.Environment['ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY'] = '1'
+    }
     $start.WorkingDirectory = $Trial.FullName
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -79,7 +84,7 @@ function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial) {
         $output | Set-Content -LiteralPath (Join-Path $Trial.FullName 'stdout.jsonl') -Encoding utf8NoBOM -NoNewline
         $errors | Set-Content -LiteralPath (Join-Path $Trial.FullName 'stderr.log') -Encoding utf8NoBOM -NoNewline
         $result = [ordered]@{
-            id = $Case.id; query = $Case.query; expected_rows = $Case.rows; artifacts = $Trial.FullName
+            id = $Case.id; mode = $Mode; query = $Case.query; expected_rows = $Case.rows; artifacts = $Trial.FullName
             pid = $process.Id; exit_code = $process.ExitCode; process_wall_ms = $timer.Elapsed.TotalMilliseconds
         }
     } finally { $process.Dispose() }
@@ -118,17 +123,32 @@ function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial) {
         } elseif ($audit.mft_rows -ne $Case.rows -or $audit.ordinary_rows -ne $Case.rows) {
             $result.status = 'mismatch'
             $result.reason = 'The matching path count differs from the fixture.'
+        } elseif ($Mode -ceq 'resident' -and
+            ($audit.resident.bytes -le 0 -or $audit.resident.build_ms -le 0 -or $audit.resident.query_ms -le 0)) {
+            $result.status = 'error'
+            $result.reason = 'The resident audit did not report an inventory build and a candidate query.'
         }
     }
     $result
 }
 
 $trials = @(foreach ($case in $cases) {
-    $trial = $run.CreateSubdirectory($case.id)
-    try { Invoke-Audit $case $trial }
-    catch {
-        [ordered]@{ id = $case.id; query = $case.query; expected_rows = $case.rows
-            status = 'error'; reason = $_.Exception.Message; artifacts = $trial.FullName }
+    $stream = $null
+    $modes = if ($CompareResident) { 'stream', 'resident' } else { 'stream' }
+    foreach ($mode in $modes) {
+        $trial = $run.CreateSubdirectory("$($case.id)-$mode")
+        $result = try { Invoke-Audit $case $trial $mode }
+        catch {
+            [ordered]@{ id = $case.id; mode = $mode; query = $case.query; expected_rows = $case.rows
+                status = 'error'; reason = $_.Exception.Message; artifacts = $trial.FullName }
+        }
+        if ($mode -ceq 'stream') { $stream = $result }
+        elseif ($stream.status -ceq 'parity' -and $result.status -ceq 'parity' -and
+            $stream.audit.mft_digest -cne $result.audit.mft_digest) {
+            $result.status = 'mismatch'
+            $result.reason = 'Streamed and resident path sets differ.'
+        }
+        $result
     }
 })
 $status = if ($trials.status -contains 'error') { 'error' }
@@ -138,6 +158,7 @@ else { 'parity' }
 $report = Join-Path $run.FullName 'report.json'
 [ordered]@{
     status = $status; scope = $scope; started_from_elevated_shell = $true; timeout_seconds = $TimeoutSeconds
+    compared_resident = $CompareResident.IsPresent
     binary = $original; pinned_binary = $pinned
     fixture = [ordered]@{ source_path = $source; alias_path = $aliasPath; missing_name = $missingName }
     trials = $trials

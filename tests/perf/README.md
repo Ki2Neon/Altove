@@ -157,6 +157,14 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 GUI を起動せず、乱数名のハードリンク1件と該当なしを、MFT の全件列挙と標準権限のフォルダー列挙で照合する。試行ごとの上限は既定で180秒。`target/mft-inventory` 配下の `report.json` に、実行ファイルの SHA-256、各方式の時間、件数、パス集合のダイジェストと判定が残る。USN ジャーナルや検索範囲の安定性を確認できない試行は判定保留になる。
 
+`-CompareResident` を付けると、同じ条件で UTF-16 名と ID を連続配置した MFT 索引からも候補を検索する。両方式のパス集合を照合し、索引構築時間、索引サイズ、候補の照合時間を分けて記録する。常駐索引の試行では検索メモリの設定上限を解除する。候補の可視性とファイル ID は通常トークンで実際の親一覧から確認する。
+
+管理者権限のない環境でも、乱数名320万件を使ってメモリ内の初回一致、全候補の照合、不一致と、索引構築・使用量を測定できる。
+
+```powershell
+cargo test --locked --release --features search-perf search::mft::resident::tests::resident_random_names_hit_and_miss_profile -- --exact --ignored --nocapture
+```
+
 ## Windows での測定例
 
 Ryzen 7 7800X3D（8 コア・16 論理プロセッサ）、NTFS、既定のメモリ上限を使った Altove Release と Everything 1.4.1.1028 の分離フォルダー索引。1 条件につき 60 回測定し、全試行で結果パスの集合が一致した。表の各範囲は 10 条件それぞれの p95 の最小値と最大値。

@@ -187,7 +187,7 @@ fn render_candidate_batch(job: Job) {
         let mut mode = plan.matcher();
         let mut seen = HashSet::new();
         let mut checked = 0;
-        let visit = |relative: PathBuf| {
+        let mut visit = |relative: PathBuf, identity| {
             let expected = if request.spec.target == Target::Path {
                 Some(relative.as_os_str())
             } else {
@@ -202,7 +202,7 @@ fn render_candidate_batch(job: Job) {
             {
                 checked += 1;
                 let entry = if from_mft {
-                    verify_mft(root, &relative, *options, &phase_stop)
+                    verify_mft_identified(root, &relative, *options, &phase_stop, identity)
                 } else {
                     verify(root, &relative, *options, &phase_stop)
                 };
@@ -254,7 +254,7 @@ fn render_candidate_batch(job: Job) {
                 request.spec.target,
                 &literal,
                 phase_stop,
-                visit,
+                |relative| visit(relative, None),
             );
         }
     };
@@ -273,7 +273,7 @@ pub(super) fn verify(
     options: ListingOptions,
     stop: &impl Fn() -> bool,
 ) -> Option<Entry> {
-    verify_with(root, relative, options, stop, |parent, name| {
+    verify_with(root, relative, options, stop, |parent, name, _| {
         open_tree_directory(parent)
             .ok()?
             .take_while(|_| !stop())
@@ -283,21 +283,26 @@ pub(super) fn verify(
     })
 }
 
-pub(super) fn verify_mft(
+pub(super) fn verify_mft_identified(
     root: &Path,
     relative: &Path,
     options: ListingOptions,
     stop: &impl Fn() -> bool,
+    identity: Option<(u64, u64)>,
 ) -> Option<Entry> {
     #[cfg(not(windows))]
-    return verify(root, relative, options, stop);
+    {
+        let _ = identity;
+        verify(root, relative, options, stop)
+    }
     #[cfg(windows)]
-    verify_with(root, relative, options, stop, |parent, name| {
-        super::local_directory::read_mft_candidate(parent)
-            .ok()?
-            .take_while(|_| !stop())
-            .filter_map(Result::ok)
-            .find(|item| item.name == name)
+    verify_with(root, relative, options, stop, |parent, name, terminal| {
+        super::local_directory::find_mft_candidate(
+            parent,
+            name,
+            identity.filter(|_| terminal),
+            stop,
+        )
     })
 }
 
@@ -306,7 +311,7 @@ fn verify_with(
     relative: &Path,
     options: ListingOptions,
     stop: &impl Fn() -> bool,
-    mut find: impl FnMut(&Path, &std::ffi::OsStr) -> Option<Entry>,
+    mut find: impl FnMut(&Path, &std::ffi::OsStr, bool) -> Option<Entry>,
 ) -> Option<Entry> {
     let mut parent = root.to_path_buf();
     let mut components = relative.components().peekable();
@@ -315,7 +320,8 @@ fn verify_with(
             return None;
         }
         let terminal = components.peek().is_none();
-        let entry = find(&parent, name).filter(|entry| visible_tree_entry(entry, options))?;
+        let entry =
+            find(&parent, name, terminal).filter(|entry| visible_tree_entry(entry, options))?;
         if terminal {
             return Some(entry);
         }
@@ -572,6 +578,53 @@ mod tests {
     }
 
     #[test]
+    fn mft_preview_requires_the_current_parent_and_hard_link_identity() {
+        use super::super::local_directory::{file_id, mft_scope_identity};
+
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let left = root.join("left");
+        let right = root.join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let source = left.join("source.txt");
+        let alias = right.join("alias.txt");
+        fs::write(&source, "original").unwrap();
+        fs::hard_link(&source, &alias).unwrap();
+        let source_id = file_id(&source).unwrap();
+        let left_id = mft_scope_identity(&left).unwrap().1;
+        let right_id = mft_scope_identity(&right).unwrap().1;
+        let check = |relative: &str, identity| {
+            verify_mft_identified(
+                root,
+                Path::new(relative),
+                ListingOptions::default(),
+                &|| false,
+                identity,
+            )
+        };
+
+        assert_eq!(
+            check(r"left\source.txt", Some((left_id, source_id)))
+                .unwrap()
+                .path,
+            source
+        );
+        assert_eq!(
+            check(r"right\alias.txt", Some((right_id, source_id)))
+                .unwrap()
+                .path,
+            alias
+        );
+        assert!(check(r"right\alias.txt", Some((left_id, source_id))).is_none());
+
+        fs::remove_file(&alias).unwrap();
+        fs::write(&alias, "replacement").unwrap();
+        assert!(check(r"right\alias.txt", Some((right_id, source_id))).is_none());
+        assert_eq!(check(r"right\alias.txt", None).unwrap().path, alias);
+    }
+
+    #[test]
     fn preview_refuses_to_follow_reparsed_candidate_ancestor() {
         let fixture = Fixture::new();
         let scope = fixture.0.join("scope");
@@ -589,7 +642,7 @@ mod tests {
             cached
         );
         assert_eq!(
-            verify_mft(&scope, relative, options, &|| false)
+            verify_mft_identified(&scope, relative, options, &|| false, None)
                 .unwrap()
                 .path,
             cached
@@ -609,7 +662,7 @@ mod tests {
         junction(&branch, &outside);
         assert_eq!(fs::read_to_string(&cached).unwrap(), "outside");
         assert!(verify(&scope, relative, options, &|| false).is_none());
-        assert!(verify_mft(&scope, relative, options, &|| false).is_none());
+        assert!(verify_mft_identified(&scope, relative, options, &|| false, None).is_none());
         assert!(super::super::local_directory::mft_scope_identity(&branch).is_none());
         assert!(super::super::local_directory::read_mft_candidate(&branch.join("nested")).is_err());
         assert!(

@@ -35,20 +35,20 @@ pub(super) fn read_identified(path: &Path) -> io::Result<LocalDirectory> {
     open(path, true)
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 pub(super) fn read_mft_candidate(path: &Path) -> io::Result<LocalDirectory> {
-    windows_directory::NativeDirectory::open_exact(path)
+    windows_directory::NativeDirectory::open_exact(path, false)
         .map(|directory| LocalDirectory(Directory::Native(directory)))
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
 pub(super) fn read_mft_candidate_identified(path: &Path) -> io::Result<LocalDirectory> {
-    windows_directory::NativeDirectory::open_exact_identified(path)
+    windows_directory::NativeDirectory::open_exact(path, true)
         .map(|directory| LocalDirectory(Directory::Native(directory)))
 }
 
 #[cfg(windows)]
-pub(super) use windows_directory::{file_id, link_parents, mft_scope_identity};
+pub(super) use windows_directory::{file_id, find_mft_candidate, link_parents, mft_scope_identity};
 
 #[cfg(not(windows))]
 pub(super) fn file_id(_: &Path) -> Option<u64> {
@@ -228,7 +228,7 @@ mod windows_directory {
     use std::{
         cell::RefCell,
         collections::HashSet,
-        ffi::OsString,
+        ffi::{OsStr, OsString},
         fs::{File, OpenOptions},
         io,
         mem::{align_of, offset_of, size_of, size_of_val},
@@ -273,6 +273,37 @@ mod windows_directory {
 
     pub(in crate::search) fn file_id(path: &Path) -> Option<u64> {
         file_identity(&open_without_follow(path)?).map(|(_, id)| id)
+    }
+
+    pub(in crate::search) fn find_mft_candidate(
+        parent: &Path,
+        name: &OsStr,
+        identity: Option<(u64, u64)>,
+        stop: &impl Fn() -> bool,
+    ) -> Option<Entry> {
+        let mut directory = NativeDirectory::open_exact(parent, identity.is_some()).ok()?;
+        // Both identities come from the same no-follow parent listing. Opening
+        // the leaf separately could require rights that enumeration does not.
+        if let Some((parent_ref, _)) = identity
+            && directory.directory_identity().map(|(_, id)| id) != Some(parent_ref)
+        {
+            return None;
+        }
+        let wide_name: Vec<_> = name.encode_wide().collect();
+        while !stop() {
+            let entry = directory.map_next(|row, root| {
+                let name_matches = match &row.name {
+                    DirectoryName::Wide(units) => *units == wide_name.as_slice(),
+                    DirectoryName::Os(value) => *value == name,
+                };
+                (name_matches && identity.is_none_or(|(_, id)| row.file_id == Some(id)))
+                    .then(|| into_identified_entry(row, root).0)
+            })?;
+            if let Ok(Some(entry)) = entry {
+                return Some(entry);
+            }
+        }
+        None
     }
 
     fn open_without_follow(path: &Path) -> Option<File> {
@@ -598,16 +629,10 @@ mod windows_directory {
             Self::open_path(path, with_ids, false)
         }
 
-        pub(super) fn open_exact(path: &Path) -> io::Result<Self> {
-            Self::open_path(path, false, true)
+        pub(super) fn open_exact(path: &Path, with_ids: bool) -> io::Result<Self> {
+            Self::open_path(path, with_ids, true)
         }
 
-        #[cfg(feature = "search-perf")]
-        pub(super) fn open_exact_identified(path: &Path) -> io::Result<Self> {
-            Self::open_path(path, true, true)
-        }
-
-        #[cfg(feature = "search-perf")]
         pub(super) fn directory_identity(&self) -> Option<(u64, u64)> {
             self.file.as_ref().and_then(file_identity)
         }

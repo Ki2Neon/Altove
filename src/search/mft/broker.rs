@@ -343,12 +343,16 @@ fn serve_query(
         request.literal,
         request.ignore_case,
         stop,
-        |relative| {
+        |relative, identity| {
             let matches = match Impersonation::new(token) {
-                Ok(_as_gui) => {
-                    preview_index::verify_mft(&request.root, &relative, request.options, &stop)
-                        .is_some()
-                }
+                Ok(_as_gui) => preview_index::verify_mft_identified(
+                    &request.root,
+                    &relative,
+                    request.options,
+                    &stop,
+                    identity,
+                )
+                .is_some(),
                 Err(error) => {
                     failure = Some(error);
                     return false;

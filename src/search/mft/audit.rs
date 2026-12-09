@@ -38,7 +38,7 @@ pub(in crate::search) fn run_worker(
             "absolute_root_and_one_term_required",
         ),
         Some(_) if !is_elevated() => rejection(2, "not_elevated", "administrator_required"),
-        Some((root, term)) => audit(&root, &term),
+        Some((root, term, resident)) => audit(&root, &term, resident),
     };
     let written = {
         let mut output = io::stdout().lock();
@@ -52,21 +52,26 @@ pub(in crate::search) fn run_worker(
     true
 }
 
-fn parse_args(arguments: &mut impl Iterator<Item = OsString>) -> Option<(PathBuf, String)> {
+fn parse_args(arguments: &mut impl Iterator<Item = OsString>) -> Option<(PathBuf, String, bool)> {
     let root = PathBuf::from(arguments.next()?);
     let term = arguments.next()?.into_string().ok()?;
+    let resident = match arguments.next() {
+        None => false,
+        Some(flag) if flag == "--resident" => true,
+        Some(_) => return None,
+    };
     if !root.is_absolute() || arguments.next().is_some() {
         return None;
     }
     let term = term.trim();
-    (term.split_whitespace().count() == 1).then(|| (root, term.to_owned()))
+    (term.split_whitespace().count() == 1).then(|| (root, term.to_owned(), resident))
 }
 
 fn rejection(code: i32, status: &str, reason: &str) -> (i32, Value) {
     (code, json!({ "status": status, "reason": reason }))
 }
 
-fn audit(root: &Path, term: &str) -> (i32, Value) {
+fn audit(root: &Path, term: &str, resident: bool) -> (i32, Value) {
     let Ok(token) = broker::audit_token() else {
         return rejection(1, "inconclusive", "normal_token_unavailable");
     };
@@ -96,8 +101,9 @@ fn audit(root: &Path, term: &str) -> (i32, Value) {
     let mut attribute_disagreements = 0;
     let inventory: Result<AuditInventory, _> = audit_names(
         root,
+        &needle,
+        resident.then(|| crate::search::index_memory_limits().candidate_build),
         || false,
-        |name| needle.matches(name),
         |name| {
             match broker::with_audit_token(&token, || {
                 verify_name(root, scope_before.0, options, &name)
@@ -124,8 +130,16 @@ fn audit(root: &Path, term: &str) -> (i32, Value) {
         },
     );
     let mft_all_ms = elapsed_ms(started);
-    let Ok(inventory) = inventory else {
-        return rejection(1, "inconclusive", "layout_unavailable");
+    let inventory = match inventory {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            return (
+                1,
+                json!({
+                    "status": "inconclusive", "reason": "layout_unavailable", "detail": error,
+                }),
+            );
+        }
     };
     let scope_after_mft =
         broker::with_audit_token(&token, || local_directory::mft_scope_identity(root))
@@ -197,6 +211,7 @@ fn audit(root: &Path, term: &str) -> (i32, Value) {
             "reason": reason,
             "eof": inventory.complete,
             "layout_rows": inventory.visited,
+            "resident": inventory.resident,
             "raw_matches": inventory.matched,
             "unresolved": unresolved,
             "layout_unresolved": inventory.unresolved,
@@ -403,13 +418,18 @@ mod tests {
         let parse = |args: &[&str]| parse_args(&mut args.iter().copied().map(OsString::from));
         assert_eq!(
             parse(&[r"C:\", "　報告  "]),
-            Some((PathBuf::from(r"C:\"), "報告".into()))
+            Some((PathBuf::from(r"C:\"), "報告".into(), false))
+        );
+        assert_eq!(
+            parse(&[r"C:\", "報告", "--resident"]),
+            Some((PathBuf::from(r"C:\"), "報告".into(), true))
         );
         for args in [
             &["relative", "name"][..],
             &[r"C:\", "two terms"],
             &[r"C:\", ""],
             &[r"C:\", "name", "extra"],
+            &[r"C:\", "name", "--resident", "extra"],
         ] {
             assert!(parse(args).is_none());
         }
