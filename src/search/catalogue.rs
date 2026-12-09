@@ -301,6 +301,7 @@ struct Catalogue {
     scopes: Mutex<HashMap<Key, Arc<Scope>>>,
     jobs: flume::Sender<BuildJob>,
     writes: flume::Sender<Persist>,
+    hints: flume::Sender<Persist>,
     pending_prewarm: Mutex<Option<Key>>,
     listeners: Mutex<Vec<Listener>>,
     wake_listeners: flume::Sender<()>,
@@ -333,10 +334,17 @@ enum Persist {
         revision: u64,
         _pending: PendingSave,
     },
+    MftHint {
+        key: Key,
+        path: PathBuf,
+        revision: u64,
+        _pending: PendingSave,
+    },
     Flush(flume::Sender<()>),
 }
 
 static PENDING_SAVES: AtomicUsize = AtomicUsize::new(0);
+const MAX_PENDING_MFT_HINTS: usize = 8;
 
 struct PendingSave;
 
@@ -443,12 +451,13 @@ fn catalogue() -> &'static Catalogue {
     CATALOGUE.get_or_init(|| {
         let (jobs, receiver) = flume::bounded(MAX_SCOPES);
         let (writes, pending_writes) = flume::bounded(1);
+        let (hints, pending_hints) = flume::bounded(MAX_PENDING_MFT_HINTS);
         let writes_from_scan = writes.clone();
         let _ = thread::Builder::new()
             .name("altove-name-index-disk".into())
             .spawn(move || {
                 super::lower_index_priority();
-                persist_scopes(pending_writes);
+                persist_scopes(pending_writes, pending_hints);
             });
         let _ = thread::Builder::new()
             .name("altove-name-index".into())
@@ -464,6 +473,7 @@ fn catalogue() -> &'static Catalogue {
             scopes: Mutex::new(HashMap::new()),
             jobs,
             writes,
+            hints,
             pending_prewarm: Mutex::new(None),
             listeners: Mutex::new(Vec::new()),
             wake_listeners,
@@ -925,12 +935,42 @@ fn build_scopes(receiver: flume::Receiver<BuildJob>, writes: flume::Sender<Persi
     }
 }
 
-fn persist_scopes(receiver: flume::Receiver<Persist>) {
-    while let Ok(write) = receiver.recv() {
-        if let Err(error) = persist(write) {
-            eprintln!("Altove name index: {error}");
+fn persist_scopes(receiver: flume::Receiver<Persist>, hints: flume::Receiver<Persist>) {
+    loop {
+        let next = receiver.try_recv().ok().or_else(|| {
+            flume::Selector::new()
+                .recv(&receiver, Result::ok)
+                .recv(&hints, Result::ok)
+                .wait()
+        });
+        let Some(write) = next else { break };
+        if let Persist::Flush(done) = write {
+            for hint in hints.try_iter().take(MAX_PENDING_MFT_HINTS) {
+                persist_and_report(hint);
+            }
+            let _ = done.try_send(());
+        } else {
+            persist_and_report(write);
         }
     }
+}
+
+fn persist_and_report(write: Persist) {
+    if let Err(error) = persist(write) {
+        eprintln!("Altove name index: {error}");
+    }
+}
+
+pub(super) fn save_mft_hint(root: &Path, options: ListingOptions, path: PathBuf, revision: u64) {
+    if !super::disk_index::enabled() || super::disk_index::revision() != revision {
+        return;
+    }
+    let _ = catalogue().hints.try_send(Persist::MftHint {
+        key: Key::new(root.to_owned(), options),
+        path,
+        revision,
+        _pending: PendingSave::new(),
+    });
 }
 
 fn persist(write: Persist) -> Result<(), String> {
@@ -1001,6 +1041,12 @@ fn persist(write: Persist) -> Result<(), String> {
                 }
             }
         }
+        Persist::MftHint {
+            key,
+            path,
+            revision,
+            _pending,
+        } => super::disk_index::save_mft_hint(&key.root, key.options(), revision, &path)?,
     }
     Ok(())
 }
@@ -3065,12 +3111,24 @@ fn scan_with_coverage(
     };
     let enumeration = catalogue_timing();
     let ranged = super::parallel_catalogue_enabled();
+    #[cfg(all(windows, feature = "search-perf"))]
+    let cpu_before = enumeration.and_then(|_| super::process_cpu_sample());
     let folders = open_directories(
         key.root.as_path().into(),
         directory_pool(),
         ranged,
         &open_dir,
     )?;
+    #[cfg(all(windows, feature = "search-perf"))]
+    if let Some((user_before, kernel_before)) = cpu_before
+        && let Some((user_after, kernel_after)) = super::process_cpu_sample()
+    {
+        eprintln!(
+            "altove_perf search_catalogue_cpu {:.3} {:.3}",
+            user_after.saturating_sub(user_before) as f64 / 10_000.0,
+            kernel_after.saturating_sub(kernel_before) as f64 / 10_000.0,
+        );
+    }
     let folder_count = folders.iter().map(Vec::len).sum::<usize>();
     if let Some(started) = enumeration {
         let active = folders.iter().filter(|worker| !worker.is_empty()).count();

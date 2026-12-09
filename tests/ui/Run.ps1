@@ -9,7 +9,7 @@ param(
         'MarqueeSelection', 'OutboundFileDrag', 'DescendantAddress', 'PaneToolbar', 'IconLabels',
         'BlankClick', 'SettingsFolderPicker', 'KeyboardShortcuts', 'ActionHighlight', 'NestedSearch',
         'SearchHistory', 'SearchOptions', 'DetailsColumns', 'DetailsGrid', 'ExplorerMigration', 'ToolbarDropdown',
-        'AddressClickMode', 'LoadingProgress', 'AppIcon', 'SearchTargets', 'SearchIndexMemory',
+        'AddressClickMode', 'LoadingProgress', 'AppIcon', 'SearchTargets', 'SearchIndexMemory', 'SearchBackend',
         'CDriveSearchRender', IgnoreCase = $false)]
     [string[]]$Scenario,
 
@@ -83,6 +83,7 @@ if ($List) {
     'AppIcon            Altove 本体の二色アイコン、設定の反映と保存を検証'
     'SearchTargets      名前・パス・本文切替、文書と孫階層の自動更新を検証'
     'SearchIndexMemory  検索索引のメモリ上限を設定検索から変更し、再起動後の保持を検証'
+    'SearchBackend      MFT の権限確認を拒否した場合の自動切替、保存、標準権限時の検索を検証'
     'CDriveSearchRender C:\ の検索で文字入力から確定結果の描画までを計測'
     return
 }
@@ -127,7 +128,8 @@ if ($Binary) {
         throw "Altove の exe が見つからない: $exe"
     }
 } else {
-    $visualFixtures = ($Scenario -contains 'NativeMenu') -or ($Scenario -contains 'ExplorerMigration') -or ($Scenario -contains 'LoadingProgress')
+    $visualFixtures = ($Scenario -contains 'NativeMenu') -or ($Scenario -contains 'ExplorerMigration') -or
+        ($Scenario -contains 'LoadingProgress') -or ($Scenario -contains 'SearchBackend')
     $targetName = if ($visualFixtures) { 'ui-test-build-native' } else { 'ui-test-build' }
     $buildDirectory = Join-Path $repo "target/$targetName"
     $buildLog = Join-Path $runDirectory 'build.log'

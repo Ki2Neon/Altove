@@ -14,11 +14,13 @@ use crate::{
         Preferences, Startup, ViewPrefs,
         context_layouts::{MenuKey, MenuProfile, MenuSurface},
     },
-    search::{DEFAULT_DISK_INDEX_GIB, INDEX_MEMORY_PRESETS_MIB, MAX_DISK_INDEX_GIB},
+    search::{
+        self, DEFAULT_DISK_INDEX_GIB, INDEX_MEMORY_PRESETS_MIB, MAX_DISK_INDEX_GIB, SearchBackend,
+    },
     shortcuts::{Command, KeyboardShortcuts, SHORTCUTS, Scope, display_key, shortcut},
     theme::{self, ColorTheme, Role, Theme, ThemeChoice, ThemeKind, color, scrim},
     ui::{
-        action_style, bind_shortcuts,
+        MftSetting, action_style, bind_shortcuts,
         icons::{Icon, action_icon, icon},
         layout::{LabelTooltip, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, installed_font_families},
         marquee::blank_click,
@@ -352,8 +354,64 @@ fn index_memory_label(mib: u32) -> String {
 
 const DISK_INDEX_TITLE: &str = "名前・パス索引の保存上限";
 const RESIDENT_SEARCH_WATCH_TITLE: &str = "Altove終了後も検索索引を監視";
+const SEARCH_BACKEND_TITLE: &str = "名前のネスト検索方式";
+const SEARCH_BACKEND_CHOICES: [(SearchBackend, &str); 2] = [
+    (SearchBackend::Directory, "フォルダー列挙"),
+    (SearchBackend::Mft, "MFT（NTFS）"),
+];
 const DISK_INDEX_PRESETS_GIB: [u32; 7] =
     [0, 1, 2, DEFAULT_DISK_INDEX_GIB, 8, 16, MAX_DISK_INDEX_GIB];
+
+fn search_backend_setting(current: SearchBackend, cx: &Context<Explorer>) -> AnyElement {
+    use crate::ui::views::{ButtonState, button_frame};
+
+    let status = *cx.global::<MftSetting>();
+    let requesting = status == MftSetting::Requesting;
+    let options = choices(SEARCH_BACKEND_CHOICES.into_iter().enumerate().map(
+        |(index, (backend, label))| {
+            button_frame(
+                ("search-backend", index),
+                if requesting && backend != current {
+                    ButtonState::Disabled
+                } else {
+                    ButtonState::toggle(current == backend)
+                },
+                false,
+            )
+            .child(label)
+            .when(!requesting, |button| {
+                button
+                    .tab_index(0)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_search_backend(backend, window, cx);
+                    }))
+            })
+            .into_any_element()
+        },
+    ));
+    let availability = match status {
+        MftSetting::Requesting => "Windows の管理者権限の確認を待っています。",
+        MftSetting::Denied => "管理者権限を確認できなかったため、フォルダー列挙を使用します。",
+        MftSetting::Unavailable => "MFT を利用できないため、フォルダー列挙に切り替えました。",
+        MftSetting::Idle if search::mft_access_available() => "MFT を利用できます。",
+        MftSetting::Idle => {
+            "MFT を選ぶと、同じ Windows アカウントの管理者権限で読み取り専用の補助プロセスを起動します。"
+        }
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(setting_row(SEARCH_BACKEND_TITLE, options))
+        .child(
+            div()
+                .text_color(color(Role::Muted))
+                .text_xs()
+                .child("対応するローカルの NTFS ドライブで名前の候補を先読みします。全件の確定にはフォルダー列挙か保存索引を使います。"),
+        )
+        .child(div().text_color(color(Role::Muted)).text_xs().child(availability))
+        .into_any_element()
+}
 
 fn disk_index_label(gib: u32) -> String {
     if gib == 0 {
@@ -1006,6 +1064,14 @@ impl Explorer {
                     "検索キャッシュ ディスク 容量 永続化 filename path disk storage cache gib",
                 ]) {
                     rows.push(disk_index_budget(prefs.search_index_disk_gib, cx));
+                }
+                if includes(&[
+                    SEARCH_BACKEND_TITLE,
+                    SEARCH_BACKEND_CHOICES[0].1,
+                    SEARCH_BACKEND_CHOICES[1].1,
+                    "検索エンジン 管理者 backend enumeration admin",
+                ]) {
+                    rows.push(search_backend_setting(prefs.search_backend, cx));
                 }
                 if includes(&[
                     RESIDENT_SEARCH_WATCH_TITLE,

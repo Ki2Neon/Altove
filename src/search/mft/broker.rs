@@ -1,0 +1,644 @@
+//! One elevated preview worker for an authenticated Altove window process.
+//! The file system is always checked using that process's regular token before
+//! a candidate path leaves the worker.
+
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    iter::Peekable,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::{FromRawHandle, OwnedHandle},
+    },
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use windows::{
+    Win32::{
+        Foundation::{ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, HWND, LocalFree, WAIT_TIMEOUT},
+        Security::{
+            Authorization::ConvertSidToStringSidW, DuplicateTokenEx, GetTokenInformation,
+            ImpersonateLoggedOnUser, RevertToSelf, SecurityImpersonation, TOKEN_ACCESS_MASK,
+            TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER, TokenImpersonation,
+            TokenSessionId, TokenUser,
+        },
+        Storage::FileSystem::ReadFile,
+        System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateGuid, CoInitializeEx,
+                CoUninitialize,
+            },
+            Pipes::{ConnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
+            Threading::{
+                GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+                WaitForSingleObject,
+            },
+        },
+        UI::{
+            Shell::{
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                ShellExecuteExW,
+            },
+            WindowsAndMessaging::SW_HIDE,
+        },
+    },
+    core::{PCWSTR, PWSTR},
+};
+
+use crate::{browser::ListingOptions, search::preview_index, startup};
+
+use super::native;
+
+const WORKER: &str = "--search-mft-worker";
+const READY: &[u8; 4] = b"MFR1";
+const QUERY: &[u8; 4] = b"MFQ1";
+const END: u8 = 0;
+const PATH: u8 = 1;
+const MAX_PATH_UNITS: usize = 32_767;
+const MAX_LITERAL_BYTES: usize = 1_024;
+const REQUEST_HEADER: usize = 9;
+const MAX_REQUEST_BYTES: usize = REQUEST_HEADER + MAX_PATH_UNITS * 2 + MAX_LITERAL_BYTES;
+const MAX_REPLY_BYTES: usize = 1 + MAX_PATH_UNITS * 2;
+const READY_TIMEOUT_MS: u32 = 5_000;
+const REQUEST_TIME: Duration = Duration::from_millis(1_700);
+
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+static CONNECTING: AtomicBool = AtomicBool::new(false);
+static SESSION: Mutex<Option<Arc<Session>>> = Mutex::new(None);
+
+struct Session {
+    pipe: OwnedHandle,
+    child: OwnedHandle,
+    epoch: u64,
+    exchange: Mutex<()>,
+}
+
+impl Session {
+    fn active(&self) -> bool {
+        self.epoch == EPOCH.load(Ordering::Acquire)
+            && unsafe { WaitForSingleObject(startup::raw(&self.child), 0) } == WAIT_TIMEOUT
+    }
+
+    fn query(
+        &self,
+        request: &[u8],
+        stop: impl Fn() -> bool,
+        mut visit: impl FnMut(PathBuf) -> bool,
+    ) -> io::Result<()> {
+        let Ok(_exchange) = self.exchange.try_lock() else {
+            return Ok(());
+        };
+        if stop() || !self.active() {
+            return Ok(());
+        }
+        let pipe = startup::raw(&self.pipe);
+        startup::write(pipe, request)?;
+        let mut reply = vec![0; MAX_REPLY_BYTES];
+        let mut more = true;
+        loop {
+            let size = startup::read(pipe, &mut reply)?;
+            match reply.get(..size) {
+                Some([END]) => return Ok(()),
+                Some([PATH, path @ ..]) if more => {
+                    let path = decode_path(path).filter(|path| valid_relative(path));
+                    let Some(path) = path else {
+                        return Err(protocol_error());
+                    };
+                    more = !stop() && self.active() && visit(path);
+                    startup::write(pipe, &[u8::from(more)])?;
+                }
+                _ => return Err(protocol_error()),
+            }
+        }
+    }
+}
+
+pub(in crate::search) fn request_access(owner: isize) -> bool {
+    let epoch = EPOCH.load(Ordering::Acquire);
+    if available() {
+        return true;
+    }
+    if CONNECTING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let result = std::thread::Builder::new()
+        .name("altove-mft-elevation".into())
+        .spawn(move || connect(owner, epoch))
+        .ok()
+        .and_then(|thread| thread.join().ok())
+        .and_then(Result::ok)
+        .is_some_and(|session| {
+            let mut current = SESSION.lock().unwrap_or_else(|error| error.into_inner());
+            if session.active() {
+                *current = Some(Arc::new(session));
+                true
+            } else {
+                false
+            }
+        });
+    CONNECTING.store(false, Ordering::Release);
+    result
+}
+
+fn current_session() -> Option<Arc<Session>> {
+    let mut session = SESSION.lock().unwrap_or_else(|error| error.into_inner());
+    if session.as_ref().is_some_and(|session| !session.active()) {
+        *session = None;
+    }
+    session.clone()
+}
+
+pub(in crate::search) fn available() -> bool {
+    native::is_elevated() || current_session().is_some()
+}
+
+pub(in crate::search) fn release_access() {
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+    let retired = SESSION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    drop(retired);
+}
+
+pub(super) fn candidates(
+    root: &Path,
+    options: ListingOptions,
+    literal: &str,
+    ignore_case: bool,
+    stop: impl Fn() -> bool,
+    visit: impl FnMut(PathBuf) -> bool,
+) -> bool {
+    let Some(session) = current_session() else {
+        return false;
+    };
+    let Some(request) = encode_request(root, literal, ignore_case, options) else {
+        return true;
+    };
+    if session.query(&request, stop, visit).is_ok() && session.active() {
+        return true;
+    }
+    let mut current = SESSION.lock().unwrap_or_else(|error| error.into_inner());
+    if current
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &session))
+    {
+        *current = None;
+    }
+    false
+}
+
+fn connect(owner: isize, epoch: u64) -> io::Result<Session> {
+    let gui = unsafe { GetCurrentProcess() };
+    let identity = Identity::of(&open_token(gui, TOKEN_QUERY)?)?;
+    let nonce = format!("{:032x}", unsafe { CoCreateGuid()? }.to_u128());
+    let pipe = startup::create_server(&wide(pipe_name(&nonce)), &identity.sid)?;
+
+    // ShellExecuteEx may use shell COM extensions. This is a dedicated
+    // background thread and never a search request or preference-load path.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.ok()?;
+    let _com = Apartment;
+    let file = wide(std::env::current_exe()?);
+    let verb = wide("runas");
+    let args = wide(format!("{WORKER} {} {nonce}", std::process::id()));
+    let mut execute = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: HWND(owner as *mut _),
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    if epoch != EPOCH.load(Ordering::Acquire) {
+        return Err(permission_error());
+    }
+    unsafe { ShellExecuteExW(&mut execute)? };
+    if execute.hProcess.is_invalid() {
+        return Err(protocol_error());
+    }
+    let child = unsafe { OwnedHandle::from_raw_handle(execute.hProcess.0) };
+    if epoch != EPOCH.load(Ordering::Acquire) {
+        return Err(permission_error());
+    }
+    let connection = startup::overlapped(
+        startup::raw(&pipe),
+        Some(READY_TIMEOUT_MS),
+        |state| unsafe { ConnectNamedPipe(startup::raw(&pipe), Some(state)) },
+    );
+    if let Err(error) = connection
+        && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
+    {
+        return Err(error.into());
+    }
+    let mut client = 0;
+    unsafe { GetNamedPipeClientProcessId(startup::raw(&pipe), &mut client)? };
+    let mut greeting = [0; READY.len()];
+    if client == 0
+        || client != unsafe { GetProcessId(startup::raw(&child)) }
+        || startup::read(startup::raw(&pipe), &mut greeting)? != READY.len()
+        || &greeting != READY
+    {
+        return Err(permission_error());
+    }
+    Ok(Session {
+        pipe,
+        child,
+        epoch,
+        exchange: Mutex::new(()),
+    })
+}
+
+struct Apartment;
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+pub(in crate::search) fn run_worker(
+    arguments: &mut Peekable<impl Iterator<Item = OsString>>,
+) -> bool {
+    if !arguments.peek().is_some_and(|argument| argument == WORKER) {
+        return false;
+    }
+    arguments.next();
+    let parent = arguments
+        .next()
+        .and_then(|arg| arg.to_str()?.parse::<u32>().ok());
+    let nonce = arguments.next().and_then(|arg| arg.into_string().ok());
+    if let (Some(parent), Some(nonce)) = (parent, nonce)
+        && parent != 0
+        && nonce.len() == 32
+        && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && arguments.next().is_none()
+        && native::is_elevated()
+    {
+        let _ = serve(parent, &nonce);
+    }
+    true
+}
+
+fn serve(parent: u32, nonce: &str) -> io::Result<()> {
+    let pipe = startup::open_client(&wide(pipe_name(nonce)))?;
+    let pipe_handle = startup::raw(&pipe);
+    let mut server = 0;
+    unsafe { GetNamedPipeServerProcessId(pipe_handle, &mut server)? };
+    if server != parent {
+        return Err(permission_error());
+    }
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            parent,
+        )?
+    };
+    let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+    let gui = startup::raw(&process);
+    let gui_token = open_token(gui, TOKEN_DUPLICATE | TOKEN_QUERY)?;
+    let own_token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    if Identity::of(&gui_token)? != Identity::of(&own_token)?
+        || process_image(gui)?.canonicalize()? != std::env::current_exe()?.canonicalize()?
+        || unsafe { WaitForSingleObject(gui, 0) } != WAIT_TIMEOUT
+    {
+        return Err(permission_error());
+    }
+    let gui_token = impersonation_token(&gui_token)?;
+    startup::write(pipe_handle, READY)?;
+
+    let mut buffer = vec![0; MAX_REQUEST_BYTES];
+    loop {
+        // Idle workers are owned by the open connection. Closing the GUI
+        // end, including on a process crash, releases this request wait.
+        let length = startup::overlapped(pipe_handle, None, |state| unsafe {
+            ReadFile(pipe_handle, Some(&mut buffer), None, Some(state))
+        })?;
+        let request = decode_request(&buffer[..length]).ok_or_else(protocol_error)?;
+        serve_query(pipe_handle, gui, &gui_token, request)?;
+    }
+}
+
+fn serve_query(
+    pipe: HANDLE,
+    gui: HANDLE,
+    token: &OwnedHandle,
+    request: Request<'_>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + REQUEST_TIME;
+    let stop =
+        || Instant::now() >= deadline || unsafe { WaitForSingleObject(gui, 0) } != WAIT_TIMEOUT;
+    let mut failure = None;
+    native::candidates(
+        &request.root,
+        request.literal,
+        request.ignore_case,
+        stop,
+        |relative| {
+            let matches = match Impersonation::new(token) {
+                Ok(_as_gui) => {
+                    preview_index::verify_mft(&request.root, &relative, request.options, &stop)
+                        .is_some()
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    return false;
+                }
+            };
+            if !matches {
+                return !stop();
+            }
+            match send_path(pipe, &relative) {
+                Ok(more) => more && !stop(),
+                Err(error) => {
+                    failure = Some(error);
+                    false
+                }
+            }
+        },
+    );
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    startup::write(pipe, &[END])
+}
+
+fn send_path(pipe: HANDLE, relative: &Path) -> io::Result<bool> {
+    let mut result = Vec::with_capacity(1 + relative.as_os_str().len() * 2);
+    result.push(PATH);
+    result.extend(
+        relative
+            .as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes),
+    );
+    if result.len() > MAX_REPLY_BYTES {
+        return Ok(true);
+    }
+    startup::write(pipe, &result)?;
+    let mut answer = [0; 1];
+    if startup::read(pipe, &mut answer)? != 1 || answer[0] > 1 {
+        return Err(protocol_error());
+    }
+    Ok(answer[0] == 1)
+}
+
+fn open_token(process: HANDLE, rights: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, rights, &mut token)? };
+    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
+}
+
+fn impersonation_token(parent: &OwnedHandle) -> io::Result<OwnedHandle> {
+    let mut token = HANDLE::default();
+    unsafe {
+        DuplicateTokenEx(
+            startup::raw(parent),
+            TOKEN_QUERY | TOKEN_IMPERSONATE,
+            None,
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut token,
+        )?;
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
+}
+
+struct Impersonation;
+
+impl Impersonation {
+    fn new(token: &OwnedHandle) -> io::Result<Self> {
+        unsafe { ImpersonateLoggedOnUser(startup::raw(token))? };
+        Ok(Self)
+    }
+}
+
+impl Drop for Impersonation {
+    fn drop(&mut self) {
+        if unsafe { RevertToSelf() }.is_err() {
+            // Never make another privileged request with an unknown token.
+            std::process::abort();
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Identity {
+    sid: String,
+    session: u32,
+}
+
+impl Identity {
+    fn of(token: &OwnedHandle) -> io::Result<Self> {
+        let token = startup::raw(token);
+        let mut size = 0;
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut size) };
+        if !(size_of::<TOKEN_USER>()..=65_536).contains(&(size as usize)) {
+            return Err(permission_error());
+        }
+        let mut buffer = vec![0_usize; (size as usize).div_ceil(size_of::<usize>())];
+        let mut session = 0_u32;
+        let mut sid = PWSTR::null();
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buffer.as_mut_ptr().cast()),
+                size,
+                &mut size,
+            )?;
+            GetTokenInformation(
+                token,
+                TokenSessionId,
+                Some((&raw mut session).cast()),
+                size_of::<u32>() as u32,
+                &mut size,
+            )?;
+            let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+            ConvertSidToStringSidW(user.User.Sid, &mut sid)?;
+            let text = sid.to_string().map_err(io::Error::other);
+            let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
+            Ok(Self {
+                sid: text?,
+                session,
+            })
+        }
+    }
+}
+
+fn process_image(process: HANDLE) -> io::Result<PathBuf> {
+    let mut wide = vec![0_u16; MAX_PATH_UNITS + 1];
+    let mut length = wide.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(wide.as_mut_ptr()),
+            &mut length,
+        )?;
+    }
+    Ok(PathBuf::from(OsString::from_wide(&wide[..length as usize])))
+}
+
+fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+fn pipe_name(nonce: &str) -> String {
+    format!(r"\\.\pipe\Altove-Mft-{nonce}")
+}
+
+fn protocol_error() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid MFT preview message")
+}
+
+fn permission_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "unrecognized MFT preview peer",
+    )
+}
+
+struct Request<'a> {
+    root: PathBuf,
+    literal: &'a str,
+    ignore_case: bool,
+    options: ListingOptions,
+}
+
+fn encode_request(
+    root: &Path,
+    literal: &str,
+    ignore_case: bool,
+    options: ListingOptions,
+) -> Option<Vec<u8>> {
+    let units = root.as_os_str().encode_wide();
+    let count = units.clone().count();
+    if !root.is_absolute()
+        || count > MAX_PATH_UNITS
+        || !(1..=MAX_LITERAL_BYTES).contains(&literal.len())
+        || units.clone().any(|unit| unit == 0)
+    {
+        return None;
+    }
+    let flags = u8::from(ignore_case)
+        | (u8::from(options.show_hidden) << 1)
+        | (u8::from(options.show_system) << 2);
+    let mut request = Vec::with_capacity(REQUEST_HEADER + count * 2 + literal.len());
+    request.extend_from_slice(QUERY);
+    request.push(flags);
+    request.extend_from_slice(&(count as u16).to_le_bytes());
+    request.extend_from_slice(&(literal.len() as u16).to_le_bytes());
+    request.extend(units.flat_map(u16::to_le_bytes));
+    request.extend_from_slice(literal.as_bytes());
+    Some(request)
+}
+
+fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
+    let payload = bytes.strip_prefix(QUERY)?;
+    let ([flags, low, high, literal_low, literal_high], payload) =
+        payload.split_first_chunk::<5>()?;
+    let count = usize::from(u16::from_le_bytes([*low, *high]));
+    let literal_bytes = usize::from(u16::from_le_bytes([*literal_low, *literal_high]));
+    if *flags > 7 || count > MAX_PATH_UNITS || !(1..=MAX_LITERAL_BYTES).contains(&literal_bytes) {
+        return None;
+    }
+    let (path, literal) = payload.split_at_checked(count * 2)?;
+    if literal.len() != literal_bytes {
+        return None;
+    }
+    let root = decode_path(path)?;
+    if !root.is_absolute() {
+        return None;
+    }
+    Some(Request {
+        root,
+        literal: std::str::from_utf8(literal).ok()?,
+        ignore_case: *flags & 1 != 0,
+        options: ListingOptions {
+            show_hidden: *flags & 2 != 0,
+            show_system: *flags & 4 != 0,
+            ..ListingOptions::default()
+        },
+    })
+}
+
+fn decode_path(bytes: &[u8]) -> Option<PathBuf> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) || bytes.len() > MAX_PATH_UNITS * 2 {
+        return None;
+    }
+    let units: Vec<_> = bytes
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+        .collect();
+    (!units.contains(&0)).then(|| PathBuf::from(OsString::from_wide(&units)))
+}
+
+fn valid_relative(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    !bytes.is_empty()
+        && bytes.split(|&byte| byte == b'\\').all(|part| {
+            !matches!(part, b"" | b"." | b"..")
+                && part.iter().all(|&byte| !matches!(byte, 0 | b'/' | b':'))
+        })
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mft_broker_request_rejects_truncated_and_oversized_frames() {
+        let options = ListingOptions {
+            show_system: true,
+            ..ListingOptions::default()
+        };
+        let request = encode_request(Path::new(r"C:\資料"), "検索", true, options).unwrap();
+        let decoded = decode_request(&request).unwrap();
+        assert_eq!(decoded.root, Path::new(r"C:\資料"));
+        assert_eq!(decoded.literal, "検索");
+        assert!(decoded.ignore_case && decoded.options.show_system && !decoded.options.show_hidden);
+        assert!(decode_request(&request[..request.len() - 1]).is_none());
+        assert!(
+            encode_request(
+                Path::new(r"C:\"),
+                &"a".repeat(MAX_LITERAL_BYTES + 1),
+                false,
+                options
+            )
+            .is_none()
+        );
+        let mut request = request;
+        request[QUERY.len()] = 8;
+        assert!(decode_request(&request).is_none());
+    }
+
+    #[test]
+    fn mft_broker_reply_requires_a_relative_path_without_streams() {
+        for denied in [
+            r"..\file.txt",
+            r"\file.txt",
+            r"C:\file.txt",
+            r"a\.\file.txt",
+            r"a\\file.txt",
+            "file.txt:secret",
+            "a/b",
+        ] {
+            assert!(!valid_relative(Path::new(denied)));
+        }
+        assert!(valid_relative(Path::new(r"資料\月.txt")));
+        assert!(decode_path(&[0, 0]).is_none());
+        assert!(decode_path(&[1]).is_none());
+    }
+}

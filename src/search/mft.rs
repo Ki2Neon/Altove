@@ -1,0 +1,577 @@
+//! NTFS volume enumeration supplies preview candidates only. The caller checks
+//! each returned path against the current tree before displaying it.
+
+use std::{
+    ffi::OsString,
+    iter::Peekable,
+    path::{Path, PathBuf},
+};
+
+use crate::browser::ListingOptions;
+
+#[cfg(windows)]
+mod broker;
+
+#[cfg(windows)]
+pub(super) use broker::{available, release_access, request_access};
+
+#[cfg(not(windows))]
+pub(super) fn request_access(_: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub(super) fn available() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub(super) fn release_access() {}
+
+pub(crate) fn run_worker(arguments: &mut Peekable<impl Iterator<Item = OsString>>) -> bool {
+    #[cfg(windows)]
+    {
+        broker::run_worker(arguments)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = arguments;
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn is_elevated() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub(super) fn candidates(
+    _: &Path,
+    _: ListingOptions,
+    _: &str,
+    _: bool,
+    _: impl Fn() -> bool,
+    _: impl FnMut(PathBuf) -> bool,
+) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub(super) use native::is_elevated;
+
+#[cfg(windows)]
+pub(super) fn candidates(
+    root: &Path,
+    options: ListingOptions,
+    literal: &str,
+    ignore_case: bool,
+    stop: impl Fn() -> bool,
+    visit: impl FnMut(PathBuf) -> bool,
+) -> bool {
+    if native::is_elevated() {
+        native::candidates(root, literal, ignore_case, stop, visit);
+        true
+    } else {
+        broker::candidates(root, options, literal, ignore_case, stop, visit)
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use std::{
+        ffi::OsString,
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+        path::{Component, Prefix},
+        sync::LazyLock,
+    };
+
+    use windows::{
+        Win32::{
+            Foundation::{GENERIC_READ, HANDLE},
+            Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+            Storage::FileSystem::{
+                CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_ID_DESCRIPTOR, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdType,
+                GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationW,
+                OPEN_EXISTING, OpenFileById, VOLUME_NAME_NONE,
+            },
+            System::{
+                IO::DeviceIoControl,
+                Ioctl::{FSCTL_ENUM_USN_DATA, MFT_ENUM_DATA_V0},
+                Threading::{GetCurrentProcess, OpenProcessToken},
+            },
+        },
+        core::PCWSTR,
+    };
+
+    use super::{Path, PathBuf};
+    use crate::browser::REPARSE_POINT;
+
+    const BATCH_BYTES: usize = 1024 * 1024;
+    const MAX_PATH_UNITS: usize = 32_768;
+    const MAX_PARENT_LOOKUPS: usize = 256;
+    const USN_V2_HEADER: usize = 60;
+    const SEPARATOR: u16 = b'\\' as u16;
+
+    pub(in crate::search) fn is_elevated() -> bool {
+        static ELEVATED: LazyLock<bool> = LazyLock::new(|| token_elevation().unwrap_or(false));
+        *ELEVATED
+    }
+
+    fn token_elevation() -> Option<bool> {
+        let mut raw = HANDLE::default();
+        // GetCurrentProcess returns a pseudo-handle. The successful call
+        // supplies a separate token handle that we own below.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) }.ok()?;
+        let token = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut written = 0;
+        unsafe {
+            GetTokenInformation(
+                HANDLE(token.as_raw_handle()),
+                TokenElevation,
+                Some((&raw mut elevation).cast()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut written,
+            )
+        }
+        .ok()?;
+        Some(written as usize == size_of::<TOKEN_ELEVATION>() && elevation.TokenIsElevated != 0)
+    }
+
+    pub(in crate::search) fn candidates(
+        root: &Path,
+        literal: &str,
+        ignore_case: bool,
+        stop: impl Fn() -> bool,
+        mut visit: impl FnMut(PathBuf) -> bool,
+    ) {
+        if literal.is_empty() || stop() || !is_elevated() {
+            return;
+        }
+        let Some((drive, relative_scope)) = split_scope(root) else {
+            return;
+        };
+        let Some(volume) = open_ntfs_volume(root, drive) else {
+            return;
+        };
+        let volume_handle = HANDLE(volume.as_raw_handle());
+        let needle = Needle::new(literal, ignore_case);
+        let mut output = vec![0_u64; BATCH_BYTES / size_of::<u64>()];
+        let mut parent_name = vec![0_u16; 512];
+        let mut name = Vec::new();
+        let mut cursor = 0;
+        let mut lookups = 0;
+        while !stop() {
+            let Some(batch) = read_batch(volume_handle, cursor, &mut output) else {
+                return;
+            };
+            let Some((next, mut records)) = batch.split_first_chunk::<8>() else {
+                return;
+            };
+            let next = u64::from_le_bytes(*next);
+            if records.is_empty() || next <= cursor {
+                return;
+            }
+            cursor = next;
+            let mut processed = 0_usize;
+            while !records.is_empty() {
+                if processed.is_multiple_of(64) && stop() {
+                    return;
+                }
+                let Some((record, remaining)) = Record::parse(records) else {
+                    return;
+                };
+                records = remaining;
+                processed += 1;
+                if record.parent == 0
+                    || !needle.matches(&record)
+                    || !ordinary_name(record.name_units())
+                {
+                    continue;
+                }
+                if lookups >= MAX_PARENT_LOOKUPS || stop() {
+                    return;
+                }
+                lookups += 1;
+                let Some(parent) = relative_parent(volume_handle, record.parent, &mut parent_name)
+                else {
+                    continue;
+                };
+                let Ok(parent) = parent.strip_prefix(&relative_scope) else {
+                    continue;
+                };
+                name.clear();
+                name.extend(record.name_units());
+                if stop() || !visit(parent.join(OsString::from_wide(&name))) {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn split_scope(root: &Path) -> Option<(u8, PathBuf)> {
+        let mut components = root.components();
+        let Component::Prefix(prefix) = components.next()? else {
+            return None;
+        };
+        let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+            return None;
+        };
+        if components.next() != Some(Component::RootDir) {
+            return None;
+        }
+        let mut relative = PathBuf::new();
+        for component in components {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            if !ordinary_name(name.encode_wide()) {
+                return None;
+            }
+            relative.push(name);
+        }
+        Some((drive, relative))
+    }
+
+    fn open_ntfs_volume(root: &Path, drive: u8) -> Option<OwnedHandle> {
+        if !super::super::catalogue::fixed_drive(root) {
+            return None;
+        }
+        let drive = u16::from(drive);
+        let base = [drive, b':' as u16, SEPARATOR, 0];
+        let mut file_system = [0_u16; 16];
+        // Both buffers remain valid throughout this synchronous query.
+        unsafe {
+            GetVolumeInformationW(
+                PCWSTR(base.as_ptr()),
+                None,
+                None,
+                None,
+                None,
+                Some(&mut file_system),
+            )
+        }
+        .ok()?;
+        if file_system[..5] != [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0] {
+            return None;
+        }
+        let path = [
+            SEPARATOR,
+            SEPARATOR,
+            b'.' as u16,
+            SEPARATOR,
+            drive,
+            b':' as u16,
+            0,
+        ];
+        // This volume handle requests read access only. Access denial leaves
+        // the regular search worker responsible for the entire result.
+        let volume = unsafe {
+            CreateFileW(
+                PCWSTR(path.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .ok()?;
+        Some(unsafe { OwnedHandle::from_raw_handle(volume.0) })
+    }
+
+    fn read_batch(volume: HANDLE, cursor: u64, output: &mut [u64]) -> Option<&[u8]> {
+        let input = MFT_ENUM_DATA_V0 {
+            StartFileReferenceNumber: cursor,
+            LowUsn: 0,
+            HighUsn: i64::MAX,
+        };
+        let capacity = size_of_val(output);
+        let mut written = 0;
+        // This synchronous call cannot outlive either buffer.
+        unsafe {
+            DeviceIoControl(
+                volume,
+                FSCTL_ENUM_USN_DATA,
+                Some((&raw const input).cast()),
+                size_of::<MFT_ENUM_DATA_V0>() as u32,
+                Some(output.as_mut_ptr().cast()),
+                capacity as u32,
+                Some(&mut written),
+                None,
+            )
+        }
+        .ok()?;
+        let written = written as usize;
+        if written > capacity {
+            return None;
+        }
+        // Every byte belongs to the initialized, aligned output buffer. The
+        // parser borrows only the prefix the kernel reported as written.
+        Some(unsafe { std::slice::from_raw_parts(output.as_ptr().cast(), written) })
+    }
+
+    fn relative_parent(volume: HANDLE, parent: u64, buffer: &mut Vec<u16>) -> Option<PathBuf> {
+        let mut id = FILE_ID_DESCRIPTOR {
+            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            ..Default::default()
+        };
+        id.Anonymous.FileId = parent as i64;
+        // Open the referenced object directly, without following a final
+        // reparse point, and check that same handle before asking for its name.
+        let handle = unsafe {
+            OpenFileById(
+                volume,
+                &id,
+                FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        }
+        .ok()?;
+        let owner = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        let handle = HANDLE(owner.as_raw_handle());
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                (&raw mut tag).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        }
+        .ok()?;
+        if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+            || tag.FileAttributes & REPARSE_POINT != 0
+        {
+            return None;
+        }
+        for _ in 0..2 {
+            let length =
+                unsafe { GetFinalPathNameByHandleW(handle, buffer, VOLUME_NAME_NONE) } as usize;
+            if length == 0 || length > MAX_PATH_UNITS {
+                return None;
+            }
+            if length < buffer.len() {
+                return volume_relative_path(&buffer[..length]);
+            }
+            let needed = length.max(buffer.len() + 1);
+            if needed > MAX_PATH_UNITS {
+                return None;
+            }
+            buffer.resize(needed, 0);
+        }
+        None
+    }
+
+    fn volume_relative_path(name: &[u16]) -> Option<PathBuf> {
+        let relative = name.strip_prefix(&[SEPARATOR])?;
+        if relative.is_empty() {
+            return Some(PathBuf::new());
+        }
+        relative
+            .split(|&unit| unit == SEPARATOR)
+            .all(|part| ordinary_name(part.iter().copied()))
+            .then(|| PathBuf::from(OsString::from_wide(relative)))
+    }
+
+    fn ordinary_name(mut units: impl Iterator<Item = u16> + Clone) -> bool {
+        let Some(first) = units.next() else {
+            return false;
+        };
+        if first == b'.' as u16
+            && matches!(
+                (units.clone().next(), units.clone().nth(1)),
+                (None, None) | (Some(46), None)
+            )
+        {
+            return false;
+        }
+        std::iter::once(first)
+            .chain(units)
+            .all(|unit| !matches!(unit, 0 | 47 | 58 | 92))
+    }
+
+    struct Record<'a> {
+        parent: u64,
+        name: &'a [u8],
+    }
+
+    impl<'a> Record<'a> {
+        fn parse(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
+            let length = u32::from_le_bytes(field(bytes, 0)?) as usize;
+            if length < USN_V2_HEADER || !length.is_multiple_of(8) {
+                return None;
+            }
+            let (record, remaining) = bytes.split_at_checked(length)?;
+            if u16::from_le_bytes(field(record, 4)?) != 2 {
+                return None;
+            }
+            let name_bytes = usize::from(u16::from_le_bytes(field(record, 56)?));
+            let start = usize::from(u16::from_le_bytes(field(record, 58)?));
+            if start < USN_V2_HEADER || !start.is_multiple_of(2) || !name_bytes.is_multiple_of(2) {
+                return None;
+            }
+            let name = record.get(start..start.checked_add(name_bytes)?)?;
+            let parent = u64::from_le_bytes(field(record, 16)?);
+            Some((Self { parent, name }, remaining))
+        }
+
+        fn name_units(&self) -> impl Iterator<Item = u16> + Clone + '_ {
+            self.name
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        }
+    }
+
+    fn field<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
+        bytes.get(offset..offset.checked_add(N)?)?.try_into().ok()
+    }
+
+    struct Needle {
+        chars: Vec<char>,
+        prefix: Vec<usize>,
+        ignore_case: bool,
+    }
+
+    impl Needle {
+        fn new(literal: &str, ignore_case: bool) -> Self {
+            let chars: Vec<_> = if ignore_case {
+                literal.chars().flat_map(char::to_lowercase).collect()
+            } else {
+                literal.chars().collect()
+            };
+            let mut prefix = vec![0; chars.len()];
+            let mut matched = 0;
+            for index in 1..chars.len() {
+                while matched > 0 && chars[matched] != chars[index] {
+                    matched = prefix[matched - 1];
+                }
+                if chars[matched] == chars[index] {
+                    matched += 1;
+                }
+                prefix[index] = matched;
+            }
+            Self {
+                chars,
+                prefix,
+                ignore_case,
+            }
+        }
+
+        fn matches(&self, record: &Record<'_>) -> bool {
+            let chars = char::decode_utf16(record.name_units())
+                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER));
+            if self.ignore_case {
+                self.contains(chars.flat_map(char::to_lowercase))
+            } else {
+                self.contains(chars)
+            }
+        }
+
+        fn contains(&self, chars: impl Iterator<Item = char>) -> bool {
+            let mut matched = 0;
+            for ch in chars {
+                while matched > 0 && self.chars[matched] != ch {
+                    matched = self.prefix[matched - 1];
+                }
+                if self.chars[matched] == ch {
+                    matched += 1;
+                    if matched == self.chars.len() {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn usn_record(name: &[u16]) -> Vec<u8> {
+            let bytes = (USN_V2_HEADER + name.len() * 2).next_multiple_of(8);
+            let mut record = vec![0; bytes];
+            record[..4].copy_from_slice(&(bytes as u32).to_le_bytes());
+            record[4..6].copy_from_slice(&2_u16.to_le_bytes());
+            record[16..24].copy_from_slice(&42_u64.to_le_bytes());
+            record[56..58].copy_from_slice(&((name.len() * 2) as u16).to_le_bytes());
+            record[58..60].copy_from_slice(&(USN_V2_HEADER as u16).to_le_bytes());
+            for (offset, unit) in name.iter().enumerate() {
+                let start = USN_V2_HEADER + offset * 2;
+                record[start..start + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            record
+        }
+
+        #[test]
+        fn mft_decoder_checks_record_and_name_bounds() {
+            let mut bytes = usn_record(&[0xd800, b'x' as u16]);
+            let (record, remaining) = Record::parse(&bytes).unwrap();
+            assert!(remaining.is_empty());
+            assert_eq!(record.parent, 42);
+            assert!(record.name_units().eq([0xd800, b'x' as u16]));
+            assert!(Record::parse(&bytes[..bytes.len() - 1]).is_none());
+
+            bytes[56..58].copy_from_slice(&3_u16.to_le_bytes());
+            assert!(Record::parse(&bytes).is_none());
+            bytes[56..58].copy_from_slice(&16_u16.to_le_bytes());
+            assert!(Record::parse(&bytes).is_none());
+            bytes[56..58].copy_from_slice(&4_u16.to_le_bytes());
+            bytes[58..60].copy_from_slice(&58_u16.to_le_bytes());
+            assert!(Record::parse(&bytes).is_none());
+            bytes[58..60].copy_from_slice(&60_u16.to_le_bytes());
+            bytes[4..6].copy_from_slice(&3_u16.to_le_bytes());
+            assert!(Record::parse(&bytes).is_none());
+        }
+
+        #[test]
+        fn mft_volume_paths_require_ordinary_components() {
+            for invalid in [
+                "",
+                r"foo",
+                r"\\absolute",
+                r"\a\..\b",
+                r"\a\.\b",
+                r"\a\\b",
+                r"\d:x",
+            ] {
+                assert!(
+                    volume_relative_path(&invalid.encode_utf16().collect::<Vec<_>>()).is_none()
+                );
+            }
+            for invalid in ["", ".", "..", r"a\b", "n\0x"] {
+                let bytes = usn_record(&invalid.encode_utf16().collect::<Vec<_>>());
+                let (record, _) = Record::parse(&bytes).unwrap();
+                assert!(!ordinary_name(record.name_units()));
+            }
+            assert_eq!(volume_relative_path(&[SEPARATOR]), Some(PathBuf::new()));
+            assert_eq!(
+                volume_relative_path(&r"\資料\2026".encode_utf16().collect::<Vec<_>>()),
+                Some(PathBuf::from(r"資料\2026")),
+            );
+        }
+
+        #[test]
+        fn mft_basename_prefilter_handles_overlap_and_case_folding() {
+            let name = usn_record(&"AAaAbA-İ-報告.txt".encode_utf16().collect::<Vec<_>>());
+            let (record, _) = Record::parse(&name).unwrap();
+            assert!(Needle::new("aaaba", true).matches(&record));
+            assert!(!Needle::new("aaaba", false).matches(&record));
+            assert!(Needle::new("i\u{307}", true).matches(&record));
+            assert!(Needle::new("報告", false).matches(&record));
+            assert!(!Needle::new("報告.csv", true).matches(&record));
+        }
+    }
+}

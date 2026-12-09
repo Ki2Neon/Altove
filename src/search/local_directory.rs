@@ -36,6 +36,12 @@ pub(super) fn read_identified(path: &Path) -> io::Result<LocalDirectory> {
 }
 
 #[cfg(windows)]
+pub(super) fn read_mft_candidate(path: &Path) -> io::Result<LocalDirectory> {
+    windows_directory::NativeDirectory::open_exact(path)
+        .map(|directory| LocalDirectory(Directory::Native(directory)))
+}
+
+#[cfg(windows)]
 pub(super) use windows_directory::{file_id, link_parents};
 
 #[cfg(not(windows))]
@@ -234,7 +240,8 @@ mod windows_directory {
                 FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
                 FileAttributeTagInfo, FileFullDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo,
                 FindClose, FindFirstFileNameW, FindNextFileNameW, GetFileInformationByHandle,
-                GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+                GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+                VOLUME_NAME_NONE,
             },
         },
         core::{HRESULT, PCWSTR, PWSTR},
@@ -574,6 +581,14 @@ mod windows_directory {
         }
 
         pub(super) fn open_with_ids(path: &Path, with_ids: bool) -> io::Result<Self> {
+            Self::open_path(path, with_ids, false)
+        }
+
+        pub(super) fn open_exact(path: &Path) -> io::Result<Self> {
+            Self::open_path(path, false, true)
+        }
+
+        fn open_path(path: &Path, with_ids: bool, exact: bool) -> io::Result<Self> {
             let (buffer_size, flags) = enumeration_options();
             let file = OpenOptions::new()
                 .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
@@ -593,6 +608,7 @@ mod windows_directory {
             .map_err(io_error)?;
             if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
                 || tag.FileAttributes & REPARSE_POINT != 0
+                || (exact && !exact_handle_path(HANDLE(file.as_raw_handle()), path))
             {
                 return Err(invalid_directory());
             }
@@ -644,6 +660,30 @@ mod windows_directory {
                     }
                 }
             }
+        }
+    }
+
+    fn exact_handle_path(handle: HANDLE, expected: &Path) -> bool {
+        // Check the normalized name on the same handle used for enumeration.
+        // A junction inserted into a previously checked ancestor can redirect a
+        // later path-based open even when its final component is not a junction.
+        const VERBATIM: [u16; 4] = [92, 92, 63, 92];
+        let mut name = vec![0; 512];
+        loop {
+            let size =
+                unsafe { GetFinalPathNameByHandleW(handle, &mut name, VOLUME_NAME_DOS) } as usize;
+            if size == 0 || size >= PATH_BUFFER_UNITS {
+                return false;
+            }
+            if size < name.len() {
+                let Some(actual) = name[..size].strip_prefix(&VERBATIM) else {
+                    return false;
+                };
+                let requested: Vec<_> = expected.as_os_str().encode_wide().collect();
+                let requested = requested.strip_prefix(&VERBATIM).unwrap_or(&requested);
+                return actual == requested;
+            }
+            name.resize(size + 1, 0);
         }
     }
 

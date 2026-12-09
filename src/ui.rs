@@ -50,7 +50,7 @@ use crate::{
     native_menu::{self, NativeMenu},
     prefs::{AddressClick, Column, Preferences, PrefsStore, Startup, StoredPath, ViewPrefs},
     presentation::{self, KnownFolder, Presentation, ShellRow},
-    search::{self, Search},
+    search::{self, Search, SearchBackend},
     shell::{self, Shell},
     shortcuts::{Command, KeyboardShortcuts, SHORTCUTS},
     startup::Target,
@@ -94,6 +94,17 @@ fn intercept_shortcuts(app: &mut App) {
 #[derive(Clone)]
 struct Settings(Rc<(RefCell<Preferences>, PrefsStore)>);
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum MftSetting {
+    #[default]
+    Idle,
+    Requesting,
+    Denied,
+    Unavailable,
+}
+
+impl Global for MftSetting {}
+
 impl Settings {
     fn change(&self, patch: impl FnOnce(&mut Preferences)) {
         let mut prefs = self.0.0.borrow_mut();
@@ -103,12 +114,23 @@ impl Settings {
 }
 
 pub fn start(target: Target, home: PathBuf, app: &mut App) -> gpui::Result<()> {
-    let (prefs, store) = PrefsStore::open();
+    let (mut prefs, store) = PrefsStore::open();
     #[cfg(feature = "search-perf")]
     search::log_parallel_search_mode();
+    search::report_mft_test_hook();
+    let mft_setting =
+        if prefs.search_backend == SearchBackend::Mft && !search::mft_access_available() {
+            prefs.search_backend = SearchBackend::Directory;
+            store.save(&prefs);
+            MftSetting::Unavailable
+        } else {
+            MftSetting::Idle
+        };
+    app.set_global(mft_setting);
     search::set_index_memory_mib(prefs.search_index_memory_mib);
     search::set_disk_index_gib(prefs.search_index_disk_gib);
     search::set_resident_watch(prefs.watch_search_after_exit);
+    search::set_backend(prefs.search_backend);
     bind_shortcuts(&prefs.keyboard_shortcuts, app);
     intercept_shortcuts(app);
     let settings = Settings(Rc::new((RefCell::new(prefs), store)));
@@ -1577,6 +1599,13 @@ impl Explorer {
                 self.refresh_search_after_changes(window, cx);
             }
         }
+        if finished
+            && self.settings.0.0.borrow().search_backend == SearchBackend::Mft
+            && !search::mft_access_available()
+        {
+            cx.set_global(MftSetting::Unavailable);
+            self.change_preferences(|prefs| prefs.search_backend = SearchBackend::Directory, cx);
+        }
         cx.notify();
     }
 
@@ -2602,18 +2631,80 @@ impl Explorer {
         cx.notify();
     }
 
+    fn select_search_backend(
+        &mut self,
+        backend: SearchBackend,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if *cx.global::<MftSetting>() == MftSetting::Requesting
+            || self.settings.0.0.borrow().search_backend == backend
+        {
+            return;
+        }
+        if backend == SearchBackend::Directory || search::mft_access_available() {
+            cx.set_global(MftSetting::Idle);
+            self.change_preferences(|prefs| prefs.search_backend = backend, cx);
+            return;
+        }
+
+        cx.set_global(MftSetting::Requesting);
+        cx.refresh_windows();
+        let owner = owner_hwnd(window);
+        let access = cx
+            .background_executor()
+            .spawn(async move { search::request_mft_access(owner) });
+        cx.spawn(async move |_, cx| {
+            let granted = access.await && search::mft_access_available();
+            let (backend, status) = if granted {
+                (SearchBackend::Mft, MftSetting::Idle)
+            } else {
+                (SearchBackend::Directory, MftSetting::Denied)
+            };
+            let _ = cx.update(|app| {
+                app.set_global(status);
+                for window in app.windows() {
+                    if let Some(explorer) = window.downcast::<Self>()
+                        && explorer
+                            .update(app, |this, _, cx| {
+                                this.change_preferences(|prefs| prefs.search_backend = backend, cx);
+                            })
+                            .is_ok()
+                    {
+                        break;
+                    }
+                }
+                #[cfg(feature = "ui-test-visuals")]
+                if !granted
+                    && std::env::var_os("ALTOVE_TEST_DENY_MFT_UAC").as_deref() == Some("1".as_ref())
+                {
+                    eprintln!("altove_test mft_uac_denial_applied");
+                }
+                app.refresh_windows();
+            });
+        })
+        .detach();
+    }
+
     fn change_preferences(&mut self, patch: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
         let before = self.settings.0.0.borrow().clone();
         self.settings.change(patch);
-        let (memory_mib, watch_after_exit) = {
+        let (memory_mib, watch_after_exit, search_backend) = {
             let after = self.settings.0.0.borrow();
-            (after.search_index_memory_mib, after.watch_search_after_exit)
+            (
+                after.search_index_memory_mib,
+                after.watch_search_after_exit,
+                after.search_backend,
+            )
         };
         if before.search_index_memory_mib != memory_mib {
             search::set_index_memory_mib(memory_mib);
         }
         if before.watch_search_after_exit != watch_after_exit {
             search::set_resident_watch(watch_after_exit);
+        }
+        if before.search_backend != search_backend {
+            search::set_backend(search_backend);
         }
         self.reload_settings_views(&before, cx);
         let current = cx.entity_id();
@@ -2637,6 +2728,8 @@ impl Explorer {
         let search_storage_changed = before.cache_search_content != after.cache_search_content;
         let search_index_memory_changed =
             before.search_index_memory_mib != after.search_index_memory_mib;
+        let search_backend = after.search_backend;
+        let search_backend_changed = before.search_backend != search_backend;
         let visibility =
             before.show_hidden != after.show_hidden || before.show_system != after.show_system;
         let home = before.quick_access() != after.quick_access()
@@ -2678,12 +2771,19 @@ impl Explorer {
                 self.navigate_to(index, location, Navigation::Refresh, cx);
             }
         }
-        if self.current().is_searching()
-            && (search_index_memory_changed && self.current().recursive
-                || search_storage_changed
-                    && self.current().search_spec.target == search::Target::Content)
-        {
-            self.schedule_search(cx);
+        let tab = self.current();
+        if tab.is_searching() {
+            if search_backend_changed
+                && tab.recursive
+                && tab.search_spec.target == search::Target::Name
+                && (search_backend == SearchBackend::Mft || tab.search_run.is_some())
+            {
+                self.restart_search(cx);
+            } else if search_index_memory_changed && tab.recursive
+                || search_storage_changed && tab.search_spec.target == search::Target::Content
+            {
+                self.schedule_search(cx);
+            }
         }
     }
 

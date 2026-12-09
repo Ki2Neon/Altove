@@ -34,6 +34,7 @@ mod filtered_watch;
 mod journal;
 mod local_directory;
 mod merged_rows;
+mod mft;
 mod name_index;
 mod path_query;
 mod preview_index;
@@ -44,12 +45,63 @@ pub use content::Preview;
 pub(crate) use content::run_extract_worker;
 pub(crate) use resident_watch::run_worker as run_resident_watch;
 
+pub(crate) fn run_mft_worker(
+    arguments: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
+) -> bool {
+    mft::run_worker(arguments)
+}
+
 pub(crate) const DEFAULT_INDEX_MEMORY_MIB: u32 = 180;
 pub(crate) const INDEX_MEMORY_PRESETS_MIB: &[u32] =
     &[180, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768];
 pub(crate) const DEFAULT_DISK_INDEX_GIB: u32 = 4;
 pub(crate) const MAX_DISK_INDEX_GIB: u32 = 32;
 static RESIDENT_WATCH_PREFERENCE: AtomicBool = AtomicBool::new(false);
+static MFT_PREVIEW: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SearchBackend {
+    Mft,
+    #[default]
+    #[serde(other)]
+    Directory,
+}
+
+pub(crate) fn set_backend(backend: SearchBackend) {
+    let enabled = backend == SearchBackend::Mft;
+    if MFT_PREVIEW.swap(enabled, Ordering::AcqRel) && !enabled {
+        mft::release_access();
+    }
+}
+
+pub(crate) fn request_mft_access(owner: isize) -> bool {
+    #[cfg(feature = "ui-test-visuals")]
+    if deny_mft_uac_for_test() {
+        return false;
+    }
+    mft::request_access(owner)
+}
+
+pub(crate) fn mft_access_available() -> bool {
+    mft::available()
+}
+
+#[cfg(feature = "ui-test-visuals")]
+fn deny_mft_uac_for_test() -> bool {
+    std::env::var_os("ALTOVE_TEST_DENY_MFT_UAC").is_some_and(|value| value == "1")
+}
+
+pub(crate) fn report_mft_test_hook() {
+    #[cfg(feature = "ui-test-visuals")]
+    if deny_mft_uac_for_test() {
+        eprintln!("altove_test mft_uac_denial_ready");
+    }
+}
+
+fn mft_preview_enabled() -> bool {
+    MFT_PREVIEW.load(Ordering::Acquire)
+}
 
 #[cfg(any(test, feature = "search-perf"))]
 fn parallel_search_mode() -> &'static str {
@@ -121,6 +173,33 @@ fn perf_lap(previous: &mut Option<Instant>) -> f64 {
         *started = next;
         elapsed
     })
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+fn process_cpu_sample() -> Option<(u64, u64)> {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // The process pseudo-handle and output values remain live for the call.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    Some((ticks(user), ticks(kernel)))
 }
 
 pub(crate) fn set_disk_index_gib(gib: u32) {
@@ -659,17 +738,27 @@ fn classify(shared: &Shared) {
 
 fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
     while let Some(request) = next(shared, lane) {
-        let (disk_preview, allow_live_preview) = match &request.source {
+        let (candidate_preview, allow_live_preview) = match &request.source {
             Source::Tree { root, options }
                 if matches!(lane, Lane::Local)
                     && request.spec.target != Target::Content
                     && catalogue::ready_entries(root, *options).is_none() =>
             {
-                if disk_index::may_preview(root, *options) {
-                    (preview_index::schedule(&request, sender), false)
-                } else {
-                    (None, true)
-                }
+                let saved = disk_index::preview_available(root, *options);
+                let mft = request.spec.target == Target::Name
+                    && mft_preview_enabled()
+                    && mft_access_available();
+                let preview = (saved != disk_index::SavedPreview::None || mft)
+                    .then(|| {
+                        preview_index::schedule(
+                            &request,
+                            sender,
+                            saved != disk_index::SavedPreview::None,
+                            mft,
+                        )
+                    })
+                    .flatten();
+                (preview, saved != disk_index::SavedPreview::Index || mft)
             }
             _ => (None, false),
         };
@@ -703,7 +792,7 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
             }
         };
         let mut batch = |outcome| {
-            if let Some(preview) = &disk_preview {
+            if let Some(preview) = &candidate_preview {
                 preview.stop();
             }
             if !request.cancelled.load(Ordering::Relaxed) {
@@ -721,7 +810,7 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
             allow_live_preview,
             &mut report,
         );
-        drop(disk_preview);
+        drop(candidate_preview);
         let Some(outcome) = outcome else {
             continue;
         };

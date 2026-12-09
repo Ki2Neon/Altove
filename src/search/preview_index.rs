@@ -9,11 +9,12 @@ use std::{
 
 use super::{
     Entry, EntryKind, Event, ListingOptions, MatchPlan, Options, Outcome, Rank, Request, RowOrder,
-    Source, Target, Top, catalogue, completion, disk_index, entry_text, name_index,
-    open_tree_directory, path_query, tree_folder, visible_tree_entry,
+    Source, Target, Top, catalogue, completion, disk_index, entry_text, mft, mft_preview_enabled,
+    name_index, open_tree_directory, path_query, tree_folder, visible_tree_entry,
 };
 
 const PREVIEW_TIME: Duration = Duration::from_secs(2);
+const SAVED_BEFORE_MFT: Duration = Duration::from_millis(200);
 const MAX_LIVE_CHECKS: usize = 256;
 
 struct Job {
@@ -21,13 +22,15 @@ struct Job {
     output: flume::Sender<Event>,
     live_pending: Arc<Mutex<bool>>,
     disk_revision: u64,
+    saved: bool,
+    mft: bool,
 }
 
 impl Job {
     fn active(&self) -> bool {
         !self.request.cancelled.load(Ordering::Relaxed)
             && self.disk_revision == disk_index::revision()
-            && disk_index::enabled()
+            && ((self.saved && disk_index::enabled()) || (self.mft && mft_preview_enabled()))
     }
 
     fn publish(&self, entries: Vec<Entry>) -> bool {
@@ -106,16 +109,12 @@ impl Drop for Pending {
     }
 }
 
-pub(super) fn schedule(request: &Request, output: &flume::Sender<Event>) -> Option<Pending> {
-    let Source::Tree { root, options } = &request.source else {
-        return None;
-    };
-    if request.spec.target == Target::Content
-        || !disk_index::enabled()
-        || catalogue::ready_entries(root, *options).is_some()
-    {
-        return None;
-    }
+pub(super) fn schedule(
+    request: &Request,
+    output: &flume::Sender<Event>,
+    saved: bool,
+    mft: bool,
+) -> Option<Pending> {
     let (sender, receiver) = JOBS.as_ref()?;
     let pending = Arc::new(Mutex::new(true));
     let job = Job {
@@ -123,6 +122,8 @@ pub(super) fn schedule(request: &Request, output: &flume::Sender<Event>) -> Opti
         output: output.clone(),
         live_pending: pending.clone(),
         disk_revision: disk_index::revision(),
+        saved,
+        mft,
     };
     match sender.try_send(job) {
         Ok(()) => {}
@@ -173,41 +174,89 @@ fn render_candidate_batch(job: Job) {
         return;
     };
     let literal = candidate_literal(&query, request.options, &plan);
-    let deadline = Instant::now() + PREVIEW_TIME;
+    let started = Instant::now();
+    let deadline = started + PREVIEW_TIME;
     let stop = || Instant::now() >= deadline || !still_pending();
     let mut batch = PreviewBatch::new(&job);
-    let mut mode = plan.matcher();
-    let mut seen = HashSet::new();
-    let mut checked = 0;
-    let visit = |relative: PathBuf| {
-        let expected = if request.spec.target == Target::Path {
-            Some(relative.as_os_str())
-        } else {
-            relative.file_name()
-        };
-        // The cached path has no kind. Let possible extensions participate in
-        // the pre-check and use the live entry's kind for the final match.
-        if let Some(expected) = expected
-            && mode
-                .rank_in_order(RowOrder::base(checked), &expected.to_string_lossy(), true)
-                .is_some()
-            && seen.insert(relative.clone())
-        {
-            checked += 1;
-            if let Some(entry) = verify(root, &relative, *options, &stop)
-                && request.spec.filter.matches(&entry)
-                && let Some(rank) = mode.rank_in_order(
-                    RowOrder::base(checked),
-                    &entry_text(&entry, request.spec.target, Some(root)),
-                    entry.kind == EntryKind::File,
-                )
-            {
-                batch.insert(rank, entry);
-            }
+    let mut scan = |from_mft: bool| {
+        let phase_stop =
+            || stop() || (!from_mft && job.mft && started.elapsed() >= SAVED_BEFORE_MFT);
+        if stop() || (from_mft && (literal.is_empty() || batch.first_published)) {
+            return;
         }
-        !stop() && checked < MAX_LIVE_CHECKS
+        let mut mode = plan.matcher();
+        let mut seen = HashSet::new();
+        let mut checked = 0;
+        let visit = |relative: PathBuf| {
+            let expected = if request.spec.target == Target::Path {
+                Some(relative.as_os_str())
+            } else {
+                relative.file_name()
+            };
+            // Use the live kind to confirm the match after the name pre-check.
+            if let Some(expected) = expected
+                && mode
+                    .rank_in_order(RowOrder::base(checked), &expected.to_string_lossy(), true)
+                    .is_some()
+                && seen.insert(relative.clone())
+            {
+                checked += 1;
+                let entry = if from_mft {
+                    verify_mft(root, &relative, *options, &phase_stop)
+                } else {
+                    verify(root, &relative, *options, &phase_stop)
+                };
+                if let Some(entry) = entry
+                    && request.spec.filter.matches(&entry)
+                    && let Some(rank) = mode.rank_in_order(
+                        RowOrder::base(checked),
+                        &entry_text(&entry, request.spec.target, Some(root)),
+                        entry.kind == EntryKind::File,
+                    )
+                {
+                    if from_mft && !mft::is_elevated() {
+                        catalogue::save_mft_hint(
+                            root,
+                            *options,
+                            entry.path.clone(),
+                            job.disk_revision,
+                        );
+                    }
+                    batch.insert(rank, entry);
+                }
+            }
+            !phase_stop() && checked < MAX_LIVE_CHECKS && (!from_mft || !batch.first_published)
+        };
+        if from_mft {
+            #[cfg(feature = "search-perf")]
+            if super::search_performance_trace() {
+                eprintln!("altove_perf search_mft_preview");
+            }
+            mft::candidates(
+                root,
+                *options,
+                &literal,
+                !request.options.match_case,
+                phase_stop,
+                visit,
+            );
+        } else {
+            let _ = disk_index::candidates(
+                root,
+                *options,
+                request.spec.target,
+                &literal,
+                phase_stop,
+                visit,
+            );
+        }
     };
-    let _ = disk_index::candidates(root, *options, request.spec.target, &literal, stop, visit);
+    if job.saved {
+        scan(false);
+    }
+    if job.mft && mft_preview_enabled() {
+        scan(true);
+    }
     batch.finish();
 }
 
@@ -217,6 +266,41 @@ pub(super) fn verify(
     options: ListingOptions,
     stop: &impl Fn() -> bool,
 ) -> Option<Entry> {
+    verify_with(root, relative, options, stop, |parent, name| {
+        open_tree_directory(parent)
+            .ok()?
+            .take_while(|_| !stop())
+            .filter_map(Result::ok)
+            .find(|item| item.file_name() == name)
+            .and_then(|item| Entry::from_dir_entry(&item).ok())
+    })
+}
+
+pub(super) fn verify_mft(
+    root: &Path,
+    relative: &Path,
+    options: ListingOptions,
+    stop: &impl Fn() -> bool,
+) -> Option<Entry> {
+    #[cfg(not(windows))]
+    return verify(root, relative, options, stop);
+    #[cfg(windows)]
+    verify_with(root, relative, options, stop, |parent, name| {
+        super::local_directory::read_mft_candidate(parent)
+            .ok()?
+            .take_while(|_| !stop())
+            .filter_map(Result::ok)
+            .find(|item| item.name == name)
+    })
+}
+
+fn verify_with(
+    root: &Path,
+    relative: &Path,
+    options: ListingOptions,
+    stop: &impl Fn() -> bool,
+    mut find: impl FnMut(&Path, &std::ffi::OsStr) -> Option<Entry>,
+) -> Option<Entry> {
     let mut parent = root.to_path_buf();
     let mut components = relative.components().peekable();
     while let Some(Component::Normal(name)) = components.next() {
@@ -224,13 +308,7 @@ pub(super) fn verify(
             return None;
         }
         let terminal = components.peek().is_none();
-        let entry = open_tree_directory(&parent)
-            .ok()?
-            .take_while(|_| !stop())
-            .filter_map(Result::ok)
-            .find(|item| item.file_name() == name)
-            .and_then(|item| Entry::from_dir_entry(&item).ok())
-            .filter(|entry| visible_tree_entry(entry, options))?;
+        let entry = find(&parent, name).filter(|entry| visible_tree_entry(entry, options))?;
         if terminal {
             return Some(entry);
         }
@@ -400,6 +478,8 @@ mod tests {
             output,
             live_pending: Arc::new(Mutex::new(true)),
             disk_revision: disk_index::revision(),
+            saved: true,
+            mft: false,
         };
         let entry = |name: &str| Entry::new(name.into(), name.into(), EntryKind::File);
         let rank = |tier, index| Rank {
@@ -501,12 +581,21 @@ mod tests {
             verify(&scope, relative, options, &|| false).unwrap().path,
             cached
         );
+        assert_eq!(
+            verify_mft(&scope, relative, options, &|| false)
+                .unwrap()
+                .path,
+            cached
+        );
 
         fs::remove_file(&cached).unwrap();
         fs::remove_dir(&branch).unwrap();
+        fs::create_dir(outside.join("nested")).unwrap();
         junction(&branch, &outside);
         assert_eq!(fs::read_to_string(&cached).unwrap(), "outside");
         assert!(verify(&scope, relative, options, &|| false).is_none());
+        assert!(verify_mft(&scope, relative, options, &|| false).is_none());
+        assert!(super::super::local_directory::read_mft_candidate(&branch.join("nested")).is_err());
         assert!(
             verify(&scope, Path::new("branch"), options, &|| false)
                 .unwrap()

@@ -166,6 +166,9 @@ namespace Altove.UiTests
                 case "SearchIndexMemory":
                     SearchIndexMemory(executable, artifactDirectory);
                     break;
+                case "SearchBackend":
+                    SearchBackend(executable, artifactDirectory);
+                    break;
                 case "CDriveSearchRender":
                     CDriveSearchRender(executable, artifactDirectory, searchProfile, searchDiskIndexGiB);
                     break;
@@ -1745,6 +1748,118 @@ namespace Altove.UiTests
             using var restarted = new PrivateDesktop(executable, root, reopened, persisted);
             CheckMemorySetting(restarted, reopened, "memory budget", change: false);
         }
+
+        private static void SearchBackend(string executable, string artifacts)
+        {
+            if (IsUserAnAdmin())
+                throw new InvalidOperationException("Run the SearchBackend fallback scenario with a standard Windows token.");
+
+            const string folderName = "search-backend";
+            const string query = "mftmatch.txt";
+            string root = Directory.CreateDirectory(Path.Combine(artifacts, folderName)).FullName;
+            string child = Directory.CreateDirectory(Path.Combine(root, "child")).FullName;
+            File.WriteAllText(Path.Combine(child, query), "The only exact match");
+            File.WriteAllText(Path.Combine(root, query + "9"), "Same stem, different extension");
+            string settings = DraculaSettings[..^1]
+                + ",\"search_backend\":\"mft\",\"search_index_disk_gib\":0,\"show_extensions\":true}";
+            using var desktop = new PrivateDesktop(executable, root, artifacts, settings,
+                extraEnvironment: new Dictionary<string, string> { ["ALTOVE_TEST_DENY_MFT_UAC"] = "1" });
+
+            bool DirectoryModeWasSaved()
+            {
+                using var saved = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
+                return saved.RootElement.TryGetProperty("search_backend", out var mode)
+                    && mode.GetString() == "directory";
+            }
+
+            VisualFrame VerifyNestedSearch(IntPtr window, string capture)
+            {
+                WaitForWatchedListing(desktop);
+                var client = desktop.Client(window);
+                var scale = new Scale(client.Dpi);
+                desktop.Click(window, client.Width - scale.Pixels(24), scale.Pixels(70));
+                desktop.Chord(window, ConsoleModifiers.Control, 'F');
+                desktop.TypeText(window, query);
+                WaitForState(() =>
+                {
+                    string log = desktop.ReadStandardError();
+                    return log.Contains("altove_perf search_catalogue_enumeration ")
+                        && SearchFrame.Matches(log).Any(frame => frame.Groups[1].Value == "final"
+                            && frame.Groups[3].Value == "1");
+                }, "Directory enumeration did not complete with the exact nested match.");
+                var first = new Region(scale.Pixels(29), scale.Pixels(163), scale.Pixels(106), scale.Pixels(23));
+                var second = new Region(scale.Pixels(29), scale.Pixels(194), scale.Pixels(106), scale.Pixels(23));
+                return WaitForFrame(window, artifacts, capture, frame =>
+                    first.Count(frame, DraculaInk, 32) >= scale.Pixels(10)
+                    && second.Count(frame, DraculaInk, 32) < scale.Pixels(10)
+                        ? null : "The completed search did not display a single row.");
+            }
+
+            void VerifyDirectoryMode(IntPtr window, string capture, bool requestMft)
+            {
+                var client = desktop.Client(window);
+                var scale = new Scale(client.Dpi);
+                int left = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(840)) / 2);
+                int right = client.Width - left;
+                int top = scale.Pixels(TabRowHeight) + Math.Max(scale.Pixels(16),
+                    (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
+                var header = new Region(left + scale.Pixels(12), top + scale.Pixels(8),
+                    scale.Pixels(62), scale.Pixels(32));
+                var choices = new Region(right - scale.Pixels(235), top + scale.Pixels(90),
+                    scale.Pixels(205), scale.Pixels(100));
+                int ModeRow(VisualFrame frame) => choices.FindFirstRow(frame, DraculaSelected);
+                bool DirectorySelected(VisualFrame frame)
+                {
+                    int row = ModeRow(frame);
+                    if (row < 0)
+                        return false;
+                    var rightButton = new Region(right - scale.Pixels(42), row + scale.Pixels(8),
+                        scale.Pixels(10), scale.Pixels(8));
+                    return rightButton.Count(frame, DraculaSelected, 8) < rightButton.Area / 2;
+                }
+
+                desktop.Click(window, client.Width - scale.Pixels(28), scale.Pixels(108));
+                WaitForFrame(window, artifacts, capture + "-settings", frame =>
+                    header.Count(frame, DraculaInk, 25) > scale.Pixels(10) ? null : "Settings did not open.");
+                desktop.TypeText(window, "MFT");
+                VisualFrame before = WaitForFrame(window, artifacts, capture + "-filtered", frame =>
+                    DirectorySelected(frame) ? null : "Directory enumeration was not highlighted.");
+                if (requestMft)
+                {
+                    if (!desktop.ReadStandardError().Contains("altove_test mft_uac_denial_ready"))
+                        throw new InvalidOperationException("Build Altove with ui-test-visuals for the UAC denial fixture.");
+                    desktop.Click(window, right - scale.Pixels(54), ModeRow(before) + scale.Pixels(10));
+                    desktop.MovePointer(window, left + scale.Pixels(350), top + scale.Pixels(250));
+                    WaitForState(() => desktop.ReadStandardError().Contains("altove_test mft_uac_denial_applied"),
+                        "The rejected MFT elevation did not return to directory enumeration.");
+                    WaitForFrame(window, artifacts, capture + "-denied", frame =>
+                        DirectorySelected(frame) ? null : "MFT was selected after the elevation request was denied.");
+                }
+                WaitForState(DirectoryModeWasSaved, "Directory enumeration was not persisted.");
+            }
+
+            IntPtr window = desktop.WaitForWindow(folderName);
+            WaitForState(DirectoryModeWasSaved, "The stale MFT selection was not reset at startup.");
+            VisualFrame directory = VerifyNestedSearch(window, "search-backend-directory-result");
+            VerifyDirectoryMode(window, "search-backend-mft", requestMft: true);
+            RequireCleanExit(desktop);
+            desktop.RestartAfterExit(root);
+            if (!DirectoryModeWasSaved())
+                throw new InvalidOperationException("The restarted profile lost the directory enumeration setting.");
+            window = desktop.WaitForWindow(folderName);
+            VisualFrame fallback = VerifyNestedSearch(window, "search-backend-fallback-result");
+            var displayScale = new Scale(desktop.Client(window).Dpi);
+            var name = new Region(displayScale.Pixels(49), displayScale.Pixels(163),
+                displayScale.Pixels(100), displayScale.Pixels(23));
+            if (name.CountDifferent(fallback, directory, 24) > displayScale.Pixels(15))
+                throw new InvalidOperationException("The fallback displayed a different result name.");
+            VerifyDirectoryMode(window, "search-backend-directory", requestMft: false);
+            RequireCleanExit(desktop);
+        }
+
+        [DllImport("shell32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsUserAnAdmin();
 
         private static void KeyboardShortcuts(string executable, string artifacts)
         {

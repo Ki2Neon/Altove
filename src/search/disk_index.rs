@@ -39,6 +39,7 @@ const VECTOR_PREFETCH_BLOCKS: usize = 8;
 const VECTOR_PREFETCH_TASKS: usize = 4;
 const CHECKPOINT_LIMIT: usize = 256 * 1_024;
 const CATALOGUE_PAGE_LIMIT: usize = 4 * 1_024 * 1_024;
+const MFT_HINT_BYTES: usize = 128 * 1_024;
 const MIB: u64 = 1_024 * 1_024;
 const REFRESH_SECONDS: u64 = 12 * 60 * 60;
 
@@ -54,6 +55,7 @@ const FILTERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("filters_v2"
 const FILTER_VECTORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("filter_vectors_v1");
 const CATALOGUE_PAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("catalogue_pages_v2");
 const AUXILIARY_SCOPES: TableDefinition<&[u8], u8> = TableDefinition::new("auxiliary_scopes_v1");
+const MFT_HINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("mft_hints_v1");
 
 static DATABASE: Mutex<Option<Arc<Database>>> = Mutex::new(None);
 static POLICY: Mutex<()> = Mutex::new(());
@@ -319,28 +321,166 @@ fn manifest(transaction: &redb::ReadTransaction, scope: &[u8]) -> Result<Option<
     }
 }
 
-pub(super) fn may_preview(root: &Path, options: ListingOptions) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SavedPreview {
+    None,
+    Hints,
+    Index,
+}
+
+pub(super) fn preview_available(root: &Path, options: ListingOptions) -> SavedPreview {
     if !enabled() {
-        return false;
+        return SavedPreview::None;
     }
     let Ok(stored) = DATABASE.try_lock() else {
-        return true;
+        return SavedPreview::Index;
     };
     let database = stored.clone();
     drop(stored);
     let Some(db) = database else {
         // Never open or repair a database on the search worker for this probe.
-        return database_path().is_some_and(|path| path.try_exists().unwrap_or(true));
+        return if database_path().is_some_and(|path| path.try_exists().unwrap_or(true)) {
+            SavedPreview::Index
+        } else {
+            SavedPreview::None
+        };
     };
     let present = (|| {
         let transaction = db.begin_read().map_err(message)?;
         let scope = key(root, options)?;
-        Ok::<_, String>(
-            manifest(&transaction, &scope)?
-                .is_some_and(|record| record.1 <= budget() && record.3 != 0),
-        )
+        if manifest(&transaction, &scope)?
+            .is_some_and(|record| record.1 <= budget() && record.3 != 0)
+        {
+            return Ok(SavedPreview::Index);
+        }
+        match transaction.open_table(MFT_HINTS) {
+            Ok(table) if table.get(scope.as_slice()).map_err(message)?.is_some() => {
+                Ok(SavedPreview::Hints)
+            }
+            Ok(_) | Err(TableError::TableDoesNotExist(_)) => Ok(SavedPreview::None),
+            Err(error) => Err(message(error)),
+        }
     })();
-    present.unwrap_or(true)
+    present.unwrap_or(SavedPreview::Index)
+}
+
+fn read_mft_hints(transaction: &redb::ReadTransaction, scope: &[u8]) -> Result<Vec<PathBuf>> {
+    let table = match transaction.open_table(MFT_HINTS) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(message(error)),
+    };
+    table.get(scope).map_err(message)?.map_or_else(
+        || Ok(Vec::new()),
+        |record| decode_mft_hints(scope, record.value()),
+    )
+}
+
+pub(super) fn save_mft_hint(
+    root: &Path,
+    options: ListingOptions,
+    epoch: u64,
+    path: &Path,
+) -> Result<()> {
+    if !enabled() || revision() != epoch {
+        return Ok(());
+    }
+    if !root.is_absolute() || !path.is_absolute() {
+        return Err(invalid());
+    }
+    let Ok(path) = path.strip_prefix(root) else {
+        return Err(invalid());
+    };
+    if !relative(path) {
+        return Err(invalid());
+    }
+    let scope = key(root, options)?;
+    if scope.get(2) != Some(&1) {
+        return Ok(());
+    }
+    let Some(db) = database(true).map_err(message)? else {
+        return Ok(());
+    };
+    let transaction = db.begin_write().map_err(message)?;
+    if !enabled() || revision() != epoch {
+        return Ok(());
+    }
+    if merge_mft_hint(&transaction, &scope, path)? {
+        trim_mft_hints(&transaction, &scope, budget())?;
+        let _policy = POLICY.lock().unwrap();
+        if enabled() && revision() == epoch {
+            commit(transaction)?;
+        }
+    }
+    Ok(())
+}
+
+fn merge_mft_hint(transaction: &WriteTransaction, scope: &[u8], path: &Path) -> Result<bool> {
+    let mut table = transaction.open_table(MFT_HINTS).map_err(message)?;
+    let previous = table
+        .get(scope)
+        .map_err(message)?
+        .and_then(|record| decode_mft_hints(scope, record.value()).ok())
+        .unwrap_or_default();
+    if previous
+        .first()
+        .is_some_and(|first| first.as_os_str() == path.as_os_str())
+    {
+        return Ok(false);
+    }
+    let mut record = unix_time().to_le_bytes().to_vec();
+    let paths = std::iter::once(path).chain(
+        previous
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|previous| previous.as_os_str() != path.as_os_str()),
+    );
+    for (index, path) in paths.take(BLOCK_ROWS).enumerate() {
+        let units = path_units(path);
+        if units.is_empty() || units.len() > MAX_PATH_UNITS || units.contains(&0) {
+            return Err(invalid());
+        }
+        if record.len() + 4 + units.len() * 2 + 4 > MFT_HINT_BYTES {
+            if index == 0 {
+                return Err(invalid());
+            }
+            break;
+        }
+        // Keep the existing path decoder format, without expanding a small
+        // disk record into many copies of an unusually long shared prefix.
+        record.extend_from_slice(&0_u16.to_le_bytes());
+        record.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        record.extend(units.into_iter().flat_map(u16::to_le_bytes));
+    }
+    seal_record(scope, &mut record);
+    table.insert(scope, record.as_slice()).map_err(message)?;
+    Ok(true)
+}
+
+fn mft_hint_record<'a>(scope: &[u8], record: &'a [u8]) -> Result<(u64, &'a [u8])> {
+    if record.len() > MFT_HINT_BYTES {
+        return Err(invalid());
+    }
+    let (updated, paths) = checked_record(scope, record)?
+        .split_first_chunk::<8>()
+        .filter(|(_, paths)| !paths.is_empty())
+        .ok_or_else(invalid)?;
+    Ok((u64::from_le_bytes(*updated), paths))
+}
+
+fn decode_mft_hints(scope: &[u8], record: &[u8]) -> Result<Vec<PathBuf>> {
+    let (_, paths) = mft_hint_record(scope, record)?;
+    let mut decoder = Decoder::new(paths);
+    let mut decoded = Vec::new();
+    let mut bytes = 0;
+    while let Some(path) = decoder.next()? {
+        bytes += path.as_os_str().len();
+        if bytes > MFT_HINT_BYTES * 2 {
+            return Err(invalid());
+        }
+        decoded.push(path);
+    }
+    Ok(decoded)
 }
 
 pub(super) fn has_scope(root: &Path, options: ListingOptions) -> bool {
@@ -1175,6 +1315,41 @@ fn trim(transaction: &WriteTransaction, preserve: &[u8], limit: u64) -> Result<(
             bytes = bytes.saturating_sub(record.1);
         }
     }
+    drop(scopes);
+    trim_mft_hints(transaction, preserve, limit)
+}
+
+fn trim_mft_hints(transaction: &WriteTransaction, preserve: &[u8], limit: u64) -> Result<()> {
+    let scopes = transaction.open_table(SCOPES).map_err(message)?;
+    let mut count = 0;
+    let mut bytes = 0_u64;
+    for scope in scopes.iter().map_err(message)? {
+        let (_, manifest) = scope.map_err(message)?;
+        count += 1;
+        bytes = bytes.saturating_add(manifest.value().1);
+    }
+    let mut hints = transaction.open_table(MFT_HINTS).map_err(message)?;
+    let mut age_order = Vec::new();
+    for entry in hints.iter().map_err(message)? {
+        let (key, record) = entry.map_err(message)?;
+        let key = key.value();
+        let record = record.value();
+        let hint_only = scopes.get(key).map_err(message)?.is_none();
+        count += usize::from(hint_only);
+        let size = (key.len() + record.len()) as u64;
+        bytes = bytes.saturating_add(size);
+        let updated = mft_hint_record(key, record).map_or(0, |(updated, _)| updated);
+        age_order.push((key.to_vec(), updated, size, hint_only));
+    }
+    age_order.sort_unstable_by_key(|(key, updated, ..)| (key.as_slice() == preserve, *updated));
+    for (key, _, size, hint_only) in age_order {
+        if count <= MAX_SCOPES && bytes <= limit {
+            break;
+        }
+        hints.remove(key.as_slice()).map_err(message)?;
+        count -= usize::from(hint_only);
+        bytes = bytes.saturating_sub(size);
+    }
     Ok(())
 }
 
@@ -1218,18 +1393,24 @@ fn clear_current() -> Result<()> {
     };
     if let Some(db) = db {
         let transaction = db.begin_write().map_err(message)?;
-        transaction.delete_table(SCOPES).map_err(message)?;
-        transaction.delete_table(ROWS).map_err(message)?;
-        transaction.delete_table(FILTERS).map_err(message)?;
-        transaction.delete_table(FILTER_VECTORS).map_err(message)?;
-        transaction.delete_table(CATALOGUE_PAGES).map_err(message)?;
-        transaction
-            .delete_table(AUXILIARY_SCOPES)
-            .map_err(message)?;
+        clear_tables(&transaction)?;
         commit(transaction)?;
         drop(db);
         compact_if_idle();
     }
+    Ok(())
+}
+
+fn clear_tables(transaction: &WriteTransaction) -> Result<()> {
+    transaction.delete_table(SCOPES).map_err(message)?;
+    transaction.delete_table(ROWS).map_err(message)?;
+    transaction.delete_table(FILTERS).map_err(message)?;
+    transaction.delete_table(FILTER_VECTORS).map_err(message)?;
+    transaction.delete_table(CATALOGUE_PAGES).map_err(message)?;
+    transaction
+        .delete_table(AUXILIARY_SCOPES)
+        .map_err(message)?;
+    transaction.delete_table(MFT_HINTS).map_err(message)?;
     Ok(())
 }
 
@@ -1284,6 +1465,23 @@ fn query(
     pool: Option<&rayon::ThreadPool>,
 ) -> Result<bool> {
     let transaction = db.begin_read().map_err(message)?;
+    let literal = if cfg!(windows) && target == Target::Path {
+        name_index::folded(&literal.replace('/', "\\"))
+    } else {
+        name_index::folded(literal)
+    };
+    if scope.get(2) == Some(&1)
+        && let Ok(hints) = read_mft_hints(&transaction, scope)
+    {
+        for relative in hints {
+            if stop()
+                || ((literal.is_empty() || folded_path_text(&relative, target).contains(&literal))
+                    && !visit(relative))
+            {
+                return Ok(false);
+            }
+        }
+    }
     let Some(saved) = manifest(&transaction, scope)?.filter(|record| record.1 <= budget()) else {
         return Ok(false);
     };
@@ -1291,11 +1489,6 @@ fn query(
         return Ok(true);
     }
     let rows = transaction.open_table(ROWS).map_err(message)?;
-    let literal = if cfg!(windows) && target == Target::Path {
-        name_index::folded(&literal.replace('/', "\\"))
-    } else {
-        name_index::folded(literal)
-    };
     let width = literal.len().clamp(1, 3);
     let filter_start = if target == Target::Path {
         FILTER_BYTES * 8
@@ -1956,6 +2149,189 @@ mod tests {
             rows::ListingBuilder,
         },
     };
+
+    #[test]
+    fn mft_hints_merge_both_directions_without_replacing_the_catalogue() {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let scope = b"\0\0\x01scope\0".as_slice();
+        let first = Path::new("folder").join("日本語.txt");
+        let second = Path::new("folder").join("other.txt");
+        let root = Path::new("root");
+        let write = db.begin_write().unwrap();
+        assert!(merge_mft_hint(&write, scope, &first).unwrap());
+        commit(write).unwrap();
+        let mut candidates = Vec::new();
+        assert!(
+            !query(
+                &db,
+                scope,
+                Target::Name,
+                "日本語",
+                || false,
+                |path| {
+                    candidates.push(path);
+                    true
+                },
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(candidates, [first.clone()]);
+        assert!(
+            manifest(&db.begin_read().unwrap(), scope)
+                .unwrap()
+                .is_none()
+        );
+
+        let write = db.begin_write().unwrap();
+        remove_scope_blocks(&write, scope).unwrap();
+        let mut build = Build {
+            transaction: write,
+            root: root.to_owned(),
+            scope: scope.to_vec(),
+            epoch: revision(),
+            block: Block::new(),
+            packed_path: PackedPathBuffers::default(),
+            bytes: 0,
+            catalogue_bytes: 0,
+            rows: 0,
+            blocks: 0,
+            had_preview: false,
+            started: None,
+        };
+        build
+            .push(&[Entry::new(
+                root.join("normal.txt"),
+                "normal.txt".into(),
+                EntryKind::File,
+            )])
+            .unwrap();
+        assert!(
+            build
+                .save_catalogue(b"checkpoint", [b"page".to_vec()])
+                .unwrap()
+        );
+        build.bytes += build.catalogue_bytes;
+        let complete = build
+            .write_manifest(CATALOGUE_VALID | UPDATED_FORMAT)
+            .unwrap();
+        commit(build.transaction).unwrap();
+        assert_eq!(
+            read_mft_hints(&db.begin_read().unwrap(), scope).unwrap(),
+            [first.clone()]
+        );
+
+        let write = db.begin_write().unwrap();
+        assert!(merge_mft_hint(&write, scope, &second).unwrap());
+        assert!(merge_mft_hint(&write, scope, &first).unwrap());
+        assert!(!merge_mft_hint(&write, scope, &first).unwrap());
+        commit(write).unwrap();
+        assert_eq!(
+            read_mft_hints(&db.begin_read().unwrap(), scope).unwrap(),
+            [first, second]
+        );
+        assert_eq!(
+            manifest(&db.begin_read().unwrap(), scope).unwrap(),
+            Some(complete)
+        );
+        assert_eq!(
+            read_catalogue(
+                &db,
+                scope,
+                usize::MAX,
+                || false,
+                |header, pages| {
+                    assert_eq!(header, b"checkpoint");
+                    pages.decode(|page| Some(page.to_vec()), None)
+                }
+            )
+            .unwrap()
+            .unwrap(),
+            [b"page".to_vec()]
+        );
+        let mut ordinary = Vec::new();
+        assert!(
+            query(
+                &db,
+                scope,
+                Target::Name,
+                "normal",
+                || false,
+                |path| {
+                    ordinary.push(path);
+                    true
+                },
+                None
+            )
+            .unwrap()
+        );
+        assert_eq!(ordinary, [PathBuf::from("normal.txt")]);
+
+        let write = db.begin_write().unwrap();
+        let overlay_bytes = {
+            let hints = write.open_table(MFT_HINTS).unwrap();
+            (scope.len() + hints.get(scope).unwrap().unwrap().value().len()) as u64
+        };
+        trim_mft_hints(&write, scope, complete.1 + overlay_bytes).unwrap();
+        assert!(
+            write
+                .open_table(MFT_HINTS)
+                .unwrap()
+                .get(scope)
+                .unwrap()
+                .is_some()
+        );
+        trim_mft_hints(&write, scope, complete.1 + overlay_bytes - 1).unwrap();
+        commit(write).unwrap();
+        assert!(
+            read_mft_hints(&db.begin_read().unwrap(), scope)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            manifest(&db.begin_read().unwrap(), scope).unwrap(),
+            Some(complete)
+        );
+
+        let write = db.begin_write().unwrap();
+        assert!(merge_mft_hint(&write, scope, Path::new("before-clear")).unwrap());
+        clear_tables(&write).unwrap();
+        commit(write).unwrap();
+        assert!(
+            read_mft_hints(&db.begin_read().unwrap(), scope)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            manifest(&db.begin_read().unwrap(), scope)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mft_hints_keep_only_the_most_recent_bounded_rows() {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let scope = b"bounded\0".as_slice();
+        let write = db.begin_write().unwrap();
+        let paths: Vec<_> = (0..=BLOCK_ROWS)
+            .map(|row| Path::new("folder").join(format!("{row}.txt")))
+            .collect();
+        for path in &paths {
+            assert!(merge_mft_hint(&write, scope, path).unwrap());
+        }
+        commit(write).unwrap();
+        assert!(
+            read_mft_hints(&db.begin_read().unwrap(), scope)
+                .unwrap()
+                .iter()
+                .eq(paths[1..].iter().rev())
+        );
+    }
 
     #[test]
     fn packed_disk_rows_match_eager_wire_and_bloom_across_blocks() {

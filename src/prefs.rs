@@ -24,6 +24,7 @@ use windows::{
 
 use crate::{
     app_icon_art::Colors,
+    search::SearchBackend,
     theme::{CustomPalette, CustomTheme, Role, ThemeChoice, color_value},
 };
 
@@ -482,6 +483,8 @@ pub struct Preferences {
     pub show_hidden: bool,
     pub show_system: bool,
     pub cache_search_content: bool,
+    #[serde(deserialize_with = "read_search_backend")]
+    pub(crate) search_backend: SearchBackend,
     #[serde(deserialize_with = "read_search_index_memory_mib")]
     pub search_index_memory_mib: u32,
     #[serde(deserialize_with = "read_search_index_disk_gib")]
@@ -549,6 +552,7 @@ impl Default for Preferences {
             show_hidden: false,
             show_system: false,
             cache_search_content: false,
+            search_backend: SearchBackend::default(),
             search_index_memory_mib: crate::search::DEFAULT_INDEX_MEMORY_MIB,
             search_index_disk_gib: crate::search::DEFAULT_DISK_INDEX_GIB,
             watch_search_after_exit: false,
@@ -761,6 +765,13 @@ impl Drop for Writer {
     }
 }
 
+fn read_search_backend<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SearchBackend, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 fn read_search_index_memory_mib<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<u32, D::Error> {
@@ -927,6 +938,36 @@ mod tests {
         let serialized = serde_json::to_vec(&prefs).unwrap();
         let restored: Preferences = serde_json::from_slice(&serialized).unwrap();
         assert!(restored.cache_search_content);
+    }
+
+    #[test]
+    fn search_backend_defaults_and_preserves_the_selected_mode() {
+        for (json, mode, stored) in [
+            ("{}", SearchBackend::Directory, "directory"),
+            (
+                r#"{"search_backend":"directory"}"#,
+                SearchBackend::Directory,
+                "directory",
+            ),
+            (r#"{"search_backend":"mft"}"#, SearchBackend::Mft, "mft"),
+            (
+                r#"{"search_backend":"unknown"}"#,
+                SearchBackend::Directory,
+                "directory",
+            ),
+            (
+                r#"{"search_backend":null}"#,
+                SearchBackend::Directory,
+                "directory",
+            ),
+        ] {
+            let prefs: Preferences = serde_json::from_str(json).unwrap();
+            assert_eq!(prefs.search_backend, mode);
+            let saved = serde_json::to_value(&prefs).unwrap();
+            assert_eq!(saved["search_backend"], stored);
+            let restored: Preferences = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.search_backend, mode);
+        }
     }
 
     #[test]
