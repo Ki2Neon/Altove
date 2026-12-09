@@ -3001,9 +3001,8 @@ impl<'snapshot> SubtreeProof<'snapshot, '_> {
             if !delta::same_key(saved, &entry) || ids.is_some_and(|ids| Some(ids[index]) != id) {
                 return Ok(None);
             }
-            if (saved.metadata() != &entry.metadata || !self.overrides.is_empty())
-                && self.overrides.get(&entry.path).unwrap_or(saved.metadata()) != &entry.metadata
-            {
+            let base_metadata = saved.metadata();
+            if self.overrides.get(&entry.path).unwrap_or(&base_metadata) != &entry.metadata {
                 let bytes =
                     size_of::<(PathBuf, EntryMetadata)>() + entry.path.as_os_str().len() + 1;
                 let old = self.metadata_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -3087,11 +3086,11 @@ impl Snapshot {
         changes.insert(parent.to_path_buf(), delta);
     }
 
-    fn update_metadata_at(&mut self, path: &Path, base: &EntryMetadata, metadata: EntryMetadata) {
-        let latest = self.metadata.get(path).unwrap_or(base);
+    fn update_metadata_at(&mut self, path: &Path, base: EntryMetadata, metadata: EntryMetadata) {
+        let latest = self.metadata.get(path).unwrap_or(&base);
         if &metadata != latest {
             let overrides = Arc::make_mut(&mut self.metadata);
-            if &metadata == base {
+            if metadata == base {
                 overrides.remove(path);
             } else {
                 overrides.insert(path.to_owned(), metadata);
@@ -3837,7 +3836,7 @@ fn can_descend(entry: &Entry) -> bool {
 }
 
 fn row_can_descend(entry: RowRef<'_>) -> bool {
-    entry.kind() == EntryKind::Directory && !entry.metadata().is_reparse_point()
+    entry.kind() == EntryKind::Directory && entry.attributes() & browser::REPARSE_POINT == 0
 }
 
 fn traversable_path(entry: RowRef<'_>) -> Option<&Path> {

@@ -5,6 +5,7 @@ use std::{
     ops::Range,
     path::Path,
     sync::{Arc, Weak},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use rayon::iter::Either;
@@ -31,9 +32,21 @@ struct PackedListing {
 struct PackedRow {
     name_start: u32,
     directory: Option<NonZeroU32>,
+    attributes: u32,
     kind: EntryKind,
-    metadata: EntryMetadata,
+    detail_flags: u8,
+    details: PackedDetails,
 }
+
+struct PackedDetails {
+    created: SystemTime,
+    modified: SystemTime,
+    size: u64,
+}
+
+const HAS_CREATED: u8 = 1;
+const HAS_MODIFIED: u8 = 2;
+const HAS_SIZE: u8 = 4;
 
 impl PackedListing {
     fn name(&self, index: usize) -> &OsStr {
@@ -101,11 +114,21 @@ impl ListingBuilder {
             self.directory_bytes += directory_key_memory(&path);
             self.directories.push(path);
         }
+        let metadata = row.metadata;
+        let detail_flags = (u8::from(metadata.created.is_some()) * HAS_CREATED)
+            | (u8::from(metadata.modified.is_some()) * HAS_MODIFIED)
+            | (u8::from(metadata.size.is_some()) * HAS_SIZE);
         self.rows.push(PackedRow {
             name_start,
             directory,
+            attributes: metadata.attributes,
             kind: row.kind,
-            metadata: row.metadata,
+            detail_flags,
+            details: PackedDetails {
+                created: metadata.created.unwrap_or(UNIX_EPOCH),
+                modified: metadata.modified.unwrap_or(UNIX_EPOCH),
+                size: metadata.size.unwrap_or_default(),
+            },
         });
         Some(())
     }
@@ -284,13 +307,25 @@ impl<'a> RowRef<'a> {
     }
 
     pub(super) fn attributes(self) -> u32 {
-        self.metadata().attributes
+        match self.0 {
+            RowSource::Dense(entry) => entry.metadata.attributes,
+            RowSource::Packed(listing, index) => listing.rows[index].attributes,
+        }
     }
 
-    pub(super) fn metadata(self) -> &'a EntryMetadata {
+    pub(super) fn metadata(self) -> EntryMetadata {
         match self.0 {
-            RowSource::Dense(entry) => &entry.metadata,
-            RowSource::Packed(listing, index) => &listing.rows[index].metadata,
+            RowSource::Dense(entry) => entry.metadata.clone(),
+            RowSource::Packed(listing, index) => {
+                let row = &listing.rows[index];
+                let details = &row.details;
+                EntryMetadata {
+                    created: (row.detail_flags & HAS_CREATED != 0).then_some(details.created),
+                    modified: (row.detail_flags & HAS_MODIFIED != 0).then_some(details.modified),
+                    size: (row.detail_flags & HAS_SIZE != 0).then_some(details.size),
+                    attributes: row.attributes,
+                }
+            }
         }
     }
 
@@ -356,7 +391,7 @@ impl<'a> RowRef<'a> {
                 path: self.path().into_owned(),
                 name: self.name().to_owned(),
                 kind: self.kind(),
-                metadata: self.metadata().clone(),
+                metadata: self.metadata(),
             },
         }
     }
@@ -367,7 +402,7 @@ impl PartialEq<&Entry> for RowRef<'_> {
     fn eq(&self, other: &&Entry) -> bool {
         self.name() == other.name
             && self.kind() == other.kind
-            && self.metadata() == &other.metadata
+            && self.metadata() == other.metadata
             && self.path().as_ref() == other.path
     }
 }
@@ -574,7 +609,7 @@ fn packed_listing_preserves_names_paths_and_metadata() {
         let expected = parent.join(std::ffi::OsString::from_wide(name));
         assert!(row.name().encode_wide().eq(name.iter().copied()));
         assert_eq!(row.kind(), *kind);
-        assert_eq!(row.metadata(), &file_metadata);
+        assert_eq!(row.metadata(), file_metadata);
         assert_eq!(row.path().as_ref(), expected);
         if *kind == EntryKind::Directory {
             assert_eq!(row.directory_path(), Some(expected.as_path()));
@@ -630,5 +665,52 @@ fn packed_listing_append_keeps_separate_names_and_directory_offsets() {
             merged.get(index + 1).unwrap().directory_path(),
             Some(parent.join(directory).as_path())
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn packed_rows_preserve_optional_values_and_attributes() {
+    use std::time::Duration;
+
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    {
+        assert_eq!(size_of::<PackedRow>(), 40);
+        assert_eq!(size_of::<PackedDetails>(), 24);
+    }
+    let cases = [
+        EntryMetadata::default(),
+        EntryMetadata {
+            created: Some(UNIX_EPOCH),
+            modified: None,
+            size: Some(0),
+            attributes: crate::browser::REPARSE_POINT,
+        },
+        EntryMetadata {
+            created: UNIX_EPOCH.checked_sub(Duration::from_secs(1)),
+            modified: UNIX_EPOCH.checked_add(Duration::from_secs(1)),
+            size: Some(u64::MAX),
+            attributes: u32::MAX,
+        },
+    ];
+    let root = Path::new("directory");
+    let mut listing = ListingBuilder::new(root);
+    for metadata in &cases {
+        let mut page = ListingBuilder::with_capacity(root, 1);
+        page.push(DirectoryRow {
+            name: DirectoryName::Os(OsStr::new("file")),
+            kind: EntryKind::File,
+            metadata: metadata.clone(),
+            file_id: None,
+        })
+        .unwrap();
+        listing.append(page).unwrap();
+    }
+    let allocation = listing.memory();
+    let listing = listing.finish();
+    assert!(listing.memory() <= allocation);
+    for (row, expected) in listing.iter().zip(cases) {
+        assert_eq!(row.attributes(), expected.attributes);
+        assert_eq!(row.metadata(), expected);
     }
 }

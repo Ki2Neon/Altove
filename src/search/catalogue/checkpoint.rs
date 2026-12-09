@@ -141,12 +141,13 @@ fn records<'a>(
                 };
                 let flags_offset = output.len();
                 output.push(0);
-                if let Some(size) = row.metadata().size {
+                let metadata = row.metadata();
+                if let Some(size) = metadata.size {
                     flags |= HAS_SIZE;
                     output.extend_from_slice(&size.to_le_bytes());
                 }
-                flags |= time(&mut output, row.metadata().created) << CREATED_SHIFT;
-                flags |= time(&mut output, row.metadata().modified) << MODIFIED_SHIFT;
+                flags |= time(&mut output, metadata.created) << CREATED_SHIFT;
+                flags |= time(&mut output, metadata.modified) << MODIFIED_SHIFT;
                 output[flags_offset] = flags;
                 string(&mut output, row.name());
             }
@@ -1251,13 +1252,9 @@ mod tests {
         let continued = restored.rows.get(PAGE_ROWS).unwrap();
         assert_eq!(continued.directory_path(), Some(last_dir.as_path()));
         assert!(continued.as_entry().is_none());
-        assert!(std::ptr::eq(
-            continued.metadata(),
-            restored.directories[root]
-                .get(PAGE_ROWS)
-                .unwrap()
-                .metadata()
-        ));
+        let saved = restored.directories[root].get(PAGE_ROWS).unwrap();
+        assert!(std::ptr::eq(continued.name(), saved.name()));
+        assert_eq!(continued.metadata(), saved.metadata());
         assert_eq!(
             restored.memory,
             restored
