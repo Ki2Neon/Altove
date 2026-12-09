@@ -21,6 +21,8 @@ public static partial class Scenarios
         @"(?m)^altove_perf search_pipeline ([0-9.]+) ([0-9.]+) ([0-9.]+) ([0-9.]+) ([0-9]+)\r?$");
     private static readonly Regex SearchRestore = new(
         @"(?m)^altove_perf search_checkpoint_restored ([0-9.]+) ([0-9]+)\r?$");
+    private static readonly Regex MftPrepare = new(
+        @"(?m)^altove_perf search_mft_prepare (ready|unavailable) [0-9]+(?:\.[0-9]+)?\r?$");
 
     private sealed record ParallelRenderCase(string Id, string Query, bool Regex, int Rows);
     private sealed record ParallelRenderFixture(
@@ -36,6 +38,7 @@ public static partial class Scenarios
             ?? throw new InvalidOperationException("The parallel render workload is missing.");
         var workload = JsonSerializer.Deserialize<ParallelRenderFixture>(File.ReadAllText(workloadPath))
             ?? throw new InvalidOperationException("The parallel render workload is empty.");
+        string? mftExperiment = Environment.GetEnvironmentVariable("ALTOVE_TEST_MFT_FINAL");
         var single = new ParallelRenderCase(workload.Id, workload.Query, workload.Regex, workload.Rows);
         ParallelRenderCase[] cases = workload.Queries ?? new[] { single };
         bool grouped = workload.Queries != null;
@@ -84,6 +87,16 @@ public static partial class Scenarios
             string modeMarker = $"altove_perf search_parallel_mode {workload.Mode}";
             if (!desktop.ReadStandardError().Split('\n').Any(line => line.TrimEnd('\r') == modeMarker))
                 throw new InvalidOperationException($"Missing benchmark mode marker '{modeMarker}'. Build with --features search-perf.");
+            if (workload.SearchBackend == "mft" && mftExperiment == "prepared")
+            {
+                long started = Stopwatch.GetTimestamp();
+                while (!MftPrepare.IsMatch(desktop.ReadStandardError()))
+                {
+                    if (Stopwatch.GetElapsedTime(started) >= TimeSpan.FromSeconds(40))
+                        throw new TimeoutException("The MFT preparation did not report its outcome before input.");
+                    Thread.Sleep(20);
+                }
+            }
         }
 
         bool RowText(VisualFrame frame, int row)
@@ -290,7 +303,7 @@ public static partial class Scenarios
                 throw new InvalidOperationException("The original watcher did not survive the restart.");
         }
         if (workload.Phases.Contains("warm")) samples.Add(MeasureWarm(single, artifacts));
-        if (workload.SearchBackend == "mft")
+        if (workload.SearchBackend == "mft" && mftExperiment is not ("1" or "prepared"))
             WaitForState(() => desktop.ReadStandardError().Contains("altove_perf search_mft_layout "),
                 "The MFT layout did not report before the private Altove process closed.");
         RequireCleanExit(desktop, closeTimeout);

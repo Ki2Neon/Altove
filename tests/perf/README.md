@@ -155,6 +155,12 @@ cargo build --locked --release --features search-perf --target-dir target/search
 & ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -Binary ./target/search-perf-build/release/altove.exe
 ```
 
+`-CompareMftPrepared` も指定すると、MFT の準備が完了または利用不可と判定された後に入力を開始する。準備時間は `mft_prepare_ms` として記録し、入力から確定描画までの時間と分けて集計する。`ready` と件数の合う `search_mft_final prepared` を順に確認できた試行だけを、準備済み MFT の1秒判定に含める。ライブ MFT に戻った試行は `mft_live_fallback`、フォルダー列挙に戻った試行は `directory_fallback` として、順位の照合と時間を記録する。
+
+```powershell
+& ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -CompareMftPrepared -Binary ./target/search-perf-build/release/altove.exe
+```
+
 常駐索引を使える設定では、計測ログに `search_mft_resident_built`（構築時間、行数、バイト数）と `search_mft_resident_query`（候補探索時間、親ディレクトリの照合試行数）が残る。構築済みの通常索引を使える検索は MFT の候補探索を省く。`-CompareMft` は検索ごとにプロセスを起動し直す。実データの常駐索引候補は下の全件監査、検索間の再利用は `search::mft::warm::tests` で確認する。
 
 ### C:\ で MFT の検索結果を全件照合

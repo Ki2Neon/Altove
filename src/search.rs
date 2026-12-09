@@ -559,6 +559,11 @@ pub fn invalidate_scope(path: &Path) {
 }
 
 pub(crate) fn prepare_nested(root: PathBuf, options: ListingOptions) {
+    #[cfg(all(windows, feature = "search-perf"))]
+    if mft_experiment_mode() == Some(MftExperiment::Prepared) && mft_preview_enabled() {
+        mft::prepare_experimental(root, options);
+        return;
+    }
     catalogue::prewarm(root, options);
 }
 
@@ -804,9 +809,11 @@ fn classify(shared: &Shared) {
 fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
     while let Some(request) = next(shared, lane) {
         #[cfg(all(windows, feature = "search-perf"))]
-        let try_mft_final = matches!(lane, Lane::Local) && mft_final_requested(&request);
+        let suppress_mft_preview = matches!(lane, Lane::Local)
+            && (mft_final_requested(&request)
+                || mft_experiment_mode() == Some(MftExperiment::Prepared));
         #[cfg(not(all(windows, feature = "search-perf")))]
-        let try_mft_final = false;
+        let suppress_mft_preview = false;
         let (candidate_preview, allow_live_preview) = match &request.source {
             Source::Tree { root, options }
                 if matches!(lane, Lane::Local)
@@ -817,13 +824,14 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
                 let mft = request.spec.target == Target::Name
                     && mft_preview_enabled()
                     && mft_access_available();
-                let preview = (saved != disk_index::SavedPreview::None || (mft && !try_mft_final))
+                let preview = (saved != disk_index::SavedPreview::None
+                    || (mft && !suppress_mft_preview))
                     .then(|| {
                         preview_index::schedule(
                             &request,
                             sender,
                             saved != disk_index::SavedPreview::None,
-                            mft && !try_mft_final,
+                            mft && !suppress_mft_preview,
                         )
                     })
                     .flatten();
@@ -984,7 +992,8 @@ fn execute(
     #[cfg(all(windows, feature = "search-perf"))]
     if !remote
         && mft_final_requested(request)
-        && let Some(outcome) = experimental_mft_outcome(request, &query, &prepared)
+        && let Some(mode) = mft_experiment_mode()
+        && let Some(outcome) = experimental_mft_outcome(request, &query, &prepared, mode)
     {
         return Some(outcome);
     }
@@ -1117,11 +1126,26 @@ fn execute(
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MftExperiment {
+    Live,
+    Prepared,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+fn mft_experiment_mode() -> Option<MftExperiment> {
+    static MODE: LazyLock<Option<MftExperiment>> =
+        LazyLock::new(|| match std::env::var("ALTOVE_TEST_MFT_FINAL").as_deref() {
+            Ok("1") => Some(MftExperiment::Live),
+            Ok("prepared") => Some(MftExperiment::Prepared),
+            _ => None,
+        });
+    *MODE
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
 fn mft_final_requested(request: &Request) -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("ALTOVE_TEST_MFT_FINAL").is_some_and(|value| value == "1")
-    });
-    *ENABLED
+    mft_experiment_mode().is_some()
         && mft_preview_enabled()
         && request.spec.target == Target::Name
         && request.spec.filter.is_empty()
@@ -1133,7 +1157,12 @@ fn mft_final_requested(request: &Request) -> bool {
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
-fn experimental_mft_outcome(request: &Request, term: &str, prepared: &Prepared) -> Option<Outcome> {
+fn experimental_mft_outcome(
+    request: &Request,
+    term: &str,
+    prepared: &Prepared,
+    mode: MftExperiment,
+) -> Option<Outcome> {
     let (Source::Tree { root, options }, Prepared::Name(plan @ MatchPlan::Terms { .. })) =
         (&request.source, prepared)
     else {
@@ -1143,8 +1172,14 @@ fn experimental_mft_outcome(request: &Request, term: &str, prepared: &Prepared) 
     let stop = || {
         request.cancelled.load(Ordering::Relaxed) || started.elapsed() >= Duration::from_millis(900)
     };
-    let candidate =
-        mft::experimental_exact(root, *options, term, !request.options.match_case, &stop);
+    let candidate = mft::experimental_exact(
+        root,
+        *options,
+        term,
+        !request.options.match_case,
+        mode == MftExperiment::Prepared,
+        &stop,
+    );
     let Some(candidate) = candidate.filter(|_| !stop()) else {
         if !request.cancelled.load(Ordering::Relaxed) {
             eprintln!("altove_perf search_mft_final fallback proof_unavailable");
@@ -1166,7 +1201,11 @@ fn experimental_mft_outcome(request: &Request, term: &str, prepared: &Prepared) 
     let entries: Vec<_> = candidate.into_iter().collect();
     let count = entries.len();
     let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-    eprintln!("altove_perf search_mft_final complete {count}");
+    let signal = match mode {
+        MftExperiment::Live => "complete",
+        MftExperiment::Prepared => "prepared",
+    };
+    eprintln!("altove_perf search_mft_final {signal} {count}");
     eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {count}");
     Some(Outcome {
         entries,

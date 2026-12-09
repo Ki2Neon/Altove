@@ -60,13 +60,20 @@ use crate::{
 use super::native;
 
 const WORKER: &str = "--search-mft-worker";
-const READY: &[u8; 4] = b"MFR3";
-const QUERY: &[u8; 4] = b"MFQ3";
+const READY: &[u8; 4] = b"MFR4";
+const QUERY: &[u8; 4] = b"MFQ4";
 const END: u8 = 0;
 const PATH: u8 = 1;
 #[cfg(feature = "search-perf")]
 const EXACT_COMPLETE: u8 = 2;
+#[cfg(feature = "search-perf")]
+const EXACT_PREPARED: u8 = 3;
+#[cfg(any(test, feature = "search-perf"))]
 const EXACT_REQUEST: u8 = 1 << 3;
+#[cfg(any(test, feature = "search-perf"))]
+const PREPARE_EXACT_REQUEST: u8 = 2 << 3;
+#[cfg(any(test, feature = "search-perf"))]
+const PREPARED_EXACT_REQUEST: u8 = 3 << 3;
 const MAX_PATH_UNITS: usize = 32_767;
 const MAX_LITERAL_BYTES: usize = 1_024;
 const REQUEST_HEADER: usize = QUERY.len() + 5 + size_of::<u32>();
@@ -76,6 +83,10 @@ const READY_TIMEOUT_MS: u32 = 5_000;
 const REQUEST_TIME: Duration = Duration::from_millis(1_700);
 #[cfg(feature = "search-perf")]
 const EXACT_REQUEST_TIME: Duration = Duration::from_millis(825);
+#[cfg(feature = "search-perf")]
+const PREPARE_EXACT_TIME: Duration = Duration::from_secs(30);
+#[cfg(feature = "search-perf")]
+const PREPARE_REPLY_TIMEOUT_MS: u32 = 32_000;
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static CONNECTING: AtomicBool = AtomicBool::new(false);
@@ -128,11 +139,14 @@ impl Session {
     }
 
     #[cfg(feature = "search-perf")]
-    fn query_exact(
+    fn single_reply<T>(
         &self,
         request: &[u8],
         stop: &impl Fn() -> bool,
-    ) -> io::Result<Option<Option<PathBuf>>> {
+        reply: &mut [u8],
+        timeout_ms: Option<u32>,
+        decode: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
         let Ok(_exchange) = self.exchange.try_lock() else {
             return Ok(None);
         };
@@ -141,15 +155,20 @@ impl Session {
         }
         let pipe = startup::raw(&self.pipe);
         startup::write(pipe, request)?;
-        let mut reply = vec![0; MAX_REPLY_BYTES];
-        let size = startup::read(pipe, &mut reply)?;
-        let result = decode_exact_reply(reply.get(..size).ok_or_else(protocol_error)?)?;
+        let size = if let Some(timeout) = timeout_ms {
+            startup::overlapped(pipe, Some(timeout), |state| unsafe {
+                ReadFile(pipe, Some(&mut *reply), None, Some(state))
+            })?
+        } else {
+            startup::read(pipe, reply)?
+        };
+        let result = decode(reply.get(..size).ok_or_else(protocol_error)?)?;
         // Read the one terminal message even when the request was cancelled
         // after writing it so the next owner starts at a clean boundary.
         if stop() || !self.active() {
             return Ok(None);
         }
-        Ok(result)
+        Ok(Some(result))
     }
 }
 
@@ -237,10 +256,71 @@ pub(super) fn exact_candidate(
     ignore_case: bool,
     stop: impl Fn() -> bool,
 ) -> Option<Option<PathBuf>> {
+    request_exact(root, options, term, ignore_case, stop, QueryKind::Exact)
+}
+
+#[cfg(feature = "search-perf")]
+pub(super) fn prepare_exact(root: &Path, options: ListingOptions, stop: impl Fn() -> bool) -> bool {
+    let Some(session) = current_session() else {
+        return false;
+    };
+    let Some(request) = encode_request(
+        root,
+        "",
+        false,
+        options,
+        mft_resident_budget_mib(),
+        QueryKind::PrepareExact,
+    ) else {
+        return false;
+    };
+    match session.single_reply(
+        &request,
+        &stop,
+        &mut [0],
+        Some(PREPARE_REPLY_TIMEOUT_MS),
+        decode_prepare_reply,
+    ) {
+        Ok(prepared) if session.active() => prepared.unwrap_or(false),
+        _ => {
+            retire_session(&session);
+            false
+        }
+    }
+}
+
+#[cfg(feature = "search-perf")]
+pub(super) fn prepared_exact_candidate(
+    root: &Path,
+    options: ListingOptions,
+    term: &str,
+    ignore_case: bool,
+    stop: impl Fn() -> bool,
+) -> Option<Option<PathBuf>> {
+    request_exact(
+        root,
+        options,
+        term,
+        ignore_case,
+        stop,
+        QueryKind::PreparedExact,
+    )
+}
+
+#[cfg(feature = "search-perf")]
+fn request_exact(
+    root: &Path,
+    options: ListingOptions,
+    term: &str,
+    ignore_case: bool,
+    stop: impl Fn() -> bool,
+    kind: QueryKind,
+) -> Option<Option<PathBuf>> {
     let session = current_session()?;
-    let request = encode_request(root, term, ignore_case, options, 0, QueryKind::Exact)?;
-    match session.query_exact(&request, &stop) {
-        Ok(result) if session.active() => result,
+    let request = encode_request(root, term, ignore_case, options, 0, kind)?;
+    let mut reply = vec![0; MAX_REPLY_BYTES];
+    match session.single_reply(&request, &stop, &mut reply, None, decode_exact_reply) {
+        Ok(result) if session.active() => result.flatten(),
         _ => {
             retire_session(&session);
             None
@@ -399,17 +479,34 @@ fn serve_query(
 ) -> io::Result<()> {
     let wait = REQUEST_TIME;
     #[cfg(feature = "search-perf")]
-    let wait = if request.kind == QueryKind::Exact {
-        EXACT_REQUEST_TIME
-    } else {
-        wait
+    let wait = match request.kind {
+        QueryKind::Preview => wait,
+        QueryKind::Exact | QueryKind::PreparedExact => EXACT_REQUEST_TIME,
+        QueryKind::PrepareExact => PREPARE_EXACT_TIME,
     };
     let deadline = Instant::now() + wait;
     let stop =
         || Instant::now() >= deadline || unsafe { WaitForSingleObject(gui, 0) } != WAIT_TIMEOUT;
     #[cfg(feature = "search-perf")]
-    if request.kind == QueryKind::Exact {
-        let result = super::exact::complete(
+    if request.kind == QueryKind::PrepareExact {
+        let prepared = super::exact::prepare(&request.root, request.resident_budget, &stop, token);
+        return startup::write(
+            pipe,
+            &[if prepared && !stop() {
+                EXACT_PREPARED
+            } else {
+                END
+            }],
+        );
+    }
+    #[cfg(feature = "search-perf")]
+    if matches!(request.kind, QueryKind::Exact | QueryKind::PreparedExact) {
+        let complete = if request.kind == QueryKind::Exact {
+            super::exact::complete
+        } else {
+            super::exact::complete_prepared
+        };
+        let result = complete(
             &request.root,
             request.options,
             request.literal,
@@ -459,6 +556,15 @@ fn serve_query(
         return Err(error);
     }
     startup::write(pipe, &[END])
+}
+
+#[cfg(feature = "search-perf")]
+fn decode_prepare_reply(frame: &[u8]) -> io::Result<bool> {
+    match frame {
+        [END] => Ok(false),
+        [EXACT_PREPARED] => Ok(true),
+        _ => Err(protocol_error()),
+    }
 }
 
 #[cfg(feature = "search-perf")]
@@ -691,6 +797,49 @@ enum QueryKind {
     Preview,
     #[cfg(feature = "search-perf")]
     Exact,
+    #[cfg(feature = "search-perf")]
+    PrepareExact,
+    #[cfg(feature = "search-perf")]
+    PreparedExact,
+}
+
+impl QueryKind {
+    fn from_flags(flags: u8) -> Option<Self> {
+        match flags & !7 {
+            0 => Some(Self::Preview),
+            #[cfg(feature = "search-perf")]
+            EXACT_REQUEST => Some(Self::Exact),
+            #[cfg(feature = "search-perf")]
+            PREPARE_EXACT_REQUEST => Some(Self::PrepareExact),
+            #[cfg(feature = "search-perf")]
+            PREPARED_EXACT_REQUEST => Some(Self::PreparedExact),
+            _ => None,
+        }
+    }
+
+    fn flag(self) -> u8 {
+        match self {
+            Self::Preview => 0,
+            #[cfg(feature = "search-perf")]
+            Self::Exact => EXACT_REQUEST,
+            #[cfg(feature = "search-perf")]
+            Self::PrepareExact => PREPARE_EXACT_REQUEST,
+            #[cfg(feature = "search-perf")]
+            Self::PreparedExact => PREPARED_EXACT_REQUEST,
+        }
+    }
+
+    fn valid_body(self, literal: &str, resident_budget: usize, ignore_case: bool) -> bool {
+        #[cfg(not(feature = "search-perf"))]
+        let _ = (resident_budget, ignore_case);
+        match self {
+            Self::Preview => !literal.is_empty(),
+            #[cfg(feature = "search-perf")]
+            Self::Exact | Self::PreparedExact => resident_budget == 0 && valid_exact_term(literal),
+            #[cfg(feature = "search-perf")]
+            Self::PrepareExact => literal.is_empty() && resident_budget > 0 && !ignore_case,
+        }
+    }
 }
 
 struct Request<'a> {
@@ -723,24 +872,18 @@ fn encode_request(
     resident_budget_mib: u32,
     kind: QueryKind,
 ) -> Option<Vec<u8>> {
-    resident_budget_bytes(resident_budget_mib)?;
+    let resident_budget = resident_budget_bytes(resident_budget_mib)?;
     let units = root.as_os_str().encode_wide();
     let count = units.clone().count();
     if !root.is_absolute()
         || count > MAX_PATH_UNITS
-        || !(1..=MAX_LITERAL_BYTES).contains(&literal.len())
+        || literal.len() > MAX_LITERAL_BYTES
+        || !kind.valid_body(literal, resident_budget, ignore_case)
         || units.clone().any(|unit| unit == 0)
     {
         return None;
     }
-    let mode = match kind {
-        QueryKind::Preview => 0,
-        #[cfg(feature = "search-perf")]
-        QueryKind::Exact if resident_budget_mib == 0 && valid_exact_term(literal) => EXACT_REQUEST,
-        #[cfg(feature = "search-perf")]
-        QueryKind::Exact => return None,
-    };
-    let flags = mode
+    let flags = kind.flag()
         | u8::from(ignore_case)
         | (u8::from(options.show_hidden) << 1)
         | (u8::from(options.show_system) << 2);
@@ -763,10 +906,8 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
     let resident_budget = resident_budget_bytes(u32::from_le_bytes(*budget_mib))?;
     let count = usize::from(u16::from_le_bytes([*low, *high]));
     let literal_bytes = usize::from(u16::from_le_bytes([*literal_low, *literal_high]));
-    if *flags & !(EXACT_REQUEST | 7) != 0
-        || count > MAX_PATH_UNITS
-        || !(1..=MAX_LITERAL_BYTES).contains(&literal_bytes)
-    {
+    let kind = QueryKind::from_flags(*flags)?;
+    if count > MAX_PATH_UNITS || literal_bytes > MAX_LITERAL_BYTES {
         return None;
     }
     let (path, literal) = payload.split_at_checked(count * 2)?;
@@ -778,20 +919,14 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
         return None;
     }
     let literal = std::str::from_utf8(literal).ok()?;
-    #[cfg(feature = "search-perf")]
-    let kind = match *flags & EXACT_REQUEST {
-        0 => QueryKind::Preview,
-        EXACT_REQUEST if resident_budget == 0 && valid_exact_term(literal) => QueryKind::Exact,
-        _ => return None,
-    };
-    #[cfg(not(feature = "search-perf"))]
-    if *flags & EXACT_REQUEST != 0 {
+    let ignore_case = *flags & 1 != 0;
+    if !kind.valid_body(literal, resident_budget, ignore_case) {
         return None;
     }
     Some(Request {
         root,
         literal,
-        ignore_case: *flags & 1 != 0,
+        ignore_case,
         options: ListingOptions {
             show_hidden: *flags & 2 != 0,
             show_system: *flags & 4 != 0,
@@ -881,10 +1016,10 @@ mod tests {
             .is_none()
         );
         let mut malformed = request.clone();
-        malformed[..QUERY.len()].copy_from_slice(b"MFQ2");
+        malformed[..QUERY.len()].copy_from_slice(b"MFQ3");
         assert!(decode_request(&malformed).is_none());
         malformed = request.clone();
-        malformed[QUERY.len()] = EXACT_REQUEST << 1;
+        malformed[QUERY.len()] = PREPARED_EXACT_REQUEST << 1;
         assert!(decode_request(&malformed).is_none());
         malformed = request;
         malformed.push(0);
@@ -944,8 +1079,19 @@ mod tests {
     fn mft_broker_exact_request_requires_performance_build() {
         let root = Path::new(r"C:\");
         let options = ListingOptions::default();
-        let mut frame = encode_request(root, "name", true, options, 0, QueryKind::Preview).unwrap();
-        frame[QUERY.len()] |= EXACT_REQUEST;
+        for mode in [EXACT_REQUEST, PREPARED_EXACT_REQUEST] {
+            let mut frame =
+                encode_request(root, "name", true, options, 0, QueryKind::Preview).unwrap();
+            frame[QUERY.len()] |= mode;
+            assert_eq!(
+                decode_request(&frame).is_some(),
+                cfg!(feature = "search-perf")
+            );
+        }
+        let mut frame = encode_request(root, "x", false, options, 1, QueryKind::Preview).unwrap();
+        frame[QUERY.len()] |= PREPARE_EXACT_REQUEST;
+        frame[QUERY.len() + 3..QUERY.len() + 5].fill(0);
+        frame.pop();
         assert_eq!(
             decode_request(&frame).is_some(),
             cfg!(feature = "search-perf")
@@ -972,6 +1118,62 @@ mod tests {
             frame[QUERY.len()] |= EXACT_REQUEST;
             assert!(decode_request(&frame).is_none());
         }
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_broker_prepare_and_prepared_requests_have_distinct_bodies() {
+        let root = Path::new(r"C:\資料");
+        let options = ListingOptions::default();
+        let prepared =
+            encode_request(root, "name", true, options, 0, QueryKind::PreparedExact).unwrap();
+        let decoded = decode_request(&prepared).unwrap();
+        assert_eq!(decoded.kind, QueryKind::PreparedExact);
+        assert_eq!(decoded.literal, "name");
+        assert!(encode_request(root, "", false, options, 0, QueryKind::PreparedExact).is_none());
+        assert!(encode_request(root, "name", true, options, 1, QueryKind::PreparedExact).is_none());
+
+        let mut prepare =
+            encode_request(root, "", false, options, 1, QueryKind::PrepareExact).unwrap();
+        let decoded = decode_request(&prepare).unwrap();
+        assert_eq!(decoded.kind, QueryKind::PrepareExact);
+        assert_eq!(decoded.literal, "");
+        assert_eq!(decoded.resident_budget, 1_024 * 1_024);
+        for (term, ignore_case, budget) in [("name", false, 1), ("", true, 1), ("", false, 0)] {
+            assert!(
+                encode_request(
+                    root,
+                    term,
+                    ignore_case,
+                    options,
+                    budget,
+                    QueryKind::PrepareExact
+                )
+                .is_none()
+            );
+        }
+        prepare[QUERY.len()] |= 1;
+        assert!(decode_request(&prepare).is_none());
+        prepare[QUERY.len()] &= !1;
+        prepare[REQUEST_HEADER - size_of::<u32>()..REQUEST_HEADER].fill(0);
+        assert!(decode_request(&prepare).is_none());
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_broker_prepare_acknowledgement_is_distinct_from_authoritative_results() {
+        assert!(decode_prepare_reply(&[EXACT_PREPARED]).unwrap());
+        assert!(!decode_prepare_reply(&[END]).unwrap());
+        for malformed in [
+            vec![],
+            vec![EXACT_COMPLETE],
+            vec![PATH],
+            vec![EXACT_PREPARED, 0],
+            vec![END, 0],
+        ] {
+            assert!(decode_prepare_reply(&malformed).is_err());
+        }
+        assert!(decode_exact_reply(&[EXACT_PREPARED]).is_err());
     }
 
     #[cfg(feature = "search-perf")]

@@ -10,6 +10,16 @@ use std::{
 use crate::browser::ListingOptions;
 
 #[cfg(all(windows, feature = "search-perf"))]
+use std::{
+    os::windows::io::OwnedHandle,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[cfg(all(windows, feature = "search-perf"))]
 pub(super) mod audit;
 #[cfg(windows)]
 mod broker;
@@ -44,7 +54,7 @@ pub(super) fn available() -> bool {
 pub(super) fn release_access() {
     #[cfg(windows)]
     {
-        native::clear_resident();
+        clear_resident();
         broker::release_access();
     }
 }
@@ -52,6 +62,14 @@ pub(super) fn release_access() {
 pub(super) fn clear_resident() {
     #[cfg(windows)]
     native::clear_resident();
+    #[cfg(all(windows, feature = "search-perf"))]
+    {
+        let mut current = EXPERIMENT_PREPARATION.lock().unwrap();
+        if let Some(preparation) = current.take() {
+            preparation.cancelled.store(true, Ordering::Release);
+        }
+        exact::clear_prepared();
+    }
 }
 
 pub(crate) fn run_worker(arguments: &mut Peekable<impl Iterator<Item = OsString>>) -> bool {
@@ -87,7 +105,7 @@ pub(super) fn candidates(
 pub(super) use native::is_elevated;
 
 #[cfg(all(windows, feature = "search-perf"))]
-use native::{AuditInventory, AuditName, audit_names};
+use native::{AuditInventory, AuditName, audit_names, capture_resident, query_resident};
 
 #[cfg(all(windows, feature = "search-perf"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,14 +116,95 @@ enum AuditMode {
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
+struct ExperimentPreparation {
+    root: PathBuf,
+    cancelled: AtomicBool,
+    ready: AtomicBool,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+static EXPERIMENT_PREPARATION: Mutex<Option<Arc<ExperimentPreparation>>> = Mutex::new(None);
+
+#[cfg(all(windows, feature = "search-perf"))]
+fn direct_experiment_token() -> Option<&'static OwnedHandle> {
+    static TOKEN: LazyLock<Option<OwnedHandle>> = LazyLock::new(|| broker::audit_token().ok());
+    TOKEN.as_ref()
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) fn prepare_experimental(root: PathBuf, options: ListingOptions) {
+    let preparation = {
+        let mut current = EXPERIMENT_PREPARATION.lock().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|previous| previous.root == root)
+        {
+            return;
+        }
+        if let Some(previous) = current.take() {
+            previous.cancelled.store(true, Ordering::Release);
+        }
+        let preparation = Arc::new(ExperimentPreparation {
+            root,
+            cancelled: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+        });
+        *current = Some(Arc::clone(&preparation));
+        preparation
+    };
+    let worker = std::thread::Builder::new()
+        .name("altove-mft-exact-prepare".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let stop = || {
+                preparation.cancelled.load(Ordering::Acquire)
+                    || started.elapsed() >= Duration::from_secs(30)
+            };
+            let ready = if native::is_elevated() {
+                let budget =
+                    broker::resident_budget_bytes(crate::search::mft_resident_budget_mib())
+                        .unwrap_or(0);
+                direct_experiment_token()
+                    .is_some_and(|token| exact::prepare(&preparation.root, budget, &stop, token))
+            } else {
+                broker::prepare_exact(&preparation.root, options, &stop)
+            } && !stop();
+            if !preparation.cancelled.load(Ordering::Acquire) {
+                preparation.ready.store(ready, Ordering::Release);
+                let result = if ready { "ready" } else { "unavailable" };
+                eprintln!(
+                    "altove_perf search_mft_prepare {result} {:.3}",
+                    started.elapsed().as_secs_f64() * 1_000.0
+                );
+            }
+        });
+    if worker.is_err() {
+        eprintln!("altove_perf search_mft_prepare unavailable 0.000");
+    }
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
 pub(super) fn experimental_exact(
     root: &Path,
     options: ListingOptions,
     term: &str,
     ignore_case: bool,
+    prepared: bool,
     stop: &dyn Fn() -> bool,
 ) -> Option<Option<crate::browser::Entry>> {
     use super::{local_directory::mft_scope_binding, preview_index::verify_mft_identified};
+
+    if prepared
+        && !EXPERIMENT_PREPARATION
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|preparation| {
+                preparation.root == root && preparation.ready.load(Ordering::Acquire)
+            })
+    {
+        return None;
+    }
 
     let read_entry = |relative: Option<PathBuf>, root_identity| {
         if stop() || mft_scope_binding(root)? != root_identity {
@@ -118,15 +217,22 @@ pub(super) fn experimental_exact(
         (!stop() && mft_scope_binding(root) == Some(root_identity)).then_some(entry)
     };
     if native::is_elevated() {
-        // The diagnostic executable can already be elevated. Use its linked
-        // ordinary token for access checks just like the broker would.
-        let token = broker::audit_token().ok()?;
-        let root_identity = broker::with_audit_token(&token, || mft_scope_binding(root)).ok()??;
-        let relative = exact::complete(root, options, term, ignore_case, stop, &token)?;
-        broker::with_audit_token(&token, || read_entry(relative, root_identity)).ok()?
+        // Reuse the same linked token that opened the prepared scope's watch.
+        let token = direct_experiment_token()?;
+        let root_identity = broker::with_audit_token(token, || mft_scope_binding(root)).ok()??;
+        let relative = if prepared {
+            exact::complete_prepared(root, options, term, ignore_case, stop, token)
+        } else {
+            exact::complete(root, options, term, ignore_case, stop, token)
+        }?;
+        broker::with_audit_token(token, || read_entry(relative, root_identity)).ok()?
     } else {
         let root_identity = mft_scope_binding(root)?;
-        let relative = broker::exact_candidate(root, options, term, ignore_case, stop)?;
+        let relative = if prepared {
+            broker::prepared_exact_candidate(root, options, term, ignore_case, stop)
+        } else {
+            broker::exact_candidate(root, options, term, ignore_case, stop)
+        }?;
         read_entry(relative, root_identity)
     }
 }
@@ -310,6 +416,26 @@ mod native {
         if stop() {
             return Ok(inventory);
         }
+        if mode == AuditMode::Resident {
+            let build_started = Instant::now();
+            let resident = capture_resident(
+                root,
+                scope_binding,
+                index_memory_limits().candidate_build,
+                &stop,
+            )
+            .ok_or("the resident MFT inventory could not retain all names")?;
+            let build_ms = build_started.elapsed().as_secs_f64() * 1_000.0;
+            let query_started = Instant::now();
+            let mut result = query_resident(root, scope_binding, &resident, needle, &stop, visit)
+                .ok_or("the bound MFT scope is unavailable")?;
+            result.resident = Some(ResidentTiming {
+                bytes: resident.memory(),
+                build_ms,
+                query_ms: query_started.elapsed().as_secs_f64() * 1_000.0,
+            });
+            return Ok(result);
+        }
         let (drive, scope) =
             split_scope(root).ok_or("MFT audit requires an absolute drive path")?;
         if mft_scope_binding(root).as_ref() != Some(scope_binding) {
@@ -326,27 +452,22 @@ mod native {
                     return false;
                 }
                 inventory.matched += 1;
-                let Some(parent) = parent else {
-                    inventory.unresolved += 1;
-                    return true;
-                };
-                let Ok(relative_parent) = parent.strip_prefix(&scope) else {
-                    return true;
-                };
-                let units = || wide_units(name);
-                if file_ref == 0 || !ordinary_name(units()) {
-                    inventory.unresolved += 1;
-                    return true;
+                match audit_name(
+                    &scope,
+                    file_ref,
+                    parent_ref,
+                    attributes,
+                    name,
+                    parent,
+                    &mut name_buffer,
+                ) {
+                    Ok(Some(name)) => !stop() && visit(name),
+                    Ok(None) => true,
+                    Err(()) => {
+                        inventory.unresolved += 1;
+                        true
+                    }
                 }
-                name_buffer.clear();
-                name_buffer.extend(units());
-                !stop()
-                    && visit(AuditName {
-                        relative: relative_parent.join(OsString::from_wide(&name_buffer)),
-                        file_ref,
-                        parent_ref,
-                        attributes,
-                    })
             };
         let mut resolve_live = |file, parent, attrs, name: &[u8]| {
             let path = if parent == 0 {
@@ -361,37 +482,7 @@ mod native {
             };
             resolve(file, parent, attrs, name, path)
         };
-        if mode == AuditMode::Resident {
-            let build_started = Instant::now();
-            let mut builder = Builder::new(index_memory_limits().candidate_build);
-            let mut exhausted = false;
-            let outcome = layout::scan(&volume.handle, &stop, |record| {
-                let accepted = builder.push(record);
-                exhausted |= !accepted;
-                accepted
-            })
-            .map_err(|error| error.to_string())?;
-            if exhausted {
-                return Err("the resident MFT inventory could not retain all names".into());
-            }
-            if outcome != layout::ScanOutcome::Complete || stop() {
-                return Ok(inventory);
-            }
-            let resident = builder.finish();
-            if resident.is_empty() {
-                return Ok(inventory);
-            }
-            inventory.visited = resident.len() as u64;
-            let build_ms = build_started.elapsed().as_secs_f64() * 1_000.0;
-            let query_started = Instant::now();
-            inventory.complete = resident.visit(needle, &stop, &mut resolve_live);
-            let query_ms = query_started.elapsed().as_secs_f64() * 1_000.0;
-            inventory.resident = Some(ResidentTiming {
-                bytes: resident.memory(),
-                build_ms,
-                query_ms,
-            });
-        } else if mode == AuditMode::Namespace {
+        if mode == AuditMode::Namespace {
             let volume_root = volume_root_ref(drive).ok_or("the volume root ID is unavailable")?;
             let build_started = Instant::now();
             let memory = index_memory_limits().candidate_build;
@@ -452,6 +543,131 @@ mod native {
             return Err("MFT audit scope changed during enumeration".into());
         }
         Ok(inventory)
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn audit_name(
+        scope: &Path,
+        file_ref: u64,
+        parent_ref: u64,
+        attributes: u32,
+        name: &[u8],
+        parent: Option<PathBuf>,
+        buffer: &mut Vec<u16>,
+    ) -> Result<Option<AuditName>, ()> {
+        let parent = parent.ok_or(())?;
+        let Ok(parent) = parent.strip_prefix(scope) else {
+            return Ok(None);
+        };
+        let units = || wide_units(name);
+        if file_ref == 0 || !ordinary_name(units()) {
+            return Err(());
+        }
+        buffer.clear();
+        buffer.extend(units());
+        Ok(Some(AuditName {
+            relative: parent.join(OsString::from_wide(buffer)),
+            file_ref,
+            parent_ref,
+            attributes,
+        }))
+    }
+
+    #[cfg(feature = "search-perf")]
+    pub(super) fn capture_resident(
+        root: &Path,
+        scope: &crate::search::local_directory::MftScope,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Resident> {
+        use crate::search::local_directory::mft_scope_binding;
+
+        if limit == 0 || stop() || !is_elevated() || mft_scope_binding(root).as_ref() != Some(scope)
+        {
+            return None;
+        }
+        let (drive, relative) = split_scope(root)?;
+        let volume = open_ntfs_volume_at(root, drive, Some(&scope.volume_device))?;
+        let mut builder = Builder::new(limit);
+        let outcome = layout::scan(&volume.handle, stop, |record| builder.push(record)).ok()?;
+        if outcome != layout::ScanOutcome::Complete || stop() {
+            return None;
+        }
+        let mut resident = builder.finish();
+        let root_id = if relative.as_os_str().is_empty() {
+            Some(scope.identity.1)
+        } else {
+            volume_root_ref(drive)
+        };
+        if let Some(root_id) = root_id {
+            resident.index_directories(root_id, limit, stop);
+        }
+        (!resident.is_empty()
+            && resident.memory() <= limit
+            && !stop()
+            && mft_scope_binding(root).as_ref() == Some(scope))
+        .then_some(resident)
+    }
+
+    #[cfg(feature = "search-perf")]
+    pub(super) fn query_resident(
+        root: &Path,
+        scope: &crate::search::local_directory::MftScope,
+        resident: &Resident,
+        needle: &Needle,
+        stop: &dyn Fn() -> bool,
+        mut visit: impl FnMut(AuditName) -> bool,
+    ) -> Option<AuditInventory> {
+        use crate::search::local_directory::mft_scope_binding;
+
+        if stop() || mft_scope_binding(root).as_ref() != Some(scope) {
+            return None;
+        }
+        let (drive, relative) = split_scope(root)?;
+        let volume = std::cell::OnceCell::new();
+        let mut parent_buffer = Vec::new();
+        let mut name_buffer = Vec::new();
+        let mut inventory = AuditInventory {
+            visited: resident.len() as u64,
+            ..Default::default()
+        };
+        inventory.complete = resident.visit(needle, stop, &mut |file, parent, attributes, name| {
+            inventory.matched += 1;
+            let path = resident.directory_path(parent).or_else(|| {
+                if parent == 0 || stop() {
+                    return None;
+                }
+                let volume = volume
+                    .get_or_init(|| open_ntfs_volume_at(root, drive, Some(&scope.volume_device)))
+                    .as_ref()?;
+                if parent_buffer.is_empty() {
+                    parent_buffer.resize(512, 0);
+                }
+                relative_parent(
+                    HANDLE(volume.handle.as_raw_handle()),
+                    parent,
+                    &mut parent_buffer,
+                    FILE_READ_ATTRIBUTES.0,
+                )
+            });
+            match audit_name(
+                &relative,
+                file,
+                parent,
+                attributes,
+                name,
+                path,
+                &mut name_buffer,
+            ) {
+                Ok(Some(name)) => !stop() && visit(name),
+                Ok(None) => true,
+                Err(()) => {
+                    inventory.unresolved += 1;
+                    true
+                }
+            }
+        });
+        (!stop() && mft_scope_binding(root).as_ref() == Some(scope)).then_some(inventory)
     }
 
     fn volume_root_ref(drive: u8) -> Option<u64> {

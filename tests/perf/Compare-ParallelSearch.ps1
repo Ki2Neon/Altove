@@ -14,11 +14,15 @@ param(
     [switch] $GroupedRestart,
     [switch] $CompareMft,
     [switch] $CompareMftFinal,
+    [switch] $CompareMftPrepared,
     [switch] $MftHardLink
 )
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The private desktop benchmark needs Windows.' }
+if ($CompareMftPrepared -and (!$CompareMft -or !$CompareMftFinal)) {
+    throw 'Use -CompareMftPrepared together with -CompareMft and -CompareMftFinal.'
+}
 if ($MftHardLink -and !$CompareMft) { throw 'Use -MftHardLink together with -CompareMft.' }
 if ($CompareMftFinal -and !$CompareMft) { throw 'Use -CompareMftFinal together with -CompareMft.' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -37,7 +41,9 @@ if ($CompareMft) {
     $Phases = @('clean')
     if (!$PSBoundParameters.ContainsKey('Pairs')) { $Pairs = 2 }
     if (!$PSBoundParameters.ContainsKey('OutputRoot')) {
-        $OutputRoot = if ($CompareMftFinal) { 'target/mft-final-search' } else { 'target/mft-layout-search' }
+        $OutputRoot = if ($CompareMftPrepared) { 'target/mft-prepared-search' }
+        elseif ($CompareMftFinal) { 'target/mft-final-search' }
+        else { 'target/mft-layout-search' }
     }
 } elseif ($elevated) {
     throw 'Run from a standard, non-elevated Windows process.'
@@ -162,7 +168,9 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
     $null = $start.Environment.Remove('ALTOVE_TEST_RENDER_EXPECT_QUERY')
     if ($CompareMftFinal) {
         $start.Environment['ALTOVE_TEST_RENDER_EXPECT_QUERY'] = $settings.Query
-        if ($Mode -eq 'mft') { $start.Environment['ALTOVE_TEST_MFT_FINAL'] = '1' }
+        if ($Mode -eq 'mft') {
+            $start.Environment['ALTOVE_TEST_MFT_FINAL'] = if ($CompareMftPrepared) { 'prepared' } else { '1' }
+        }
     }
     if ($settings.Mode -eq 'baseline') { $null = $start.Environment.Remove('ALTOVE_TEST_PARALLEL_SEARCH') }
     else { $start.Environment['ALTOVE_TEST_PARALLEL_SEARCH'] = $Mode }
@@ -205,7 +213,9 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
             continue
         }
         $mftFinal = $false
+        $mftFinalRoute = 'directory_fallback'
         $finalSignal = $null
+        $prepareSignal = $null
         if ($CompareMft) {
             $stored = Get-Content -LiteralPath (Join-Path $profile.FullName 'Altove/settings.json') -Raw |
                 ConvertFrom-Json -AsHashtable
@@ -228,7 +238,9 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
             $directoryEnumerated = $trace -cmatch '(?m)^altove_perf search_catalogue_enumeration '
             if ($CompareMftFinal) {
                 $signals = [regex]::Matches($trace,
-                    '(?m)^altove_perf search_mft_final (?:(complete) ([0-9]+)|(fallback)(?: ([^\r\n]+))?)\r?$')
+                    '(?m)^altove_perf search_mft_final (?:(complete|prepared) ([0-9]+)|fallback(?: [^\r\n]+)?)\r?$')
+                $prepares = [regex]::Matches($trace,
+                    '(?m)^altove_perf search_mft_prepare (ready|unavailable) ([0-9]+(?:\.[0-9]+)?)\r?$')
                 $frame = [regex]::Match($trace, '(?m)^altove_perf search_final_frame [0-9.]+ ' + $query.Rows + '\r?$')
                 if (!$frame.Success) {
                     $problems.Add("Missing the full query's final frame marker; see $directory\stderr.log.")
@@ -237,14 +249,32 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
                         if ($signal.Index -ge $frame.Index) { break }
                         $finalSignal = $signal
                     }
+                    foreach ($prepare in $prepares) {
+                        if ($prepare.Index -ge $frame.Index) { break }
+                        $prepareSignal = $prepare
+                    }
                 }
-                $mftFinal = $Mode -eq 'mft' -and $null -ne $finalSignal -and
-                    $finalSignal.Groups[1].Success -and $finalSignal.Groups[2].Value -ceq [string]$query.Rows
-                if ($Mode -eq 'baseline' -and $signals.Count) {
+                if ($Mode -eq 'baseline' -and ($signals.Count -or $prepares.Count)) {
                     $problems.Add("The directory baseline emitted MFT final evidence; see $directory\stderr.log.")
-                } elseif ($Mode -eq 'mft' -and !$mftFinal) {
+                } elseif ($Mode -eq 'mft') {
+                    if ($CompareMftPrepared -and $null -eq $prepareSignal) {
+                        $problems.Add("Missing a preparation outcome before the final frame; see $directory\stderr.log.")
+                    }
                     if ($null -ne $finalSignal -and $finalSignal.Groups[1].Success) {
-                        $problems.Add("MFT completion disagrees with the expected row count; see $directory\stderr.log.")
+                        if ($finalSignal.Groups[2].Value -cne [string]$query.Rows) {
+                            $problems.Add("MFT completion disagrees with the expected row count; see $directory\stderr.log.")
+                        } elseif ($finalSignal.Groups[1].Value -ceq 'prepared') {
+                            if (!$CompareMftPrepared -or $null -eq $prepareSignal -or
+                                $prepareSignal.Groups[1].Value -cne 'ready' -or $prepareSignal.Index -ge $finalSignal.Index) {
+                                $problems.Add("Prepared MFT completion lacks prior ready evidence for this mode; see $directory\stderr.log.")
+                            } else {
+                                $mftFinal = $true
+                                $mftFinalRoute = 'mft_prepared'
+                            }
+                        } else {
+                            $mftFinal = $true
+                            $mftFinalRoute = if ($CompareMftPrepared) { 'mft_live_fallback' } else { 'mft' }
+                        }
                     } elseif ($null -eq $finalSignal -and !$directoryEnumerated) {
                         $problems.Add("Neither MFT completion nor directory fallback was verified; see $directory\stderr.log.")
                     }
@@ -289,8 +319,12 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
                 $sample.mft_layout_scans = $layouts
             }
             if ($CompareMftFinal -and $Mode -eq 'mft') {
-                $sample.mft_final_route = if ($mftFinal) { 'mft' } else { 'directory_fallback' }
+                $sample.mft_final_route = $mftFinalRoute
                 $sample.mft_final_signal = if ($null -ne $finalSignal) { $finalSignal.Value.TrimEnd("`r") }
+                if ($CompareMftPrepared -and $null -ne $prepareSignal) {
+                    $sample.mft_prepare_status = $prepareSignal.Groups[1].Value
+                    $sample.mft_prepare_ms = [double]::Parse($prepareSignal.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture)
+                }
             }
             if ($MftHardLink -and !$CompareMftFinal -and $Mode -eq 'mft' -and $query.Id -eq 'exact') {
                 $verifiedDigests = @([regex]::Matches($trace,
@@ -355,7 +389,8 @@ $summary = @(
                     if ($reference.Count -and $row.ordered_digest -cne $reference[0].ordered_digest) { $row.pair }
                 })
                 $compareFinal = $CompareMftFinal -and $mode -eq 'mft'
-                $timed = if ($compareFinal) { $rows.Where({ $_.mft_final_route -ceq 'mft' }) } else { $rows }
+                $selectedRoute = if ($CompareMftPrepared) { 'mft_prepared' } else { 'mft' }
+                $timed = if ($compareFinal) { $rows.Where({ $_.mft_final_route -ceq $selectedRoute }) } else { $rows }
                 $final = @(foreach ($row in $timed) { $row.final_ms })
                 $final50 = Percentile $final 0.5
                 $final95 = Percentile $final 0.95
@@ -402,6 +437,21 @@ $summary = @(
                     $result.directory_fallback_samples = $fallback.Count
                     $result.directory_fallback_final_p50_ms = Percentile @($fallback | ForEach-Object final_ms) 0.5
                     $result.directory_fallback_final_p95_ms = Percentile @($fallback | ForEach-Object final_ms) 0.95
+                    if ($CompareMftPrepared) {
+                        $prepareTimes = @($rows | ForEach-Object mft_prepare_ms)
+                        $liveFallback = @($rows.Where({ $_.mft_final_route -ceq 'mft_live_fallback' }))
+                        $result.mft_prepare_ready_samples = @($rows.Where({ $_.mft_prepare_status -ceq 'ready' })).Count
+                        $result.mft_prepare_unavailable_samples = @($rows.Where({ $_.mft_prepare_status -ceq 'unavailable' })).Count
+                        $result.mft_prepare_p50_ms = Percentile $prepareTimes 0.5
+                        $result.mft_prepare_p95_ms = Percentile $prepareTimes 0.95
+                        $result.mft_live_fallback_samples = $liveFallback.Count
+                        $result.mft_live_fallback_final_p50_ms = Percentile @($liveFallback | ForEach-Object final_ms) 0.5
+                        $result.mft_live_fallback_final_p95_ms = Percentile @($liveFallback | ForEach-Object final_ms) 0.95
+                        if ($liveFallback.Count) {
+                            $failures.Add([ordered]@{ case = $case; mode = $mode; fallback_pairs = @($liveFallback.pair)
+                                reason = 'The search used live MFT instead of the prepared MFT inventory.' })
+                        }
+                    }
                     if ($fallback.Count) {
                         $failures.Add([ordered]@{ case = $case; mode = $mode; fallback_pairs = @($fallback.pair)
                             reason = 'The search fell back to directory enumeration without verified MFT completion.' })
@@ -429,6 +479,7 @@ $result = [ordered]@{
 }
 if ($CompareMft) { $result.compare_mft = $true }
 if ($CompareMftFinal) { $result.compare_mft_final = $true }
+if ($CompareMftPrepared) { $result.compare_mft_prepared = $true }
 if ($MftHardLink) { $result.mft_hardlink = $true }
 $result | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $report -Encoding utf8NoBOM
 Write-Output $report
