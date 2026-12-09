@@ -14,14 +14,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Directories, DirectoryListing, EntryKind, EntryMetadata, ListingBuilder, RowLocation, RowRef,
-    ScanProgress, Snapshot, directory_range_memory, identity_memory, listing_memory,
-    row_can_descend,
+    Directories, DirectoryKey, DirectoryListing, DirectoryRanges, EntryKind, EntryMetadata,
+    ListingBuilder, RowLocation, RowRef, ScanProgress, Snapshot, directory_range_memory,
+    identity_memory, listing_memory, row_can_descend,
 };
 use crate::search::{
     disk_index, journal,
     local_directory::{DirectoryName, DirectoryRow},
     resident_watch,
+    rows::directory_key_memory,
 };
 
 mod layout;
@@ -74,7 +75,7 @@ impl Stamp {
     }
 }
 
-pub(super) type Identities = HashMap<PathBuf, Arc<[u64]>>;
+pub(super) type Identities = HashMap<DirectoryKey, Arc<[u64]>>;
 
 pub(super) struct FileIdentities {
     pub(super) files: Identities,
@@ -85,7 +86,7 @@ pub(super) fn pages<'a>(
     root: &'a Path,
     dirs: &'a Directories,
     ids: &'a FileIdentities,
-    ranges: &'a HashMap<PathBuf, Range<usize>>,
+    ranges: &'a DirectoryRanges,
 ) -> impl Iterator<Item = Vec<u8>> + 'a {
     let mut records = records(root, dirs, ids, ranges).peekable();
     std::iter::from_fn(move || {
@@ -107,7 +108,7 @@ fn records<'a>(
     root: &'a Path,
     dirs: &'a Directories,
     ids: &'a FileIdentities,
-    ranges: &'a HashMap<PathBuf, Range<usize>>,
+    ranges: &'a DirectoryRanges,
 ) -> impl Iterator<Item = Vec<u8>> + 'a {
     let mut directories: Vec<_> = dirs
         .iter()
@@ -161,7 +162,7 @@ fn records<'a>(
     });
     entries.chain(ids.denied.iter().map(move |(path, code)| {
         let mut output = Vec::new();
-        let range = &ranges[path];
+        let range = &ranges[path.as_path()];
         let path = path
             .strip_prefix(root)
             .expect("checkpoint frontier in scope");
@@ -184,7 +185,7 @@ fn write_runs<'a>(
     output: &mut Vec<u8>,
     rows: impl Iterator<Item = RowRef<'a>>,
     position: &mut usize,
-    ranges: &HashMap<PathBuf, Range<usize>>,
+    ranges: &DirectoryRanges,
 ) {
     let run_count_offset = output.len();
     output.extend_from_slice(&0_u16.to_le_bytes());
@@ -372,7 +373,7 @@ fn from_epoch(duration: Duration, before_epoch: bool) -> Option<SystemTime> {
 }
 
 struct Page {
-    path: PathBuf,
+    path: DirectoryKey,
     start: usize,
     data: PageData,
     order: Option<RecordOrder>,
@@ -398,9 +399,9 @@ impl Page {
             }
             PageData::NeedsJoin { rows, ids } => {
                 let path_bytes = if self.start == 0 {
-                    directory_range_memory(&self.path) + identity_memory(&self.path, 0)
+                    directory_range_memory(&self.path) + identity_memory(0)
                 } else {
-                    self.path.capacity()
+                    directory_key_memory(&self.path)
                 };
                 path_bytes + retained_builder_memory(rows, ids.capacity())
             }
@@ -418,7 +419,7 @@ fn retained_builder_memory(rows: &ListingBuilder, ids_capacity: usize) -> usize 
 }
 
 fn restored_listing_memory(path: &Path, rows: &DirectoryListing, ids: usize) -> usize {
-    directory_range_memory(path) + identity_memory(path, ids) + listing_memory(rows)
+    directory_range_memory(path) + identity_memory(ids) + listing_memory(rows)
 }
 
 fn valid_entry_name(name: &DirectoryName<'_>) -> bool {
@@ -452,9 +453,9 @@ fn parse_page<const COMPACT: bool, const LAYOUT: bool>(
         return None;
     }
     let path = if relative.as_os_str().is_empty() {
-        root.to_owned()
+        DirectoryKey::from(root)
     } else {
-        root.join(relative)
+        DirectoryKey::from(root.join(relative))
     };
     let code = i32::from_le_bytes(reader.take()?);
     let start = u32::from_le_bytes(reader.take()?) as usize;
@@ -692,11 +693,9 @@ fn assemble(
         .then(super::directory_pool)
         .flatten()
         .filter(|_| {
-            // Parallel assembly keeps the original paths until the maps are built.
-            let staging = pages.iter().flatten().fold(
-                count.saturating_mul(size_of::<RestoredFolder>()),
-                |bytes, page| bytes.saturating_add(page.path.as_os_str().len()),
-            );
+            // The staging vector shares the path allocations already counted
+            // when the pages were decoded.
+            let staging = count.saturating_mul(size_of::<RestoredFolder>());
             let memory = progress
                 .memory
                 .load(Ordering::Relaxed)
@@ -739,7 +738,7 @@ fn assemble(
                                 directories.insert(folder.path.clone(), rows.clone());
                             }
                             FolderData::Denied(error) => {
-                                denied.insert(folder.path.clone(), *error);
+                                denied.insert(folder.path.to_path_buf(), *error);
                             }
                         }
                     }
@@ -778,7 +777,9 @@ fn assemble(
         let (directories, denied) = entries?;
         layout = loaded_order?;
         if directories.len().checked_add(denied.len())? != folders.len()
-            || denied.keys().any(|path| directories.contains_key(path))
+            || denied
+                .keys()
+                .any(|path| directories.contains_key(path.as_path()))
         {
             return None;
         }
@@ -794,7 +795,7 @@ fn assemble(
             }
             match folder.data {
                 FolderData::Listed { rows, ids } => {
-                    if denied.contains_key(&folder.path)
+                    if denied.contains_key(folder.path.as_ref())
                         || files.insert(folder.path.clone(), ids).is_some()
                     {
                         return None;
@@ -803,7 +804,7 @@ fn assemble(
                 }
                 FolderData::Denied(error) => {
                     if directories.contains_key(&folder.path)
-                        || denied.insert(folder.path, error).is_some()
+                        || denied.insert(folder.path.to_path_buf(), error).is_some()
                     {
                         return None;
                     }
@@ -840,7 +841,7 @@ fn assemble(
 }
 
 struct RestoredFolder {
-    path: PathBuf,
+    path: DirectoryKey,
     data: FolderData,
     order: Option<RecordOrder>,
 }
@@ -881,7 +882,7 @@ fn read_folder(
         PageData::Denied(error) => FolderData::Denied(error),
         PageData::Complete { rows, ids } => FolderData::Listed { rows, ids },
         PageData::NeedsJoin { mut rows, mut ids } => {
-            let path_bytes = directory_range_memory(&path) + identity_memory(&path, 0);
+            let path_bytes = directory_range_memory(&path) + identity_memory(0);
             let mut charged = path_bytes + retained_builder_memory(&rows, ids.capacity());
             while let Some(next) = pages.next_if(|page| page.start != 0) {
                 if next.path != path
@@ -900,8 +901,8 @@ fn read_folder(
                 if next_rows.len() == 0 {
                     return None;
                 }
-                let incoming =
-                    next.path.capacity() + retained_builder_memory(&next_rows, next_ids.capacity());
+                let incoming = directory_key_memory(&next.path)
+                    + retained_builder_memory(&next_rows, next_ids.capacity());
                 match (&mut order, next.order) {
                     (Some(order), Some(RecordOrder { range: None, runs })) => {
                         append_runs(&mut order.runs, runs)?;
@@ -962,6 +963,7 @@ mod tests {
     #[test]
     fn parallel_checkpoint_maps_preserve_rows_and_reject_duplicate_directories() {
         let root = Path::new("root");
+        let root_key = DirectoryKey::from(root);
         let count = crate::search::PARALLEL_THRESHOLD;
         let mut directories = HashMap::new();
         let mut files = HashMap::new();
@@ -970,18 +972,19 @@ mod tests {
         for row in 0..count {
             let name = format!("child-{row:04}");
             let path = root.join(&name);
-            entries.push(Entry::new(path.clone(), name.into(), EntryKind::Directory));
-            directories.insert(path.clone(), DirectoryListing::dense(Arc::from([])));
-            files.insert(path.clone(), Arc::from([]));
-            ranges.insert(path, row + 1..row + 1);
+            let key = DirectoryKey::from(path.as_path());
+            entries.push(Entry::new(path, name.into(), EntryKind::Directory));
+            directories.insert(key.clone(), DirectoryListing::dense(Arc::from([])));
+            files.insert(key.clone(), Arc::from([]));
+            ranges.insert(key, row + 1..row + 1);
         }
         let entries: Arc<[Entry]> = entries.into();
-        directories.insert(root.to_path_buf(), DirectoryListing::dense(entries.clone()));
+        directories.insert(root_key.clone(), DirectoryListing::dense(entries.clone()));
         files.insert(
-            root.to_path_buf(),
+            root_key.clone(),
             (1..=count as u64).collect::<Vec<_>>().into(),
         );
-        ranges.insert(root.to_path_buf(), 0..count);
+        ranges.insert(root_key, 0..count);
         let ids = FileIdentities {
             files,
             denied: HashMap::new(),
@@ -1010,7 +1013,7 @@ mod tests {
             if duplicate {
                 let mut records = decoded.iter_mut().flatten().rev();
                 let last = records.next().unwrap();
-                last.path.clone_from(&records.next().unwrap().path);
+                last.path = DirectoryKey::from(records.next().unwrap().path.as_ref());
             }
             assemble(root, &stamp, decoded, progress)
         };
@@ -1018,7 +1021,13 @@ mod tests {
         let snapshot = restore(false).unwrap();
         assert_eq!(snapshot.directories.len(), directories.len());
         assert_eq!(snapshot.ranges.as_ref(), &ranges);
-        assert_eq!(snapshot.file_identities.unwrap().files, ids.files);
+        let directory_key = snapshot.directories.get_key_value(root).unwrap().0;
+        let range_key = snapshot.ranges.get_key_value(root).unwrap().0;
+        let identities = snapshot.file_identities.unwrap();
+        let id_key = identities.files.get_key_value(root).unwrap().0;
+        assert!(Arc::ptr_eq(directory_key, range_key));
+        assert!(Arc::ptr_eq(directory_key, id_key));
+        assert_eq!(identities.files, ids.files);
         assert!(snapshot.rows.iter().eq(entries.iter()));
         assert!(restore(true).is_none());
     }
@@ -1026,6 +1035,7 @@ mod tests {
     #[test]
     fn checkpoint_keeps_same_file_id_under_distinct_names_in_native_order() {
         let root = Path::new("root");
+        let root_key = DirectoryKey::from(root);
         let names = ["日本語.txt", "File.txt"];
         let rows: Arc<[Entry]> = names
             .into_iter()
@@ -1041,12 +1051,12 @@ mod tests {
                 },
             })
             .collect();
-        let listing = HashMap::from([(root.to_owned(), DirectoryListing::dense(rows.clone()))]);
+        let listing = HashMap::from([(root_key.clone(), DirectoryListing::dense(rows.clone()))]);
         let file_identities = FileIdentities {
-            files: HashMap::from([(root.to_owned(), Arc::from([42, 42]))]),
+            files: HashMap::from([(root_key.clone(), Arc::from([42, 42]))]),
             denied: HashMap::new(),
         };
-        let ranges = HashMap::from([(root.to_owned(), 0..2)]);
+        let ranges = HashMap::from([(root_key, 0..2)]);
         let bytes = records(root, &listing, &file_identities, &ranges)
             .next()
             .unwrap();
@@ -1170,9 +1180,12 @@ mod tests {
     #[test]
     fn checkpoint_assembles_directory_continuation_across_bundles() {
         let root = Path::new("root");
+        let root_key = DirectoryKey::from(root);
         let total = PAGE_ROWS + 1;
         let first_dir = root.join("first");
         let last_dir = root.join("最後");
+        let first_key = DirectoryKey::from(first_dir.as_path());
+        let last_key = DirectoryKey::from(last_dir.as_path());
         let listing: Arc<[Entry]> = (0..total)
             .map(|number| {
                 if number == 0 {
@@ -1186,23 +1199,23 @@ mod tests {
             })
             .collect();
         let directories = HashMap::from([
-            (root.to_owned(), DirectoryListing::dense(listing.clone())),
-            (first_dir.clone(), DirectoryListing::dense(Arc::from([]))),
-            (last_dir.clone(), DirectoryListing::dense(Arc::from([]))),
+            (root_key.clone(), DirectoryListing::dense(listing.clone())),
+            (first_key.clone(), DirectoryListing::dense(Arc::from([]))),
+            (last_key.clone(), DirectoryListing::dense(Arc::from([]))),
         ]);
         let ids: Arc<[u64]> = (1..=total as u64).collect();
         let file_identities = FileIdentities {
             files: HashMap::from([
-                (root.to_owned(), ids.clone()),
-                (first_dir.clone(), Arc::from([])),
-                (last_dir.clone(), Arc::from([])),
+                (root_key.clone(), ids.clone()),
+                (first_key.clone(), Arc::from([])),
+                (last_key.clone(), Arc::from([])),
             ]),
             denied: HashMap::new(),
         };
         let ranges = HashMap::from([
-            (root.to_owned(), 0..total),
-            (first_dir, 1..1),
-            (last_dir.clone(), total..total),
+            (root_key, 0..total),
+            (first_key, 1..1),
+            (last_key, total..total),
         ]);
         let stamp = Stamp {
             watch: serde_json::from_value(serde_json::json!({"watch": vec![0; 16], "sequence": 0}))
@@ -1224,7 +1237,7 @@ mod tests {
         let pages = records(root, &directories, &file_identities, &ranges)
             .map(|record| {
                 let page = parse_page::<true, true>(root, &record, total, &decoding).unwrap();
-                if page.path == root {
+                if page.path.as_ref() == root {
                     assert!(matches!(&page.data, PageData::NeedsJoin { .. }));
                 }
                 vec![page]
@@ -1261,11 +1274,13 @@ mod tests {
     #[test]
     fn checkpoint_runs_skip_nested_rows_and_keep_denied_range_empty() {
         let root = Path::new("root");
+        let root_key = DirectoryKey::from(root);
         let child = root.join("child");
         let denied = root.join("denied");
+        let child_key = DirectoryKey::from(child.as_path());
         let directories = HashMap::from([
             (
-                root.to_owned(),
+                root_key.clone(),
                 DirectoryListing::dense(Arc::from([
                     Entry::new(child.clone(), "child".into(), EntryKind::Directory),
                     Entry::new(denied.clone(), "denied".into(), EntryKind::Directory),
@@ -1273,7 +1288,7 @@ mod tests {
                 ])),
             ),
             (
-                child.clone(),
+                child_key.clone(),
                 DirectoryListing::dense(Arc::from([Entry::new(
                     child.join("nested"),
                     "nested".into(),
@@ -1287,12 +1302,16 @@ mod tests {
         let denied_code = 13;
         let file_identities = FileIdentities {
             files: HashMap::from([
-                (root.to_owned(), Arc::<[u64]>::from([1, 2, 3])),
-                (child.clone(), Arc::from([4])),
+                (root_key.clone(), Arc::<[u64]>::from([1, 2, 3])),
+                (child_key.clone(), Arc::from([4])),
             ]),
             denied: HashMap::from([(denied.clone(), denied_code)]),
         };
-        let ranges = HashMap::from([(root.to_owned(), 0..4), (child, 1..2), (denied, 3..3)]);
+        let ranges = HashMap::from([
+            (root_key, 0..4),
+            (child_key, 1..2),
+            (DirectoryKey::from(denied), 3..3),
+        ]);
         let stamp = Stamp {
             watch: serde_json::from_value(serde_json::json!({"watch": vec![0; 16], "sequence": 0}))
                 .unwrap(),

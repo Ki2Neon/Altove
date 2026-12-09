@@ -338,7 +338,7 @@ mod tests {
         ));
 
         let mut incomplete = snapshot;
-        Arc::make_mut(&mut incomplete.directories).remove(&old);
+        Arc::make_mut(&mut incomplete.directories).remove(old.as_path());
         assert!(matches!(
             replace_subtree(&incomplete, &parent, current, &key, &progress).unwrap(),
             SubtreeReplacement::Declined

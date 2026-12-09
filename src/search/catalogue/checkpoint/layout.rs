@@ -1,12 +1,10 @@
 use smallvec::SmallVec;
-use std::{
-    collections::HashMap,
-    ops::Range,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{ops::Range, path::Path, sync::Arc};
 
-use super::super::{Coverage, DirectoryLayout, DirectoryListing, OrderedRows, RowLocation};
+use super::super::{
+    Coverage, DirectoryKey, DirectoryLayout, DirectoryListing, DirectoryRanges, OrderedRows,
+    RowLocation,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Run {
@@ -26,7 +24,7 @@ const UNASSIGNED: u32 = u32::MAX;
 pub(super) struct LayoutBuilder {
     positions: Vec<RowLocation>,
     listings: Vec<Arc<DirectoryListing>>,
-    ranges: HashMap<PathBuf, Range<usize>>,
+    ranges: DirectoryRanges,
     assigned: usize,
 }
 
@@ -44,7 +42,7 @@ impl LayoutBuilder {
         );
         let mut listings = Vec::new();
         listings.try_reserve_exact(folders).ok()?;
-        let mut ranges = HashMap::new();
+        let mut ranges = DirectoryRanges::new();
         ranges.try_reserve(folders).ok()?;
         Some(Self {
             positions,
@@ -56,7 +54,7 @@ impl LayoutBuilder {
 
     pub(super) fn add_directory(
         &mut self,
-        path: &Path,
+        path: &DirectoryKey,
         entries: &Arc<DirectoryListing>,
         order: &RecordOrder,
     ) -> Option<()> {
@@ -101,7 +99,7 @@ impl LayoutBuilder {
         Some(())
     }
 
-    pub(super) fn add_denied(&mut self, path: &Path, order: &RecordOrder) -> Option<()> {
+    pub(super) fn add_denied(&mut self, path: &DirectoryKey, order: &RecordOrder) -> Option<()> {
         let range = order.range.clone()?;
         if !range.is_empty() || !order.runs.is_empty() {
             return None;
@@ -109,12 +107,12 @@ impl LayoutBuilder {
         self.add_range(path, range)
     }
 
-    fn add_range(&mut self, path: &Path, range: Range<usize>) -> Option<()> {
+    fn add_range(&mut self, path: &DirectoryKey, range: Range<usize>) -> Option<()> {
         if range.end < range.start || range.end > self.positions.len() {
             return None;
         }
         self.ranges
-            .insert(path.to_path_buf(), range)
+            .insert(path.clone(), range)
             .is_none()
             .then_some(())
     }
@@ -154,8 +152,11 @@ mod tests {
     #[test]
     fn saved_layout_places_interleaved_listings_in_dfs_order() {
         let root = Path::new("root");
+        let root_key = DirectoryKey::from(root);
         let child = root.join("child");
+        let child_key = DirectoryKey::from(child.as_path());
         let denied = root.join("denied");
+        let denied_key = DirectoryKey::from(denied.as_path());
         let parent_rows = DirectoryListing::dense(Arc::from([
             Entry::new(child.clone(), "child".into(), EntryKind::Directory),
             Entry::new(root.join("end"), "end".into(), EntryKind::File),
@@ -168,16 +169,16 @@ mod tests {
 
         let mut builder = LayoutBuilder::new(5, 2).unwrap();
         builder
-            .add_directory(&child, &child_rows, &order(1..3, &[(1, 2)]))
+            .add_directory(&child_key, &child_rows, &order(1..3, &[(1, 2)]))
             .unwrap();
         builder
-            .add_directory(root, &parent_rows, &order(0..5, &[(0, 1), (3, 2)]))
+            .add_directory(&root_key, &parent_rows, &order(0..5, &[(0, 1), (3, 2)]))
             .unwrap();
-        builder.add_denied(&denied, &order(5..5, &[])).unwrap();
+        builder.add_denied(&denied_key, &order(5..5, &[])).unwrap();
         let layout = builder.finish(root, 1).unwrap();
         assert_eq!(layout.coverage.denied, 1);
-        assert_eq!(layout.ranges[&child], 1..3);
-        assert_eq!(layout.ranges[&denied], 5..5);
+        assert_eq!(layout.ranges[child.as_path()], 1..3);
+        assert_eq!(layout.ranges[denied.as_path()], 5..5);
         assert!(
             layout
                 .rows
@@ -188,17 +189,17 @@ mod tests {
 
         let mut duplicate = LayoutBuilder::new(5, 2).unwrap();
         duplicate
-            .add_directory(&child, &child_rows, &order(1..3, &[(1, 2)]))
+            .add_directory(&child_key, &child_rows, &order(1..3, &[(1, 2)]))
             .unwrap();
         assert!(
             duplicate
-                .add_directory(root, &parent_rows, &order(0..5, &[(0, 2), (3, 1)]))
+                .add_directory(&root_key, &parent_rows, &order(0..5, &[(0, 2), (3, 1)]))
                 .is_none()
         );
 
         let mut missing = LayoutBuilder::new(5, 2).unwrap();
         missing
-            .add_directory(root, &parent_rows, &order(0..5, &[(0, 1), (3, 2)]))
+            .add_directory(&root_key, &parent_rows, &order(0..5, &[(0, 1), (3, 2)]))
             .unwrap();
         assert!(missing.finish(root, 0).is_none());
     }

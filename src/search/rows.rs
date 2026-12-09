@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     num::NonZeroU32,
     ops::Range,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Weak},
 };
 
@@ -24,7 +24,7 @@ struct PackedListing {
     parent: ChildPaths,
     names: Box<[u8]>,
     rows: Box<[PackedRow]>,
-    directories: Box<[PathBuf]>,
+    directories: Box<[Arc<Path>]>,
     directory_bytes: usize,
 }
 
@@ -52,7 +52,7 @@ pub(super) struct ListingBuilder {
     parent: ChildPaths,
     names: Vec<u8>,
     rows: Vec<PackedRow>,
-    directories: Vec<PathBuf>,
+    directories: Vec<Arc<Path>>,
     directory_bytes: usize,
 }
 
@@ -97,8 +97,8 @@ impl ListingBuilder {
             // This span contains one complete encoded name just appended above.
             let name =
                 unsafe { OsStr::from_encoded_bytes_unchecked(&self.names[name_start as usize..]) };
-            let path = self.parent.join(name);
-            self.directory_bytes += path.capacity();
+            let path: Arc<Path> = self.parent.join(name).into();
+            self.directory_bytes += directory_key_memory(&path);
             self.directories.push(path);
         }
         self.rows.push(PackedRow {
@@ -155,7 +155,7 @@ impl ListingBuilder {
             + self.directory_bytes
             + self.names.capacity()
             + self.rows.capacity() * size_of::<PackedRow>()
-            + self.directories.capacity() * size_of::<PathBuf>()
+            + self.directories.capacity() * size_of::<Arc<Path>>()
     }
 
     pub(super) fn finish(self) -> Arc<DirectoryListing> {
@@ -171,6 +171,12 @@ impl ListingBuilder {
 
 fn listing_header_memory() -> usize {
     size_of::<DirectoryListing>() + size_of::<usize>() * 2
+}
+
+pub(super) fn directory_key_memory(path: &Path) -> usize {
+    // The shared allocation contains two reference counts and the path bytes.
+    let word = size_of::<usize>();
+    2 * word + path.as_os_str().len().div_ceil(word) * word
 }
 
 fn parent_memory(parent: &ChildPaths) -> usize {
@@ -306,7 +312,17 @@ impl<'a> RowRef<'a> {
             }
             RowSource::Packed(listing, index) => listing.rows[index]
                 .directory
-                .map(|directory| listing.directories[directory.get() as usize - 1].as_path()),
+                .map(|directory| listing.directories[directory.get() as usize - 1].as_ref()),
+        }
+    }
+
+    pub(super) fn shared_directory_path(self) -> Option<Arc<Path>> {
+        match self.0 {
+            RowSource::Dense(entry) => (entry.kind == EntryKind::Directory)
+                .then(|| Arc::<Path>::from(entry.path.as_path())),
+            RowSource::Packed(listing, index) => listing.rows[index]
+                .directory
+                .map(|directory| listing.directories[directory.get() as usize - 1].clone()),
         }
     }
 

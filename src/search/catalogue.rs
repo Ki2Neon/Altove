@@ -21,7 +21,9 @@ use roaring::RoaringBitmap;
 use super::{
     Coverage, LiveSearchPreview, TreeReadIssues,
     local_directory::{ChildPaths, DirectoryName},
-    rows::{DirectoryListing, ListingBuilder, OrderedRows, RowLocation, RowRef},
+    rows::{
+        DirectoryListing, ListingBuilder, OrderedRows, RowLocation, RowRef, directory_key_memory,
+    },
 };
 use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions};
 
@@ -93,8 +95,9 @@ impl Key {
     }
 }
 
-type Directories = HashMap<PathBuf, Arc<DirectoryListing>>;
-type DirectoryRanges = HashMap<PathBuf, Range<usize>>;
+type DirectoryKey = Arc<Path>;
+type Directories = HashMap<DirectoryKey, Arc<DirectoryListing>>;
+type DirectoryRanges = HashMap<DirectoryKey, Range<usize>>;
 
 #[derive(Default)]
 struct Dirty {
@@ -1205,7 +1208,7 @@ fn rebuild_scope(
         })
         .filter(|snapshot| {
             super::disk_index::enabled()
-                && snapshot.directories.contains_key(&scope.key.root)
+                && snapshot.directories.contains_key(scope.key.root.as_path())
                 // Saved listings must include every change before the new watch cursor.
                 && snapshot.can_save_listings()
                 && (previous.is_none() || dirty.all)
@@ -1343,7 +1346,7 @@ fn restore_catalogue(
                 for path in dirty
                     .subtrees
                     .iter()
-                    .filter(|path| snapshot.directories.contains_key(*path))
+                    .filter(|path| snapshot.directories.contains_key(path.as_path()))
                     .take(16)
                 {
                     let count = snapshot
@@ -1671,7 +1674,7 @@ fn replay_identity_changes(
     pool: Option<&rayon::ThreadPool>,
 ) -> Option<IdentityReplay> {
     let started = catalogue_timing();
-    let collect = |mut replay: IdentityReplay, (parent, ids): (&PathBuf, &Arc<[u64]>)| {
+    let collect = |mut replay: IdentityReplay, (parent, ids): (&DirectoryKey, &Arc<[u64]>)| {
         progress.check().ok()?;
         let listing = LazyCell::new(|| directories.get(parent).map(Arc::as_ref));
         let mut relist_parent = false;
@@ -1704,7 +1707,7 @@ fn replay_identity_changes(
             }
         }
         if relist_parent {
-            replay.dirty.dirs.insert(parent.clone());
+            replay.dirty.dirs.insert(parent.as_ref().to_owned());
         }
         (replay.dirty.dirs.len() + replay.dirty.subtrees.len() <= MAX_DIRTY_PATHS).then_some(replay)
     };
@@ -1770,7 +1773,7 @@ fn resolve_changed_links<'a>(
             }
             if let Some(owner) = base.branch_owner(&parent) {
                 dirty.dirs.insert(owner.to_owned());
-            } else if base.directories.contains_key(&parent) {
+            } else if base.directories.contains_key(parent.as_path()) {
                 dirty.dirs.insert(parent);
             } else if let Some(frontier) = parent
                 .ancestors()
@@ -1874,7 +1877,8 @@ fn reconcile_listings_with_pool(
             return reconcile_fallback("untracked-subtree-parent");
         };
         if !dirty.dirs.contains(parent) {
-            if !previous.ranges.contains_key(subtree) || !previous.directories.contains_key(parent)
+            if !previous.ranges.contains_key(subtree.as_path())
+                || !previous.directories.contains_key(parent)
             {
                 return reconcile_fallback("untracked-subtree-parent");
             }
@@ -1891,7 +1895,7 @@ fn reconcile_listings_with_pool(
                 .iter()
                 .any(|entry| traversable_path(entry) == Some(subtree.as_path()))
             {
-                if !previous.directories.contains_key(subtree) {
+                if !previous.directories.contains_key(subtree.as_path()) {
                     let denial = revalidate_empty_denial(
                         key,
                         previous,
@@ -1907,11 +1911,12 @@ fn reconcile_listings_with_pool(
                 match directory_events.add(previous, subtree) {
                     Ok(()) => {}
                     Err("directory-event-capacity") => {
-                        let Some((canonical, _)) = previous.directories.get_key_value(subtree)
+                        let Some((canonical, _)) =
+                            previous.directories.get_key_value(subtree.as_path())
                         else {
                             return reconcile_fallback("directory-event-incomplete");
                         };
-                        verify_subtrees.insert(canonical.as_path());
+                        verify_subtrees.insert(canonical.as_ref());
                     }
                     Err(reason) => return reconcile_fallback(reason),
                 }
@@ -2388,7 +2393,7 @@ fn revalidate_empty_denial<'a>(
     if !range.is_empty() {
         return Ok(PriorDenial::NonemptyPriorRange);
     }
-    if verified.contains(canonical.as_path()) {
+    if verified.contains(canonical.as_ref()) {
         return Ok(PriorDenial::StillDenied);
     }
     if !matches!(directory_reachable(key, canonical), Ok(true)) {
@@ -2409,7 +2414,7 @@ fn revalidate_empty_denial<'a>(
         return Ok(PriorDenial::NowListable);
     }
     if error.is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied) {
-        verified.insert(canonical.as_path());
+        verified.insert(canonical.as_ref());
         return Ok(PriorDenial::StillDenied);
     }
     Ok(PriorDenial::OtherListingError)
@@ -2461,7 +2466,7 @@ impl<'a> DirectoryEvents<'a> {
             {
                 return Err("directory-event-capacity");
             }
-            added.push(canonical.as_path());
+            added.push(canonical.as_ref());
         }
         self.paths.extend(added);
         self.prior_rows = prior_rows;
@@ -2607,7 +2612,10 @@ impl<'snapshot> SubtreeProof<'snapshot, '_> {
                     });
                 }
             }
-            path = child_path_at(entries, first);
+            path = entries
+                .get(first)
+                .and_then(RowRef::directory_path)
+                .expect("directory row path");
         }
     }
 
@@ -3012,12 +3020,14 @@ fn scan_with_coverage(
         overlay_parents.extend(previous.metadata.keys().filter_map(|path| path.parent()));
         overlay_parents.extend(previous.folder_deltas.keys().map(PathBuf::as_path));
     }
-    let open_dir = |path: PathBuf| {
-        progress.record(directory_range_memory(&path), 0)?;
+    // Child keys are charged when their parent listing retains them.
+    progress.record(directory_key_memory(&key.root), 0)?;
+    let open_dir = |path: DirectoryKey| {
+        progress.record(directory_maps_memory(), 0)?;
         if let Some(entries) = previous
             .filter(|snapshot| {
                 !dirty.contains(&path)
-                    && !overlay_parents.contains(path.as_path())
+                    && !overlay_parents.contains(path.as_ref())
                     && snapshot.branch_owner(&path).is_none()
             })
             .and_then(|snapshot| snapshot.directories.get(&path))
@@ -3028,7 +3038,7 @@ fn scan_with_coverage(
                 .and_then(|file_identities| file_identities.files.get(&path))
                 .cloned();
             if let Some(ids) = &ids {
-                progress.record(identity_memory(&path, ids.len()), 0)?;
+                progress.record(identity_memory(ids.len()), 0)?;
             }
             return Ok((path, entries.clone(), None, 0, ids));
         }
@@ -3055,7 +3065,12 @@ fn scan_with_coverage(
     };
     let enumeration = catalogue_timing();
     let ranged = super::parallel_catalogue_enabled();
-    let folders = open_directories(key.root.clone(), directory_pool(), ranged, &open_dir)?;
+    let folders = open_directories(
+        key.root.as_path().into(),
+        directory_pool(),
+        ranged,
+        &open_dir,
+    )?;
     let folder_count = folders.iter().map(Vec::len).sum::<usize>();
     if let Some(started) = enumeration {
         let active = folders.iter().filter(|worker| !worker.is_empty()).count();
@@ -3111,7 +3126,7 @@ fn scan_with_coverage(
         checkpoint::Identities::with_capacity(if capture_ids { folder_count } else { 0 });
     for (path, entries, error, sequence, ids) in folders.into_iter().flatten() {
         if let Some(error) = error {
-            incomplete.insert(path.clone(), error);
+            incomplete.insert(path.as_ref().to_owned(), error);
         } else if let Some(coverage) = &mut coverage
             && pending_lookup
                 .as_ref()
@@ -3129,7 +3144,7 @@ fn scan_with_coverage(
                                 })))
                 })
         {
-            coverage.verified.insert(path.clone(), sequence);
+            coverage.verified.insert(path.as_ref().to_owned(), sequence);
         }
         if capture_ids && let Some(ids) = ids {
             identities.insert(path.clone(), ids);
@@ -3155,13 +3170,13 @@ fn scan_with_coverage(
     let mut denied = HashMap::new();
     for (path, error) in &incomplete {
         if capture_ids
-            && opened[path].is_empty()
+            && opened[path.as_path()].is_empty()
             && error.kind() == io::ErrorKind::PermissionDenied
             && let Some(code) = error.raw_os_error()
         {
             denied.insert(path.clone(), code);
         }
-        opened.remove(path);
+        opened.remove(path.as_path());
     }
     let file_identities = (capture_ids
         && denied.len() == incomplete.len()
@@ -3259,7 +3274,7 @@ fn directory_layout(
     };
     let mut ranges = HashMap::with_capacity(opened.len() + incomplete.len());
     let mut issues = TreeReadIssues::default();
-    let root_listing = &opened[root];
+    let (root_key, root_listing) = opened.get_key_value(root).expect("opened root listing");
     let failed = SparsePathMap::new(incomplete);
     let root_error = failed.get(root);
     let root_unavailable = root_error.filter(|_| root_listing.is_empty());
@@ -3267,14 +3282,14 @@ fn directory_layout(
         issues.record_failure(error);
     }
     let mut stack = vec![(
-        root,
+        root_key,
         root_listing.iter().enumerate(),
         0,
         retain_listing(root_listing)?,
     )];
     while let Some((path, folder, start, listing)) = stack.last_mut() {
         let Some((offset, entry)) = folder.next() else {
-            ranges.insert((*path).to_owned(), *start..positions.len());
+            ranges.insert((*path).clone(), *start..positions.len());
             stack.pop();
             continue;
         };
@@ -3291,15 +3306,15 @@ fn directory_layout(
             if let Some(error) = error {
                 issues.record(error);
             }
-            if let Some(child) = opened.get(path) {
+            if let Some((key, child)) = opened.get_key_value(path) {
                 stack.push((
-                    path,
+                    key,
                     child.iter().enumerate(),
                     positions.len(),
                     retain_listing(child)?,
                 ));
             } else if error.is_some() {
-                ranges.insert(path.to_owned(), positions.len()..positions.len());
+                ranges.insert(path.into(), positions.len()..positions.len());
             }
         }
     }
@@ -3327,7 +3342,7 @@ fn directory_layout(
 }
 
 type OpenedDirectory = (
-    PathBuf,
+    DirectoryKey,
     Arc<DirectoryListing>,
     Option<io::Error>,
     u64,
@@ -3335,10 +3350,10 @@ type OpenedDirectory = (
 );
 
 fn open_directories(
-    root: PathBuf,
+    root: DirectoryKey,
     pool: Option<&rayon::ThreadPool>,
     ranged: bool,
-    open: &(impl Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync),
+    open: &(impl Fn(DirectoryKey) -> Result<OpenedDirectory, ScanAbort> + Sync),
 ) -> Result<Vec<Vec<OpenedDirectory>>, ScanAbort> {
     let Some(pool) = pool else {
         let mut folders = Vec::new();
@@ -3378,8 +3393,8 @@ struct DirectoryWalk<'a, F> {
     failure: Mutex<Option<ScanAbort>>,
 }
 
-impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<'_, F> {
-    fn visit<'scope>(&'scope self, mut path: PathBuf, scope: &rayon::Scope<'scope>) {
+impl<F: Fn(DirectoryKey) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<'_, F> {
+    fn visit<'scope>(&'scope self, mut path: DirectoryKey, scope: &rayon::Scope<'scope>) {
         let worker = rayon::current_thread_index().expect("directory pool worker");
         while !self.stopped.load(Ordering::Relaxed) {
             let folder = match (self.open)(path) {
@@ -3417,7 +3432,7 @@ impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<
         &'scope self,
         entries: Arc<DirectoryListing>,
         scope: &rayon::Scope<'scope>,
-    ) -> Option<PathBuf> {
+    ) -> Option<DirectoryKey> {
         let children = entries
             .iter()
             .enumerate()
@@ -3426,7 +3441,7 @@ impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<
         if children.len() < MIN_DIRECTORY_RANGE_CHILDREN {
             let mut paths = children
                 .into_iter()
-                .map(|index| child_path_at(&entries, index).to_owned());
+                .map(|index| child_key_at(&entries, index));
             let first = paths.next();
             for path in paths {
                 if self.stopped.load(Ordering::Relaxed) {
@@ -3449,7 +3464,7 @@ impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<
                 self.visit_range(&entries, &children[start..end], scope);
             });
         }
-        let first = child_path_at(&entries, children[0]).to_owned();
+        let first = child_key_at(&entries, children[0]);
         scope.spawn(move |scope| self.visit_range(&entries, &children[1..width], scope));
         Some(first)
     }
@@ -3464,30 +3479,33 @@ impl<F: Fn(PathBuf) -> Result<OpenedDirectory, ScanAbort> + Sync> DirectoryWalk<
             if self.stopped.load(Ordering::Relaxed) {
                 return;
             }
-            self.visit(child_path_at(entries, index).to_owned(), scope);
+            self.visit(child_key_at(entries, index), scope);
         }
     }
 }
 
-fn child_path_at(entries: &DirectoryListing, index: usize) -> &Path {
+fn child_key_at(entries: &DirectoryListing, index: usize) -> DirectoryKey {
     entries
         .get(index)
-        .and_then(RowRef::directory_path)
+        .and_then(RowRef::shared_directory_path)
         .expect("directory row path")
 }
 
-fn child_paths(entries: &DirectoryListing) -> impl Iterator<Item = PathBuf> + '_ {
+fn child_paths(entries: &DirectoryListing) -> impl Iterator<Item = DirectoryKey> + '_ {
     entries
         .iter()
-        .filter_map(traversable_path)
-        .map(Path::to_owned)
+        .filter(|&entry| row_can_descend(entry))
+        .filter_map(RowRef::shared_directory_path)
 }
 
 fn directory_range_memory(path: &Path) -> usize {
-    size_of::<(PathBuf, Range<usize>)>()
-        + size_of::<Arc<DirectoryListing>>()
-        + path.as_os_str().len()
-        + 8
+    directory_maps_memory() + directory_key_memory(path)
+}
+
+fn directory_maps_memory() -> usize {
+    size_of::<(DirectoryKey, Range<usize>)>()
+        + size_of::<(DirectoryKey, Arc<DirectoryListing>)>()
+        + 2
 }
 
 fn can_descend(entry: &Entry) -> bool {
@@ -3710,7 +3728,7 @@ fn read_packed_listing(
                             + size_of::<RowLocation>() * builder.len()
                             + ids
                                 .as_ref()
-                                .map_or(0, |ids| identity_memory(path, ids.capacity()));
+                                .map_or(0, |ids| identity_memory(ids.capacity()));
                         progress.record(memory.saturating_sub(charged), builder.len() - counted)?;
                         charged = charged.max(memory);
                         counted = builder.len();
@@ -3727,10 +3745,8 @@ fn read_packed_listing(
     let ids = ids
         .filter(|_| first_error.is_none())
         .map(Arc::<[u64]>::from);
-    let memory = listing_memory(&completed)
-        + ids
-            .as_ref()
-            .map_or(0, |ids| identity_memory(path, ids.len()));
+    let memory =
+        listing_memory(&completed) + ids.as_ref().map_or(0, |ids| identity_memory(ids.len()));
     if charged > memory {
         progress
             .memory
@@ -3771,11 +3787,7 @@ fn read_listing(
     let mut entries = Vec::new();
     let mut first_error: Option<io::Error> = None;
     let mut ids = capture_ids.then(Vec::new);
-    let mut memory = if capture_ids {
-        identity_memory(path, 0)
-    } else {
-        0
-    };
+    let mut memory = if capture_ids { identity_memory(0) } else { 0 };
     let cache = cache_dir().filter(|cache| listing_can_contain_cache(path, cache));
     for (index, item) in std::iter::from_fn(|| directory.next_identified()).enumerate() {
         if index.is_multiple_of(256) {
@@ -3812,8 +3824,8 @@ fn read_listing(
     Ok((entries, first_error, ids))
 }
 
-fn identity_memory(path: &Path, count: usize) -> usize {
-    size_of::<(PathBuf, Arc<[u64]>)>() + path.as_os_str().len() + count * size_of::<u64>()
+fn identity_memory(count: usize) -> usize {
+    size_of::<(DirectoryKey, Arc<[u64]>)>() + count * size_of::<u64>()
 }
 
 fn listing_can_contain_cache(path: &Path, cache: &Path) -> bool {
@@ -3903,7 +3915,7 @@ mod tests {
         let right_link = right.join("second.txt");
         let dirs = Directories::from([
             (
-                root.clone(),
+                root.as_path().into(),
                 DirectoryListing::dense(Arc::from([Entry::new(
                     directory.clone(),
                     "directory".into(),
@@ -3911,7 +3923,7 @@ mod tests {
                 )])),
             ),
             (
-                left.clone(),
+                left.as_path().into(),
                 DirectoryListing::dense(Arc::from([Entry::new(
                     left_link.clone(),
                     "first.txt".into(),
@@ -3919,7 +3931,7 @@ mod tests {
                 )])),
             ),
             (
-                right.clone(),
+                right.as_path().into(),
                 DirectoryListing::dense(Arc::from([
                     Entry::new(right_link.clone(), "second.txt".into(), EntryKind::File),
                     Entry::new(nested.clone(), "nested".into(), EntryKind::Directory),
@@ -3927,9 +3939,9 @@ mod tests {
             ),
         ]);
         let identities = checkpoint::Identities::from([
-            (root, Arc::from([10])),
-            (left.clone(), Arc::from([42])),
-            (right.clone(), Arc::from([42, 11])),
+            (root.into(), Arc::from([10])),
+            (left.as_path().into(), Arc::from([42])),
+            (right.as_path().into(), Arc::from([42, 11])),
         ]);
         let mut changes = HashMap::from([
             (
@@ -4064,9 +4076,9 @@ mod tests {
         let key = Key::new(fixture.0.clone(), ListingOptions::default());
         let processed = AtomicUsize::new(0);
         let before = scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
-        assert!(!before.directories.contains_key(&hidden));
+        assert!(!before.directories.contains_key(hidden.as_path()));
         assert!(might_list_directory(
-            &before.directories[&fixture.0],
+            &before.directories[fixture.0.as_path()],
             &hidden
         ));
 
@@ -4212,7 +4224,7 @@ mod tests {
         let mut dirty = classify_change(root, Ok(event)).unwrap();
 
         let mut incomplete = before.clone();
-        Arc::make_mut(&mut incomplete.directories).remove(&nested);
+        Arc::make_mut(&mut incomplete.directories).remove(nested.as_path());
         assert!(
             reconcile_listings(&key, &incomplete, &mut dirty, &|| false, &unbounded)
                 .unwrap()
@@ -4459,13 +4471,40 @@ mod tests {
     }
 
     #[test]
+    fn live_catalogue_shares_the_walked_key_with_the_listing_and_range() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let child = root.join("日本語");
+        fs::create_dir(&child).unwrap();
+        let snapshot = scan(
+            &Key::new(root.clone(), ListingOptions::default()),
+            None,
+            &Dirty::all(),
+            &AtomicUsize::new(0),
+            &|| false,
+            &unbounded,
+        )
+        .unwrap();
+        let listed_key = snapshot.directories[root.as_path()]
+            .get(0)
+            .unwrap()
+            .shared_directory_path()
+            .unwrap();
+        let (directory_key, _) = snapshot.directories.get_key_value(child.as_path()).unwrap();
+        let (range_key, range) = snapshot.ranges.get_key_value(child.as_path()).unwrap();
+        assert!(Arc::ptr_eq(&listed_key, directory_key));
+        assert!(Arc::ptr_eq(directory_key, range_key));
+        assert!(range.is_empty());
+    }
+
+    #[test]
     fn directory_layout_separates_denied_children_from_read_failures() {
         let root = PathBuf::from("scope");
         let denied = root.join("denied");
         let broken = root.join("broken");
         let visible = root.join("visible.txt");
         let mut opened = Directories::from([(
-            root.clone(),
+            root.as_path().into(),
             DirectoryListing::dense(Arc::from([
                 Entry::new(denied.clone(), "denied".into(), EntryKind::Directory),
                 Entry::new(broken.clone(), "broken".into(), EntryKind::Directory),
@@ -4489,7 +4528,7 @@ mod tests {
 
         let partial = broken.join("partial.txt");
         opened.insert(
-            broken.clone(),
+            broken.as_path().into(),
             DirectoryListing::dense(Arc::from([Entry::new(
                 partial.clone(),
                 "partial.txt".into(),
@@ -4499,12 +4538,12 @@ mod tests {
         incomplete.insert(broken.clone(), io::Error::other("directory read failed"));
         processed.store(4, Ordering::Relaxed);
         let layout = directory_layout(&root, &opened, &incomplete, &progress).unwrap();
-        assert_eq!(layout.ranges[&broken], 2..3);
+        assert_eq!(layout.ranges[broken.as_path()], 2..3);
         assert!(std::ptr::eq(
             layout.rows.get(2).unwrap().as_entry().unwrap(),
-            opened[&broken].get(0).unwrap().as_entry().unwrap()
+            opened[broken.as_path()].get(0).unwrap().as_entry().unwrap()
         ));
-        opened.remove(&broken);
+        opened.remove(broken.as_path());
         assert_eq!(layout.rows.get(2).unwrap().path(), partial);
         assert_eq!(layout.rows.get(3).unwrap().path(), visible);
         assert_eq!(layout.coverage.denied, 1);
@@ -4516,8 +4555,10 @@ mod tests {
                 .contains("directory read failed")
         );
 
-        let unreadable_root =
-            Directories::from([(root.clone(), DirectoryListing::dense(Arc::from([])))]);
+        let unreadable_root = Directories::from([(
+            root.as_path().into(),
+            DirectoryListing::dense(Arc::from([])),
+        )]);
         let incomplete = HashMap::from([(
             root.clone(),
             io::Error::from(io::ErrorKind::PermissionDenied),
@@ -4548,8 +4589,8 @@ mod tests {
         let mut before =
             scan(&key, None, &Dirty::all(), &processed, &|| false, &unbounded).unwrap();
         let listings = Arc::make_mut(&mut before.directories);
-        listings.remove(&empty);
-        listings.remove(&partial);
+        listings.remove(empty.as_path());
+        listings.remove(partial.as_path());
 
         let mut memo = HashSet::new();
         let descendant = empty.join("unobserved").join("parent");
@@ -4894,10 +4935,10 @@ mod tests {
             .num_threads(2)
             .build()
             .unwrap();
-        let folders = open_directories(fixture.0.clone(), Some(&pool), false, &|path| {
-            if path == slow {
+        let folders = open_directories(fixture.0.as_path().into(), Some(&pool), false, &|path| {
+            if path.as_ref() == slow {
                 descendant.recv_timeout(Duration::from_secs(5)).unwrap();
-            } else if path == leaf {
+            } else if path.as_ref() == leaf {
                 finished.send(()).unwrap();
             }
             let mut entries = fs::read_dir(&path)
@@ -4924,21 +4965,21 @@ mod tests {
             MIN_DIRECTORY_RANGE_CHILDREN - 1,
             MIN_DIRECTORY_RANGE_CHILDREN,
         ] {
-            let open = |path: PathBuf| {
-                let entries = if path == root {
+            let open = |path: DirectoryKey| {
+                let entries = if path.as_ref() == root {
                     (0..count)
                         .map(|number| {
                             let name = format!("{number:02}");
                             Entry::new(root.join(&name), name.into(), EntryKind::Directory)
                         })
                         .collect::<Vec<_>>()
-                } else if path == nested.parent().unwrap() {
+                } else if path.as_ref() == nested.parent().unwrap() {
                     vec![Entry::new(
                         nested.clone(),
                         "nested".into(),
                         EntryKind::Directory,
                     )]
-                } else if path == nested {
+                } else if path.as_ref() == nested {
                     vec![Entry::new(
                         nested.join("result.txt"),
                         "result.txt".into(),
@@ -4947,7 +4988,8 @@ mod tests {
                 } else {
                     Vec::new()
                 };
-                let error = (path == denied).then(|| io::ErrorKind::PermissionDenied.into());
+                let error =
+                    (path.as_ref() == denied).then(|| io::ErrorKind::PermissionDenied.into());
                 Ok((
                     path,
                     DirectoryListing::dense(entries.into()),
@@ -4960,13 +5002,13 @@ mod tests {
                 let mut opened = Directories::new();
                 let mut incomplete = HashMap::new();
                 for (path, entries, error, _, _) in
-                    open_directories(root.clone(), Some(&pool), ranged, &open)
+                    open_directories(root.as_path().into(), Some(&pool), ranged, &open)
                         .unwrap()
                         .into_iter()
                         .flatten()
                 {
                     if let Some(error) = error {
-                        incomplete.insert(path.clone(), error);
+                        incomplete.insert(path.as_ref().to_owned(), error);
                     }
                     assert!(opened.insert(path, entries).is_none());
                 }
@@ -5307,8 +5349,8 @@ mod tests {
             .unwrap();
             assert!(snapshot.rows.iter().any(|entry| entry.path() == added));
             assert!(Arc::ptr_eq(
-                &snapshot.directories[&sibling],
-                &previous.directories[&sibling],
+                &snapshot.directories[sibling.as_path()],
+                &previous.directories[sibling.as_path()],
             ));
             let mut pending = scope.state.lock().unwrap().dirty.take().unwrap();
             assert_eq!(
@@ -5568,8 +5610,8 @@ mod tests {
         )
         .unwrap();
         assert!(Arc::ptr_eq(
-            &original.directories[&unchanged],
-            &updated.directories[&unchanged]
+            &original.directories[unchanged.as_path()],
+            &updated.directories[unchanged.as_path()]
         ));
         assert!(updated.rows.iter().any(|row| row.path() == after));
         assert!(
