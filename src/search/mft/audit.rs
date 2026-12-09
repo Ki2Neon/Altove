@@ -369,7 +369,7 @@ pub(super) fn verify_ranked_name(
     RankedVerification::Unresolved
 }
 
-fn proven_denied(path: &Path) -> bool {
+pub(super) fn proven_denied(path: &Path) -> bool {
     match fs::read_dir(path) {
         Err(error) => error.kind() == io::ErrorKind::PermissionDenied,
         Ok(mut listed) => {

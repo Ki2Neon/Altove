@@ -559,9 +559,14 @@ pub fn invalidate_scope(path: &Path) {
 
 pub(crate) fn prepare_nested(root: PathBuf, options: ListingOptions) {
     #[cfg(all(windows, feature = "search-perf"))]
-    if mft_experiment_mode() == Some(MftExperiment::Prepared) && mft_preview_enabled() {
-        mft::prepare_experimental(root, options);
-        return;
+    if let Some(mode) = mft_experiment_mode() {
+        if mode.is_probe() {
+            return;
+        }
+        if mode == MftExperiment::Prepared && mft_preview_enabled() {
+            mft::prepare_experimental(root, options);
+            return;
+        }
     }
     catalogue::prewarm(root, options);
 }
@@ -950,6 +955,12 @@ fn execute(
     if request.cancelled.load(Ordering::Relaxed) {
         return None;
     }
+    #[cfg(all(windows, feature = "search-perf"))]
+    if mft_experiment_mode().is_some_and(MftExperiment::is_probe)
+        && !perf_requested_query(&request.query)
+    {
+        return Some(Outcome::default());
+    }
     let query = request.normalized_query();
     if query.is_empty()
         && (request.spec.target == Target::Content || request.spec.filter.is_empty())
@@ -989,12 +1000,29 @@ fn execute(
         }
     };
     #[cfg(all(windows, feature = "search-perf"))]
+    let mut mft_head_start = None;
+    #[cfg(all(windows, feature = "search-perf"))]
     if !remote
         && mft_final_requested(request)
         && let Some(mode) = mft_experiment_mode()
-        && let Some(outcome) = experimental_mft_outcome(request, &query, &prepared, mode)
+        && let (Source::Tree { root, options }, Prepared::Name(plan)) = (&request.source, &prepared)
     {
-        return Some(outcome);
+        let proof = || experimental_mft_outcome(request, &query, &prepared, mode);
+        let outcome = if matches!(mode, MftExperiment::Live | MftExperiment::OverlapProbe) {
+            let head_start = MftCatalogueHeadStart {
+                stop: Arc::new(AtomicBool::new(false)),
+                preview: allow_live_preview
+                    .then(|| Arc::new(LiveSearchPreview::new(request, root, plan.clone()))),
+            };
+            let outcome = head_start.during_proof(request, root, *options, proof);
+            mft_head_start = Some(head_start);
+            outcome
+        } else {
+            proof()
+        };
+        if outcome.is_some() {
+            return outcome;
+        }
     }
     if request.cancelled.load(Ordering::Relaxed) {
         return None;
@@ -1020,25 +1048,33 @@ fn execute(
             restored: false,
         }),
         Source::Tree { root, options } if !remote => {
-            let preview = match &prepared {
+            #[cfg(all(windows, feature = "search-perf"))]
+            let started_preview = mft_head_start
+                .as_ref()
+                .and_then(|head| head.preview.clone());
+            #[cfg(not(all(windows, feature = "search-perf")))]
+            let started_preview: Option<Arc<LiveSearchPreview>> = None;
+            let preview = started_preview.or_else(|| match &prepared {
                 Prepared::Name(plan @ MatchPlan::Terms { .. }) if allow_live_preview => Some(
                     Arc::new(LiveSearchPreview::new(request, root, plan.clone())),
                 ),
                 _ => None,
+            });
+            let mut emit_preview = || {
+                if let Some(entry) = preview.as_ref().and_then(|preview| preview.take()) {
+                    report.batch(|| Outcome {
+                        entries: vec![entry],
+                        ..Outcome::default()
+                    });
+                }
             };
+            emit_preview();
             let read = catalogue::read(
                 root,
                 *options,
                 &request.cancelled,
                 preview.as_ref(),
-                &mut |_| {
-                    if let Some(entry) = preview.as_ref().and_then(|preview| preview.take()) {
-                        report.batch(|| Outcome {
-                            entries: vec![entry],
-                            ..Outcome::default()
-                        });
-                    }
-                },
+                &mut |_| emit_preview(),
             )?;
             match read {
                 catalogue::Read::Ready(entries, coverage, metadata, delta, restored)
@@ -1129,6 +1165,15 @@ fn execute(
 enum MftExperiment {
     Live,
     Prepared,
+    SerialProbe,
+    OverlapProbe,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+impl MftExperiment {
+    fn is_probe(self) -> bool {
+        matches!(self, Self::SerialProbe | Self::OverlapProbe)
+    }
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
@@ -1137,6 +1182,8 @@ fn mft_experiment_mode() -> Option<MftExperiment> {
         LazyLock::new(|| match std::env::var("ALTOVE_TEST_MFT_FINAL").as_deref() {
             Ok("1") => Some(MftExperiment::Live),
             Ok("prepared") => Some(MftExperiment::Prepared),
+            Ok("probe-serial") => Some(MftExperiment::SerialProbe),
+            Ok("probe-overlap") => Some(MftExperiment::OverlapProbe),
             _ => None,
         });
     *MODE
@@ -1144,8 +1191,8 @@ fn mft_experiment_mode() -> Option<MftExperiment> {
 
 #[cfg(all(windows, feature = "search-perf"))]
 fn mft_final_requested(request: &Request) -> bool {
-    mft_experiment_mode().is_some()
-        && mft_preview_enabled()
+    mft_experiment_mode()
+        .is_some_and(|mode| mode.is_probe() || (mft_preview_enabled() && mft_access_available()))
         && request.spec.target == Target::Name
         && request.spec.filter.is_empty()
         && !request.options.regex
@@ -1153,6 +1200,58 @@ fn mft_final_requested(request: &Request) -> bool {
         && perf_requested_query(&request.query)
         && request.query.split_whitespace().count() == 1
         && matches!(&request.source, Source::Tree { root, options } if catalogue::ready_entries(root, *options).is_none())
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+struct MftCatalogueHeadStart {
+    stop: Arc<AtomicBool>,
+    preview: Option<Arc<LiveSearchPreview>>,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+impl MftCatalogueHeadStart {
+    fn during_proof(
+        &self,
+        request: &Request,
+        root: &Path,
+        options: ListingOptions,
+        proof: impl FnOnce() -> Option<Outcome>,
+    ) -> Option<Outcome> {
+        thread::scope(|scope| {
+            let (finished, pending) = flume::bounded::<()>(0);
+            let _ = thread::Builder::new()
+                .name("altove-mft-fallback".into())
+                .spawn_scoped(scope, move || {
+                    if pending.recv_timeout(Duration::from_millis(150))
+                        == Err(flume::RecvTimeoutError::Timeout)
+                        && !request.cancelled.load(Ordering::Relaxed)
+                        && !self.stop.load(Ordering::Acquire)
+                    {
+                        catalogue::prewarm_fallback(
+                            root.to_path_buf(),
+                            options,
+                            Arc::clone(&request.cancelled),
+                            Arc::clone(&self.stop),
+                            self.preview.clone(),
+                        );
+                        eprintln!("altove_perf search_mft_fallback_prewarm");
+                    }
+                });
+            let result = proof();
+            if result.is_some() {
+                self.stop.store(true, Ordering::Release);
+            }
+            drop(finished);
+            result
+        })
+    }
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+impl Drop for MftCatalogueHeadStart {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
@@ -1168,6 +1267,17 @@ fn experimental_mft_outcome(
         return None;
     };
     let started = Instant::now();
+    if mode.is_probe() {
+        let decline_at = started + Duration::from_millis(825);
+        while let Some(remaining) = decline_at.checked_duration_since(Instant::now()) {
+            if request.cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            thread::sleep(remaining.min(DELIVERY_INTERVAL));
+        }
+        eprintln!("altove_perf search_mft_final fallback probe_delay");
+        return None;
+    }
     let deadline = started + Duration::from_millis(900);
     let stop = || request.cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline;
     let candidates = mft::experimental_exact(
@@ -1199,9 +1309,10 @@ fn experimental_mft_outcome(
     }
     let count = entries.len();
     let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-    let signal = match mode {
-        MftExperiment::Live => "complete",
-        MftExperiment::Prepared => "prepared",
+    let signal = if mode == MftExperiment::Prepared {
+        "prepared"
+    } else {
+        "complete"
     };
     eprintln!("altove_perf search_mft_final {signal} {count}");
     eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {count}");

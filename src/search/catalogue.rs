@@ -242,7 +242,20 @@ struct Scope {
     #[cfg(windows)]
     use_generic_watch: AtomicBool,
     preview_pending: AtomicBool,
-    preview: Mutex<Weak<LiveSearchPreview>>,
+    preview: Mutex<PreviewSubscription>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewOwner {
+    Demand,
+    #[cfg(all(windows, feature = "search-perf"))]
+    Prewarm,
+}
+
+#[derive(Default)]
+struct PreviewSubscription {
+    subscriber: Weak<LiveSearchPreview>,
+    owner: Option<PreviewOwner>,
 }
 
 impl Scope {
@@ -265,20 +278,25 @@ impl Scope {
             #[cfg(windows)]
             use_generic_watch: AtomicBool::new(false),
             preview_pending: AtomicBool::new(false),
-            preview: Mutex::new(Weak::new()),
+            preview: Mutex::new(PreviewSubscription::default()),
         }
     }
 
-    fn start_preview(&self, preview: &Arc<LiveSearchPreview>) {
+    fn start_preview(&self, preview: &Arc<LiveSearchPreview>, owner: PreviewOwner) {
         let mut current = self.preview.lock().unwrap();
-        *current = Arc::downgrade(preview);
+        *current = PreviewSubscription {
+            subscriber: Arc::downgrade(preview),
+            owner: Some(owner),
+        };
         self.preview_pending.store(true, Ordering::Release);
     }
 
-    fn stop_preview(&self, preview: &Arc<LiveSearchPreview>) {
+    fn stop_preview(&self, preview: &Arc<LiveSearchPreview>, owner: Option<PreviewOwner>) {
         let mut current = self.preview.lock().unwrap();
-        if current.as_ptr() == Arc::as_ptr(preview) {
-            *current = Weak::new();
+        if current.subscriber.as_ptr() == Arc::as_ptr(preview)
+            && owner.is_none_or(|owner| current.owner == Some(owner))
+        {
+            *current = PreviewSubscription::default();
             self.preview_pending.store(false, Ordering::Release);
         }
     }
@@ -287,11 +305,11 @@ impl Scope {
         if entries.len() == 0 || !self.preview_pending.load(Ordering::Acquire) {
             return;
         }
-        let preview = self.preview.lock().unwrap().upgrade();
+        let preview = self.preview.lock().unwrap().subscriber.upgrade();
         if let Some(preview) = preview
             && preview.observe(entries)
         {
-            self.stop_preview(&preview);
+            self.stop_preview(&preview, None);
             self.ready.notify_all();
         }
     }
@@ -302,9 +320,80 @@ struct Catalogue {
     jobs: flume::Sender<BuildJob>,
     writes: flume::Sender<Persist>,
     hints: flume::Sender<Persist>,
-    pending_prewarm: Mutex<Option<Key>>,
+    prewarm: Mutex<PrewarmQueue>,
     listeners: Mutex<Vec<Listener>>,
     wake_listeners: flume::Sender<()>,
+}
+
+#[derive(Default)]
+struct PrewarmQueue {
+    pending: Option<(Key, PrewarmLease)>,
+    #[cfg(all(windows, feature = "search-perf"))]
+    active: Option<Key>,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+struct ActivePrewarm;
+
+#[cfg(all(windows, feature = "search-perf"))]
+impl Drop for ActivePrewarm {
+    fn drop(&mut self) {
+        catalogue().prewarm.lock().unwrap().active = None;
+    }
+}
+
+#[derive(Default)]
+struct PrewarmLease {
+    #[cfg(all(windows, feature = "search-perf"))]
+    fallback: Option<FallbackPrewarm>,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+struct FallbackPrewarm {
+    cancelled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    preview: Option<Arc<LiveSearchPreview>>,
+}
+
+impl PrewarmLease {
+    fn stopped(&self) -> bool {
+        #[cfg(all(windows, feature = "search-perf"))]
+        {
+            self.fallback.as_ref().is_some_and(|fallback| {
+                fallback.cancelled.load(Ordering::Relaxed) || fallback.stop.load(Ordering::Relaxed)
+            })
+        }
+        #[cfg(not(all(windows, feature = "search-perf")))]
+        false
+    }
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+struct PrewarmPreview<'a> {
+    scope: &'a Scope,
+    preview: &'a Arc<LiveSearchPreview>,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+impl<'a> PrewarmPreview<'a> {
+    fn start(scope: &'a Scope, preview: &'a Arc<LiveSearchPreview>) -> Option<Self> {
+        // Demand registers the foreground preview and waiter under this lock.
+        let _state = scope.state.lock().unwrap();
+        if scope.waiters.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        scope.start_preview(preview, PreviewOwner::Prewarm);
+        Some(Self { scope, preview })
+    }
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+impl Drop for PrewarmPreview<'_> {
+    fn drop(&mut self) {
+        // The fallback read may now own the same preview Arc.
+        self.scope
+            .stop_preview(self.preview, Some(PreviewOwner::Prewarm));
+    }
 }
 
 enum BuildJob {
@@ -474,7 +563,7 @@ fn catalogue() -> &'static Catalogue {
             jobs,
             writes,
             hints,
-            pending_prewarm: Mutex::new(None),
+            prewarm: Mutex::new(PrewarmQueue::default()),
             listeners: Mutex::new(Vec::new()),
             wake_listeners,
         }
@@ -542,12 +631,52 @@ pub(super) fn memory_limit_changed() {
 }
 
 pub(super) fn prewarm(root: PathBuf, options: ListingOptions) {
+    queue_prewarm(Key::new(root, options), PrewarmLease::default());
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) fn prewarm_fallback(
+    root: PathBuf,
+    options: ListingOptions,
+    cancelled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    preview: Option<Arc<LiveSearchPreview>>,
+) {
+    let key = Key::new(root, options);
+    let existing = catalogue().scopes.lock().unwrap().get(&key).cloned();
+    if existing.is_some_and(|scope| {
+        let state = scope.state.lock().unwrap();
+        state.running || state.queued || state.direct.is_some() || state.dirty.is_none()
+    }) {
+        return;
+    }
+    queue_prewarm(
+        key,
+        PrewarmLease {
+            fallback: Some(FallbackPrewarm {
+                cancelled,
+                stop,
+                preview,
+            }),
+        },
+    );
+}
+
+fn queue_prewarm(key: Key, lease: PrewarmLease) {
+    if lease.stopped() {
+        return;
+    }
     // Updating the latest intent must not probe a drive on the UI thread.
     let index = catalogue();
-    let mut pending = index.pending_prewarm.lock().unwrap();
-    let already_queued = pending.replace(Key::new(root, options)).is_some();
+    let mut queue = index.prewarm.lock().unwrap();
+    #[cfg(all(windows, feature = "search-perf"))]
+    if lease.fallback.is_some() && (queue.pending.is_some() || queue.active.as_ref() == Some(&key))
+    {
+        return;
+    }
+    let already_queued = queue.pending.replace((key, lease)).is_some();
     if !already_queued && index.jobs.try_send(BuildJob::Prewarm).is_err() {
-        *pending = None;
+        queue.pending = None;
     }
 }
 
@@ -648,7 +777,7 @@ struct Demand<'a> {
 impl<'a> Demand<'a> {
     fn new(scope: &'a Scope, preview: Option<&'a Arc<LiveSearchPreview>>) -> Self {
         if let Some(preview) = preview {
-            scope.start_preview(preview);
+            scope.start_preview(preview, PreviewOwner::Demand);
         }
         scope.waiters.fetch_add(1, Ordering::Relaxed);
         scope.ready.notify_all();
@@ -659,7 +788,7 @@ impl<'a> Demand<'a> {
 impl Drop for Demand<'_> {
     fn drop(&mut self) {
         if let Some(preview) = self.preview {
-            self.scope.stop_preview(preview);
+            self.scope.stop_preview(preview, Some(PreviewOwner::Demand));
         }
         self.scope.waiters.fetch_sub(1, Ordering::Relaxed);
     }
@@ -883,18 +1012,32 @@ fn classify_paths(
 
 fn build_scopes(receiver: flume::Receiver<BuildJob>, writes: flume::Sender<Persist>) {
     while let Ok(job) = receiver.recv() {
+        #[cfg(all(windows, feature = "search-perf"))]
+        let mut _active_prewarm = None;
         let (scope, speculative) = match job {
-            BuildJob::Scope(scope) => (scope, false),
+            BuildJob::Scope(scope) => (scope, None),
             BuildJob::Flush(done, deadline) => {
                 let _ = writes.send_deadline(Persist::Flush(done), deadline);
                 continue;
             }
             BuildJob::Prewarm => {
-                let key = catalogue().pending_prewarm.lock().unwrap().take();
-                if !receiver.is_empty() {
+                let pending = {
+                    let mut queue = catalogue().prewarm.lock().unwrap();
+                    let pending = queue.pending.take();
+                    #[cfg(all(windows, feature = "search-perf"))]
+                    if let Some((key, _)) = &pending {
+                        queue.active = Some(key.clone());
+                        _active_prewarm = Some(ActivePrewarm);
+                    }
+                    pending
+                };
+                let Some((key, lease)) = pending else {
+                    continue;
+                };
+                if lease.stopped() || !receiver.is_empty() {
                     continue;
                 }
-                let Some(scope) = key.and_then(scope_for) else {
+                let Some(scope) = scope_for(key) else {
                     continue;
                 };
                 let mut state = scope.state.lock().unwrap();
@@ -907,7 +1050,7 @@ fn build_scopes(receiver: flume::Receiver<BuildJob>, writes: flume::Sender<Persi
                     continue;
                 }
                 drop(state);
-                (scope, true)
+                (scope, Some(lease))
             }
         };
         {
@@ -924,9 +1067,36 @@ fn build_scopes(receiver: flume::Receiver<BuildJob>, writes: flume::Sender<Persi
                 );
             }
         }
-        let preempt =
-            || speculative && scope.waiters.load(Ordering::Relaxed) == 0 && !receiver.is_empty();
-        if let Some(write) = rebuild_scope(&scope, &preempt, &memory_limit) {
+        if speculative.as_ref().is_some_and(|lease| lease.stopped())
+            && scope.waiters.load(Ordering::Relaxed) == 0
+        {
+            continue;
+        }
+        #[cfg(all(windows, feature = "search-perf"))]
+        let prewarm_preview = speculative
+            .as_ref()
+            .filter(|lease| !lease.stopped())
+            .and_then(|lease| lease.fallback.as_ref())
+            .and_then(|fallback| fallback.preview.as_ref())
+            .and_then(|preview| PrewarmPreview::start(&scope, preview));
+        let preempt = || {
+            speculative.as_ref().is_some_and(|lease| {
+                scope.waiters.load(Ordering::Relaxed) == 0
+                    && (lease.stopped() || !receiver.is_empty())
+            })
+        };
+        #[cfg(all(windows, feature = "search-perf"))]
+        if speculative
+            .as_ref()
+            .is_some_and(|lease| lease.fallback.is_some())
+            && !preempt()
+        {
+            eprintln!("altove_perf search_mft_fallback_started");
+        }
+        let write = rebuild_scope(&scope, &preempt, &memory_limit);
+        #[cfg(all(windows, feature = "search-perf"))]
+        drop(prewarm_preview);
+        if let Some(write) = write {
             // A pending pair of C: snapshots can retain gigabytes of rows.
             let _ = writes.try_send(write);
         }
@@ -5517,6 +5687,82 @@ mod tests {
             state.snapshot.as_ref().unwrap().rows.get(0).unwrap().path(),
             result
         );
+    }
+
+    #[cfg(all(windows, feature = "search-perf"))]
+    #[test]
+    fn fallback_prewarm_preview_hands_off_to_foreground_and_clears_unowned_preview() {
+        use crate::{
+            browser::RequestKey,
+            search::{MatchPlan, Options, Request, Source, Spec},
+        };
+
+        let root = PathBuf::from("preview-root");
+        let options = ListingOptions::default();
+        let scope = Scope::new(Key::new(root.clone(), options));
+        let request = Request {
+            key: RequestKey {
+                view: 1,
+                generation: 1,
+            },
+            query_generation: 1,
+            query: "report".into(),
+            options: Options::default(),
+            spec: Spec::default(),
+            listing_root: None,
+            source: Source::Tree {
+                root: root.clone(),
+                options,
+            },
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let plan = MatchPlan::new(&request.query, request.options).unwrap();
+        let preview = Arc::new(LiveSearchPreview::new(&request, &root, plan.clone()));
+        let other = Arc::new(LiveSearchPreview::new(&request, &root, plan));
+        let prewarm = PrewarmPreview::start(&scope, &preview).unwrap();
+        let foreground = {
+            let _state = scope.state.lock().unwrap();
+            Demand::new(&scope, Some(&preview))
+        };
+        assert!(PrewarmPreview::start(&scope, &other).is_none());
+        drop(prewarm);
+        assert!(scope.preview_pending.load(Ordering::Relaxed));
+        assert_eq!(
+            scope.preview.lock().unwrap().subscriber.as_ptr(),
+            Arc::as_ptr(&preview)
+        );
+        drop(foreground);
+        assert!(!scope.preview_pending.load(Ordering::Relaxed));
+
+        let prewarm = PrewarmPreview::start(&scope, &preview).unwrap();
+        let foreground = {
+            let _state = scope.state.lock().unwrap();
+            Demand::new(&scope, None)
+        };
+        drop(prewarm);
+        assert!(!scope.preview_pending.load(Ordering::Relaxed));
+        drop(foreground);
+    }
+
+    #[cfg(all(windows, feature = "search-perf"))]
+    #[test]
+    fn fallback_prewarm_lease_stops_on_cancellation_or_mft_success() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let lease = PrewarmLease {
+            fallback: Some(FallbackPrewarm {
+                cancelled: cancelled.clone(),
+                stop: stop.clone(),
+                preview: None,
+            }),
+        };
+        assert!(!lease.stopped());
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(lease.stopped());
+        cancelled.store(false, Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        assert!(lease.stopped());
+        assert!(!PrewarmLease::default().stopped());
     }
 
     #[test]

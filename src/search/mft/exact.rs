@@ -4,6 +4,7 @@
 //! the live namespace and visibility before any candidate can become a result.
 
 use std::{
+    io,
     os::windows::io::OwnedHandle,
     path::{Path, PathBuf},
     sync::{
@@ -17,22 +18,22 @@ use windows::Win32::Security::{GetTokenInformation, TOKEN_STATISTICS, TokenStati
 
 use crate::search::{
     ListingOptions, MatchPlan, Options, RESULT_LIMIT, Rank, RowOrder, journal, local_directory,
+    visible_tree_entry,
 };
 use crate::startup;
 
 use super::{
-    AuditInventory, AuditMode,
-    audit::{RankedVerification, verify_ranked_name},
+    AuditInventory, AuditMode, AuditName, PREPARED_LIFETIME,
+    audit::{RankedVerification, proven_denied, verify_ranked_name},
     audit_names,
     broker::with_audit_token,
     capture_resident,
-    fence::Fence,
+    fence::{Fence, LeafFence, MAX_DIRTY_PARENTS},
     matcher::Needle,
-    query_resident,
+    query_resident, replay_paths,
     resident::Resident,
 };
 
-const PREPARED_LIFETIME: Duration = Duration::from_secs(30);
 static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -64,7 +65,7 @@ pub(super) fn complete(
         stop,
         token,
     };
-    let proof = Proof::start(root, token, stop)?;
+    let proof = Proof::start(root, token, stop, false)?;
     query.complete(&proof, None).map(|(result, _)| result)
 }
 
@@ -91,11 +92,13 @@ pub(super) fn prepare(
     if let Some(ready) = state.as_mut()
         && ready.usable(root, token, epoch)
         && ready.resident.memory() <= limit
-        && let Some(cursor) = ready.proof.stable_through(root, token, &stop)
+        && let Some(cursor) = ready.proof.stable_through(root, token, &stop, None)
         && ready.current(epoch)
+        && !stop()
     {
         ready.proof.cursor = cursor;
-        return !stop();
+        ready.created = Instant::now();
+        return true;
     }
     // Drop the retired allocation before attempting to build its replacement.
     *state = None;
@@ -170,13 +173,13 @@ impl Prepared {
         token: &OwnedHandle,
         epoch: u64,
     ) -> Option<Self> {
-        let mut proof = Proof::start(root, token, stop)?;
-        let cancelled = || stop() || proof.fence.observed_change();
+        let mut proof = Proof::start(root, token, stop, root.parent().is_none())?;
+        let cancelled = || stop() || proof.fence.changed_during_capture();
         let resident = capture_resident(root, &proof.scope, limit, &cancelled)?;
         if resident.is_empty() || resident.memory() > limit {
             return None;
         }
-        proof.cursor = proof.stable_through(root, token, stop)?;
+        proof.cursor = proof.stable_through(root, token, stop, None)?;
         Some(Self {
             root: root.to_owned(),
             proof,
@@ -203,24 +206,62 @@ fn current_snapshot(prepared: u64, current: u64, age: Duration) -> bool {
 }
 
 struct Proof {
-    fence: Fence,
+    fence: ProofFence,
     scope: local_directory::MftScope,
     cursor: journal::Position,
     token: TokenKey,
 }
 
+enum ProofFence {
+    Strict(Fence),
+    Leaves(LeafFence),
+}
+
+impl ProofFence {
+    fn scope_identity(&self) -> (u64, u64) {
+        match self {
+            Self::Strict(watch) => watch.scope_identity(),
+            Self::Leaves(watch) => watch.scope_identity(),
+        }
+    }
+
+    fn observed_change(&self) -> bool {
+        match self {
+            Self::Strict(watch) => watch.observed_change(),
+            Self::Leaves(watch) => watch.observed_change(),
+        }
+    }
+
+    fn changed_during_capture(&self) -> bool {
+        self.observed_change()
+            || matches!(self, Self::Leaves(watch) if watch.observed_leaf_change())
+    }
+}
+
+struct Replay {
+    since: journal::Position,
+    generation: u64,
+    parents: Vec<u64>,
+}
+
 impl Proof {
-    fn start(root: &Path, token: &OwnedHandle, stop: &dyn Fn() -> bool) -> Option<Self> {
+    fn start(
+        root: &Path,
+        token: &OwnedHandle,
+        stop: &dyn Fn() -> bool,
+        allow_replay: bool,
+    ) -> Option<Self> {
         if stop() {
             return None;
         }
         let token_key = TokenKey::read(token)?;
         let cursor = journal::position(root)?;
         let (fence, scope) = with_audit_token(token, || {
-            Some((
-                Fence::start(root)?,
-                local_directory::mft_scope_binding(root)?,
-            ))
+            let fence = allow_replay
+                .then(|| LeafFence::start(root).map(ProofFence::Leaves))
+                .flatten()
+                .or_else(|| Fence::start(root).map(ProofFence::Strict))?;
+            Some((fence, local_directory::mft_scope_binding(root)?))
         })
         .ok()??;
         (fence.scope_identity() == scope.identity && !stop()).then_some(Self {
@@ -243,20 +284,58 @@ impl Proof {
                 == Some(self.scope)
     }
 
+    fn replay(&self, root: &Path, stop: &dyn Fn() -> bool) -> Option<Option<Replay>> {
+        let ProofFence::Leaves(watch) = &self.fence else {
+            return Some(None);
+        };
+        if stop() {
+            return None;
+        }
+        let since = journal::position(root)?;
+        let dirty = watch.parents()?;
+        let changes = journal::leaf_parent_changes(root, self.cursor, since, stop)?;
+        let mut parents = dirty.ids;
+        parents.extend(changes);
+        parents.sort_unstable();
+        parents.dedup();
+        (!stop() && parents.len() <= MAX_DIRTY_PARENTS).then_some(Some(Replay {
+            since,
+            generation: dirty.generation,
+            parents,
+        }))
+    }
+
     fn stable_through(
         &self,
         root: &Path,
         token: &OwnedHandle,
         stop: &dyn Fn() -> bool,
+        replay: Option<&Replay>,
     ) -> Option<journal::Position> {
-        if stop() || self.fence.observed_change() {
+        if stop() || self.fence.observed_change() || !self.matches_scope(root, token) {
             return None;
         }
         let after = journal::position(root)?;
-        let journal = journal::name_stability(root, self.cursor, after, stop);
-        let watch = journal == journal::NameStability::Stable && self.fence.stable();
-        let scope = watch && self.matches_scope(root, token);
-        continued(journal, watch, scope, stop()).then_some(after)
+        let start = replay.map_or(self.cursor, |replay| replay.since);
+        let journal = journal::name_stability(root, start, after, stop);
+        let watch = journal == journal::NameStability::Stable
+            && match (&self.fence, replay) {
+                (ProofFence::Strict(watch), None) => watch.stable(),
+                (ProofFence::Leaves(watch), None) => {
+                    // An inventory must be captured under a stable namespace.
+                    watch.parents().is_some_and(|dirty| dirty.ids.is_empty())
+                }
+                (ProofFence::Leaves(watch), Some(replay)) => watch
+                    .parents()
+                    .is_some_and(|dirty| dirty.generation == replay.generation),
+                (ProofFence::Strict(_), Some(_)) => false,
+            };
+        // Replay fixed parts of the immutable inventory from its original cursor.
+        continued(journal, watch, true, stop()).then_some(if replay.is_some() {
+            self.cursor
+        } else {
+            after
+        })
     }
 }
 
@@ -318,6 +397,7 @@ impl ExactQuery<'_> {
         let mut matcher = plan.matcher();
         let needle = Needle::new(self.term, self.ignore_case);
         let scan_stop = || (self.stop)() || proof.fence.observed_change();
+        let replay = proof.replay(self.root, &scan_stop)?;
         let mut matches = Matches::default();
         let mut check = |candidate: super::AuditName| {
             let checked = with_audit_token(self.token, || {
@@ -359,14 +439,45 @@ impl ExactQuery<'_> {
             }
         };
         let inventory = if let Some(resident) = resident {
-            query_resident(
+            let inventory = query_resident(
                 self.root,
                 &proof.scope,
                 resident,
                 &needle,
+                replay
+                    .as_ref()
+                    .map_or(&[], |replay| replay.parents.as_slice()),
                 &scan_stop,
                 &mut check,
-            )?
+            )?;
+            if inventory.complete
+                && let Some(replay) = &replay
+            {
+                for (parent, path) in replay_paths(
+                    self.root,
+                    &proof.scope,
+                    resident,
+                    &replay.parents,
+                    &scan_stop,
+                )? {
+                    let candidates = with_audit_token(self.token, || {
+                        relist_parent(
+                            self.root,
+                            proof.scope.identity.0,
+                            parent,
+                            &path,
+                            self.options,
+                            &plan,
+                            &scan_stop,
+                        )
+                    })
+                    .ok()??;
+                    if !candidates.into_iter().all(&mut check) {
+                        return None;
+                    }
+                }
+            }
+            inventory
         } else {
             let mode = if crate::search::search_pool(crate::search::PARALLEL_THRESHOLD).is_some() {
                 AuditMode::Parallel
@@ -384,9 +495,62 @@ impl ExactQuery<'_> {
             .ok()?
         };
         let result = finish(matches, &inventory)?;
-        let cursor = proof.stable_through(self.root, self.token, self.stop)?;
+        let cursor = proof.stable_through(self.root, self.token, self.stop, replay.as_ref())?;
+        if let Some(replay) = &replay
+            && !replay.parents.is_empty()
+        {
+            eprintln!(
+                "altove_perf search_mft_replay_parents {}",
+                replay.parents.len()
+            );
+        }
         Some((result, cursor))
     }
+}
+
+fn relist_parent(
+    root: &Path,
+    volume: u64,
+    parent: u64,
+    relative: &Path,
+    options: ListingOptions,
+    plan: &MatchPlan,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<AuditName>> {
+    let path = root.join(relative);
+    let mut listing = match local_directory::read_mft_candidate_identified(&path) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && proven_denied(&path) => {
+            return Some(Vec::new());
+        }
+        Err(_) => return None,
+    };
+    if listing.mft_candidate_directory_identity() != Some((volume, parent)) {
+        return None;
+    }
+
+    let mut matcher = plan.matcher();
+    let mut candidates = Vec::new();
+    while !stop() {
+        let Some(row) = listing.next_identified() else {
+            return Some(candidates);
+        };
+        let (entry, file_ref) = row.ok()?;
+        if visible_tree_entry(&entry, options)
+            && matcher.score(&entry.name.to_string_lossy()).is_some()
+        {
+            if candidates.len() == RESULT_LIMIT {
+                return None;
+            }
+            candidates.push(AuditName {
+                relative: entry.path.strip_prefix(root).ok()?.to_path_buf(),
+                file_ref: file_ref?,
+                parent_ref: parent,
+                attributes: entry.metadata.attributes,
+            });
+        }
+    }
+    None
 }
 
 fn single_term(term: &str) -> bool {
@@ -468,6 +632,46 @@ fn finish(mut matches: Matches, inventory: &AuditInventory) -> Option<Vec<ExactM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirty_parent_relist_finds_new_substrings_and_checks_directory_identity() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("altove-mft-relist-{}-{suffix}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let relative = Path::new("parent");
+        let parent_path = fixture.0.join(relative);
+        std::fs::create_dir(&parent_path).unwrap();
+        let (volume, parent) = local_directory::mft_scope_identity(&parent_path).unwrap();
+        let plan = MatchPlan::new("report", Options::default()).unwrap();
+        let options = ListingOptions::default();
+        let relist =
+            |id| relist_parent(&fixture.0, volume, id, relative, options, &plan, &|| false);
+        std::fs::write(parent_path.join("unrelated.txt"), "").unwrap();
+        std::fs::write(parent_path.join("oldreport.txt"), "").unwrap();
+        std::fs::remove_file(parent_path.join("oldreport.txt")).unwrap();
+        assert!(relist(parent).unwrap().is_empty());
+        let path = parent_path.join("NewReportSummary.txt");
+        std::fs::write(&path, "").unwrap();
+        let entries = relist(parent).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].relative, relative.join("NewReportSummary.txt"));
+        assert_eq!(
+            entries[0].file_ref,
+            local_directory::file_id(&path).unwrap()
+        );
+        assert!(relist(parent ^ 1).is_none());
+    }
 
     fn complete_inventory() -> AuditInventory {
         AuditInventory {

@@ -13,7 +13,7 @@ use crate::browser::ListingOptions;
 use std::{
     os::windows::io::OwnedHandle,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -105,7 +105,9 @@ pub(super) fn candidates(
 pub(super) use native::is_elevated;
 
 #[cfg(all(windows, feature = "search-perf"))]
-use native::{AuditInventory, AuditName, audit_names, capture_resident, query_resident};
+use native::{
+    AuditInventory, AuditName, audit_names, capture_resident, query_resident, replay_paths,
+};
 
 #[cfg(all(windows, feature = "search-perf"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,10 +119,126 @@ enum AuditMode {
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
+const PREPARE_RETRY_DELAY: Duration = Duration::from_secs(1);
+#[cfg(all(windows, feature = "search-perf"))]
+const PREPARED_LIFETIME: Duration = Duration::from_secs(30);
+
+#[cfg(all(windows, feature = "search-perf"))]
+#[derive(Debug)]
+enum PreparationOutcome {
+    Ready,
+    Unavailable { retry_at: Instant },
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
 struct ExperimentPreparation {
     root: PathBuf,
+    started: Instant,
     cancelled: AtomicBool,
-    ready: AtomicBool,
+    outcome: OnceLock<PreparationOutcome>,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+impl ExperimentPreparation {
+    fn new(root: PathBuf, started: Instant) -> Self {
+        Self {
+            root,
+            started,
+            cancelled: AtomicBool::new(false),
+            outcome: OnceLock::new(),
+        }
+    }
+
+    fn fresh(&self, now: Instant) -> bool {
+        // Use the start rather than the arrival of the helper's reply to bound
+        // how long the frontend assumes the captured data might be valid.
+        now.saturating_duration_since(self.started) < PREPARED_LIFETIME
+    }
+
+    fn ready(&self, root: &Path, now: Instant) -> bool {
+        self.root == root
+            && !self.cancelled.load(Ordering::Acquire)
+            && self.fresh(now)
+            && matches!(self.outcome.get(), Some(PreparationOutcome::Ready))
+    }
+
+    fn coalesces(&self, root: &Path, now: Instant) -> bool {
+        self.root == root
+            && !self.cancelled.load(Ordering::Acquire)
+            && match self.outcome.get() {
+                None => true,
+                Some(PreparationOutcome::Ready) => self.fresh(now),
+                Some(PreparationOutcome::Unavailable { retry_at }) => now < *retry_at,
+            }
+    }
+
+    fn finish(self: &Arc<Self>, ready: bool, elapsed: Duration) {
+        let current = EXPERIMENT_PREPARATION.lock().unwrap();
+        if !super::mft_preview_enabled()
+            || !current
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, self))
+        {
+            return;
+        }
+        let now = Instant::now();
+        let (outcome, label) = if ready && self.fresh(now) {
+            (PreparationOutcome::Ready, "ready")
+        } else {
+            (
+                PreparationOutcome::Unavailable {
+                    retry_at: now + PREPARE_RETRY_DELAY,
+                },
+                "unavailable",
+            )
+        };
+        if self.outcome.set(outcome).is_ok() {
+            eprintln!(
+                "altove_perf search_mft_prepare {label} {:.3}",
+                elapsed.as_secs_f64() * 1_000.0
+            );
+        }
+    }
+}
+
+#[cfg(all(test, windows, feature = "search-perf"))]
+mod preparation_tests {
+    use super::*;
+
+    #[test]
+    fn preparation_coalesces_same_root_until_ready_expires() {
+        let root = Path::new(r"C:\work");
+        let started = Instant::now();
+        let preparation = ExperimentPreparation::new(root.into(), started);
+        assert!(preparation.coalesces(root, started));
+        assert!(!preparation.ready(root, started));
+        assert!(!preparation.coalesces(Path::new(r"C:\other"), started));
+
+        preparation.outcome.set(PreparationOutcome::Ready).unwrap();
+        let expiry = started + PREPARED_LIFETIME;
+        assert!(preparation.ready(root, expiry - Duration::from_nanos(1)));
+        assert!(preparation.coalesces(root, expiry - Duration::from_nanos(1)));
+        assert!(!preparation.ready(root, expiry));
+        assert!(!preparation.coalesces(root, expiry));
+    }
+
+    #[test]
+    fn preparation_retries_failure_at_backoff_boundary() {
+        let root = Path::new(r"C:\work");
+        let started = Instant::now();
+        let preparation = ExperimentPreparation::new(root.into(), started);
+        let retry_at = started + Duration::from_secs(10) + PREPARE_RETRY_DELAY;
+        preparation
+            .outcome
+            .set(PreparationOutcome::Unavailable { retry_at })
+            .unwrap();
+        let before = retry_at - Duration::from_nanos(1);
+        assert!(preparation.coalesces(root, before));
+        assert!(!preparation.ready(root, before));
+        assert!(!preparation.coalesces(root, retry_at));
+        preparation.cancelled.store(true, Ordering::Release);
+        assert!(!preparation.coalesces(root, before));
+    }
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
@@ -136,51 +254,47 @@ fn direct_experiment_token() -> Option<&'static OwnedHandle> {
 pub(super) fn prepare_experimental(root: PathBuf, options: ListingOptions) {
     let preparation = {
         let mut current = EXPERIMENT_PREPARATION.lock().unwrap();
+        if !super::mft_preview_enabled() {
+            return;
+        }
+        let now = Instant::now();
         if current
             .as_ref()
-            .is_some_and(|previous| previous.root == root)
+            .is_some_and(|previous| previous.coalesces(&root, now))
         {
             return;
         }
         if let Some(previous) = current.take() {
             previous.cancelled.store(true, Ordering::Release);
         }
-        let preparation = Arc::new(ExperimentPreparation {
-            root,
-            cancelled: AtomicBool::new(false),
-            ready: AtomicBool::new(false),
-        });
+        let preparation = Arc::new(ExperimentPreparation::new(root, now));
         *current = Some(Arc::clone(&preparation));
         preparation
     };
+    if !available() {
+        preparation.finish(false, Duration::ZERO);
+        return;
+    }
+    let pending = Arc::clone(&preparation);
     let worker = std::thread::Builder::new()
         .name("altove-mft-exact-prepare".into())
         .spawn(move || {
             let started = Instant::now();
-            let stop = || {
-                preparation.cancelled.load(Ordering::Acquire)
-                    || started.elapsed() >= Duration::from_secs(30)
-            };
+            let stop =
+                || pending.cancelled.load(Ordering::Acquire) || !pending.fresh(Instant::now());
             let ready = if native::is_elevated() {
                 let budget =
                     broker::resident_budget_bytes(crate::search::mft_resident_budget_mib())
                         .unwrap_or(0);
                 direct_experiment_token()
-                    .is_some_and(|token| exact::prepare(&preparation.root, budget, &stop, token))
+                    .is_some_and(|token| exact::prepare(&pending.root, budget, &stop, token))
             } else {
-                broker::prepare_exact(&preparation.root, options, &stop)
+                broker::prepare_exact(&pending.root, options, &stop)
             } && !stop();
-            if !preparation.cancelled.load(Ordering::Acquire) {
-                preparation.ready.store(ready, Ordering::Release);
-                let result = if ready { "ready" } else { "unavailable" };
-                eprintln!(
-                    "altove_perf search_mft_prepare {result} {:.3}",
-                    started.elapsed().as_secs_f64() * 1_000.0
-                );
-            }
+            pending.finish(ready, started.elapsed());
         });
     if worker.is_err() {
-        eprintln!("altove_perf search_mft_prepare unavailable 0.000");
+        preparation.finish(false, Duration::ZERO);
     }
 }
 
@@ -196,16 +310,18 @@ pub(super) fn experimental_exact(
 ) -> Option<Vec<crate::browser::Entry>> {
     use super::{local_directory::mft_scope_binding, preview_index::verify_mft_identified};
 
-    if prepared
-        && !EXPERIMENT_PREPARATION
+    if prepared {
+        let ready = EXPERIMENT_PREPARATION
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|preparation| {
-                preparation.root == root && preparation.ready.load(Ordering::Acquire)
-            })
-    {
-        return None;
+            .is_some_and(|preparation| preparation.ready(root, Instant::now()));
+        if !ready {
+            if !stop() && available() {
+                prepare_experimental(root.to_path_buf(), options);
+            }
+            return None;
+        }
     }
 
     let read_entries = |matches: Vec<exact::ExactMatch>, root_identity| {
@@ -440,8 +556,9 @@ mod native {
             .ok_or("the resident MFT inventory could not retain all names")?;
             let build_ms = build_started.elapsed().as_secs_f64() * 1_000.0;
             let query_started = Instant::now();
-            let mut result = query_resident(root, scope_binding, &resident, needle, &stop, visit)
-                .ok_or("the bound MFT scope is unavailable")?;
+            let mut result =
+                query_resident(root, scope_binding, &resident, needle, &[], &stop, visit)
+                    .ok_or("the bound MFT scope is unavailable")?;
             result.resident = Some(ResidentTiming {
                 bytes: resident.memory(),
                 build_ms,
@@ -648,6 +765,7 @@ mod native {
         scope: &crate::search::local_directory::MftScope,
         resident: &Resident,
         needle: &Needle,
+        replayed_parents: &[u64],
         stop: &dyn Fn() -> bool,
         mut visit: impl FnMut(AuditName) -> bool,
     ) -> Option<AuditInventory> {
@@ -665,6 +783,9 @@ mod native {
             ..Default::default()
         };
         inventory.complete = resident.visit(needle, stop, &mut |file, parent, attributes, name| {
+            if replayed_parents.binary_search(&parent).is_ok() {
+                return true;
+            }
             inventory.matched += 1;
             let path = resident.directory_path(parent).or_else(|| {
                 if parent == 0 || stop() {
@@ -706,6 +827,44 @@ mod native {
     fn volume_root_ref(drive: u8) -> Option<u64> {
         let path = PathBuf::from(format!("{}:\\", char::from(drive.to_ascii_uppercase())));
         crate::search::local_directory::mft_scope_identity(&path).map(|(_, file)| file)
+    }
+
+    #[cfg(feature = "search-perf")]
+    pub(super) fn replay_paths(
+        root: &Path,
+        scope: &crate::search::local_directory::MftScope,
+        resident: &Resident,
+        parents: &[u64],
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Vec<(u64, PathBuf)>> {
+        let (drive, relative) = split_scope(root)?;
+        if !relative.as_os_str().is_empty() {
+            return None;
+        }
+        let volume = std::cell::OnceCell::new();
+        let mut buffer = vec![0_u16; 512];
+        parents
+            .iter()
+            .map(|&parent| {
+                if stop() || parent == 0 {
+                    return None;
+                }
+                let relative = resident.directory_path(parent).or_else(|| {
+                    let volume = volume
+                        .get_or_init(|| {
+                            open_ntfs_volume_at(root, drive, Some(&scope.volume_device))
+                        })
+                        .as_ref()?;
+                    relative_parent(
+                        HANDLE(volume.handle.as_raw_handle()),
+                        parent,
+                        &mut buffer,
+                        FILE_READ_ATTRIBUTES.0,
+                    )
+                })?;
+                Some((parent, relative))
+            })
+            .collect()
     }
 
     pub(in crate::search) fn candidates(

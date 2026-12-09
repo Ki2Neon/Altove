@@ -3,13 +3,13 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use crate::search::{
-    filtered_watch::{ChangeBatch, Watch},
+    filtered_watch::{ChangeBatch, LeafAction, LeafNameChange, Watch},
     local_directory::mft_scope_identity,
 };
 
@@ -64,6 +64,129 @@ fn record(invalidated: &AtomicBool, batch: Option<&ChangeBatch>) {
     // changes can affect a candidate whose name is absent from the notification.
     if batch.is_none_or(|batch| batch.subtree || batch.paths.is_empty()) {
         invalidated.store(true, Ordering::Release);
+    }
+}
+
+pub(super) const MAX_DIRTY_PARENTS: usize = 64;
+
+pub(super) struct DirtyParents {
+    pub(super) generation: u64,
+    pub(super) ids: Vec<u64>,
+}
+
+pub(super) struct LeafFence {
+    watch: Watch,
+    scope_identity: (u64, u64),
+    state: Arc<LeafState>,
+}
+
+impl LeafFence {
+    /// The caller opens this fence under the ordinary token before capturing its base cursor.
+    pub(super) fn start(root: &Path) -> Option<Self> {
+        let state = Arc::new(LeafState::default());
+        let callback = Arc::clone(&state);
+        let watch = Watch::start_leaf_names(root, move |batch| callback.record(batch))?;
+        let scope_identity = mft_scope_identity(root)?;
+        watch
+            .watches_ntfs_directory(scope_identity)
+            .then_some(Self {
+                watch,
+                scope_identity,
+                state,
+            })
+    }
+
+    pub(super) fn scope_identity(&self) -> (u64, u64) {
+        self.scope_identity
+    }
+
+    /// True after a structural change, notification failure, or budget exhaustion.
+    pub(super) fn observed_change(&self) -> bool {
+        self.state.invalidated.load(Ordering::Acquire)
+    }
+
+    pub(super) fn observed_leaf_change(&self) -> bool {
+        self.state.changed.load(Ordering::Acquire)
+    }
+
+    /// All observed dirty parents since arming, with an epoch to check again after repair.
+    pub(super) fn parents(&self) -> Option<DirtyParents> {
+        if self.observed_change() || !self.watch.drain() {
+            self.state.invalidated.store(true, Ordering::Release);
+            return None;
+        }
+        let state = self.state.parents.lock().ok()?;
+        (!self.observed_change() && state.renaming.is_empty()).then(|| DirtyParents {
+            generation: state.generation,
+            ids: state.ids.clone(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct LeafState {
+    invalidated: AtomicBool,
+    changed: AtomicBool,
+    parents: Mutex<ParentChanges>,
+}
+
+impl LeafState {
+    fn record(&self, batch: Option<Vec<LeafNameChange>>) {
+        if self.invalidated.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut changes) = self.parents.lock() else {
+            self.invalidated.store(true, Ordering::Release);
+            return;
+        };
+        if batch.is_none_or(|batch| !changes.apply(batch)) {
+            self.invalidated.store(true, Ordering::Release);
+        } else {
+            self.changed.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParentChanges {
+    generation: u64,
+    ids: Vec<u64>,
+    renaming: Vec<u64>,
+}
+
+impl ParentChanges {
+    fn apply(&mut self, batch: Vec<LeafNameChange>) -> bool {
+        let Some(generation) = self.generation.checked_add(1).filter(|_| !batch.is_empty()) else {
+            return false;
+        };
+        for change in batch {
+            if let Err(index) = self.ids.binary_search(&change.parent) {
+                if self.ids.len() == MAX_DIRTY_PARENTS {
+                    return false;
+                }
+                self.ids.insert(index, change.parent);
+            }
+            match change.action {
+                LeafAction::RenameOld => {
+                    if self.renaming.len() == MAX_DIRTY_PARENTS
+                        || self.renaming.contains(&change.file)
+                    {
+                        return false;
+                    }
+                    self.renaming.push(change.file);
+                }
+                LeafAction::RenameNew => {
+                    let Some(index) = self.renaming.iter().position(|&file| file == change.file)
+                    else {
+                        return false;
+                    };
+                    self.renaming.swap_remove(index);
+                }
+                LeafAction::Added | LeafAction::Removed => {}
+            }
+        }
+        self.generation = generation;
+        true
     }
 }
 
@@ -132,5 +255,93 @@ mod tests {
         }
         assert!(fence.invalidated.load(Ordering::Acquire));
         assert!(!fence.stable());
+    }
+
+    #[test]
+    fn leaf_changes_pair_renames_and_bound_accumulated_parents() {
+        let leaf = |file, parent, action| LeafNameChange {
+            file,
+            parent,
+            action,
+        };
+        let mut changes = ParentChanges::default();
+        assert!(changes.apply(vec![leaf(20, 8, LeafAction::RenameOld)]));
+        assert_eq!(changes.renaming, [20]);
+        assert!(changes.apply(vec![leaf(20, 7, LeafAction::RenameNew)]));
+        assert!(changes.renaming.is_empty());
+        assert_eq!(changes.ids, [7, 8]);
+        assert!(changes.apply(vec![leaf(21, 8, LeafAction::Added)]));
+        assert_eq!(changes.ids, [7, 8]);
+        assert_eq!(changes.generation, 3);
+        assert!(!changes.apply(vec![leaf(22, 8, LeafAction::RenameNew)]));
+
+        let state = LeafState::default();
+        let budget = MAX_DIRTY_PARENTS as u64;
+        state.record(Some(
+            (1..=budget)
+                .map(|parent| leaf(100 + parent, parent, LeafAction::Added))
+                .collect(),
+        ));
+        assert_eq!(state.parents.lock().unwrap().ids.len(), MAX_DIRTY_PARENTS);
+        assert!(!state.invalidated.load(Ordering::Acquire));
+        state.record(Some(vec![leaf(100 + budget, budget, LeafAction::Removed)]));
+        assert!(!state.invalidated.load(Ordering::Acquire));
+        state.record(Some(vec![leaf(200, budget + 1, LeafAction::Added)]));
+        assert!(state.invalidated.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn leaf_fence_tracks_create_delete_and_vetoes_directory_change() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join("parent").join("leaf.txt"));
+                let _ = fs::remove_dir(self.0.join("parent"));
+                let _ = fs::remove_dir(self.0.join("new-parent"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "altove-mft-leaf-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        let parent = fixture.0.join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        let root = fs::canonicalize(&fixture.0).unwrap();
+        let parent_id = mft_scope_identity(&fs::canonicalize(&parent).unwrap())
+            .unwrap()
+            .1;
+        let fence = LeafFence::start(&root).unwrap();
+        assert_eq!(Some(fence.scope_identity()), mft_scope_identity(&root));
+        assert!(fence.parents().unwrap().ids.is_empty());
+
+        let await_parent = |generation| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until {
+                assert!(!fence.observed_change());
+                if let Some(snapshot) = fence.parents()
+                    && snapshot.generation > generation
+                {
+                    assert_eq!(snapshot.ids, [parent_id]);
+                    return snapshot.generation;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the leaf change did not reach the fence");
+        };
+        let leaf = parent.join("leaf.txt");
+        fs::File::create(&leaf).unwrap();
+        let created = await_parent(0);
+        fs::remove_file(&leaf).unwrap();
+        await_parent(created);
+
+        fs::create_dir(root.join("new-parent")).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while fence.parents().is_some() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(fence.observed_change());
     }
 }

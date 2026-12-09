@@ -27,7 +27,7 @@ pub(super) enum NameStability {
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
-pub(super) use windows_journal::name_stability;
+pub(super) use windows_journal::{leaf_parent_changes, name_stability};
 #[cfg(windows)]
 pub(super) use windows_journal::{position, read};
 
@@ -88,6 +88,13 @@ mod windows_journal {
     #[cfg(any(test, feature = "search-perf"))]
     const DATA_REASONS: u32 =
         USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION;
+    #[cfg(any(test, feature = "search-perf"))]
+    const LEAF_NAME_REASONS: u32 = USN_REASON_FILE_CREATE
+        | USN_REASON_FILE_DELETE
+        | USN_REASON_RENAME_OLD_NAME
+        | USN_REASON_RENAME_NEW_NAME;
+    #[cfg(any(test, feature = "search-perf"))]
+    const MAX_LEAF_PARENTS: usize = 64;
     const SUBTREE_REASONS: u32 = USN_REASON_FILE_CREATE
         | USN_REASON_FILE_DELETE
         | USN_REASON_RENAME_OLD_NAME
@@ -186,16 +193,38 @@ mod windows_journal {
         after: Position,
         stop: impl Fn() -> bool,
     ) -> NameStability {
-        name_stability_inner(root, before, after, stop).unwrap_or(NameStability::Unavailable)
+        match read_name_window(root, before, after, stop, stability_page) {
+            Some(true) => NameStability::Stable,
+            Some(false) => NameStability::Changed,
+            None => NameStability::Unavailable,
+        }
     }
 
-    #[cfg(any(test, feature = "search-perf"))]
-    fn name_stability_inner(
+    /// Additional parent references to replay alongside an independently drained
+    /// directory watcher. The journal can aggregate changes, so it cannot prove
+    /// completeness by itself.
+    #[cfg(feature = "search-perf")]
+    pub(in crate::search) fn leaf_parent_changes(
         root: &Path,
         before: Position,
         after: Position,
         stop: impl Fn() -> bool,
-    ) -> Option<NameStability> {
+    ) -> Option<Vec<u64>> {
+        let mut parents = Vec::new();
+        read_name_window(root, before, after, stop, |bytes, start, end, remaining| {
+            leaf_parent_page(bytes, start, end, remaining, &mut parents)
+        })?
+        .then_some(parents)
+    }
+
+    #[cfg(any(test, feature = "search-perf"))]
+    fn read_name_window(
+        root: &Path,
+        before: Position,
+        after: Position,
+        stop: impl Fn() -> bool,
+        mut inspect: impl FnMut(&[u8], i64, i64, &mut usize) -> Option<(i64, bool)>,
+    ) -> Option<bool> {
         let started = Instant::now();
         let expired = || stop() || started.elapsed() >= MAX_STABILITY_TIME;
         if expired() || before.id != after.id || before.offset > after.offset {
@@ -206,7 +235,7 @@ mod windows_journal {
             return None;
         }
         if before.offset == after.offset {
-            return Some(NameStability::Stable);
+            return Some(true);
         }
 
         let mut cursor = before.offset;
@@ -228,16 +257,15 @@ mod windows_journal {
             if expired() {
                 return None;
             }
-            let (next, stable) =
-                stability_page(&output[..used], cursor, after.offset, &mut remaining)?;
-            if !stable {
-                return Some(NameStability::Changed);
+            let (next, accepted) = inspect(&output[..used], cursor, after.offset, &mut remaining)?;
+            if !accepted {
+                return Some(false);
             }
             cursor = next;
         }
         let (head, oldest) = bounds(&volume)?;
         (!expired() && cursor <= head.offset && covers_window(before, after, (head, oldest)))
-            .then_some(NameStability::Stable)
+            .then_some(true)
     }
 
     #[cfg(any(test, feature = "search-perf"))]
@@ -247,13 +275,73 @@ mod windows_journal {
         end: i64,
         remaining: &mut usize,
     ) -> Option<(i64, bool)> {
+        checked_name_page(bytes, start, end, remaining, |record, shift| {
+            let reason = u32::from_le_bytes(value(record, 40 + shift)?);
+            let attributes = u32::from_le_bytes(value(record, 52 + shift)?);
+            Some(
+                reason & DATA_REASONS != 0
+                    && reason & !(DATA_REASONS | USN_REASON_CLOSE) == 0
+                    && attributes & (DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0,
+            )
+        })
+    }
+
+    #[cfg(any(test, feature = "search-perf"))]
+    fn leaf_parent_page(
+        bytes: &[u8],
+        start: i64,
+        end: i64,
+        remaining: &mut usize,
+        parents: &mut Vec<u64>,
+    ) -> Option<(i64, bool)> {
+        checked_name_page(bytes, start, end, remaining, |record, shift| {
+            let reason = u32::from_le_bytes(value(record, 40 + shift)?);
+            let attributes = u32::from_le_bytes(value(record, 52 + shift)?);
+            // V3 widens both references to 128 bits. NTFS uses the low 64 bits.
+            let wide_ids = shift != 0;
+            let parent_offset = if wide_ids { 24 } else { 16 };
+            let file = u64::from_le_bytes(value(record, 8)?);
+            let parent = u64::from_le_bytes(value(record, parent_offset)?);
+            let leaf_or_data = DATA_REASONS | LEAF_NAME_REASONS;
+            if reason & leaf_or_data == 0
+                || reason & !(leaf_or_data | USN_REASON_CLOSE) != 0
+                || attributes & (DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                || matches!(file, 0 | u64::MAX)
+                || matches!(parent, 0 | u64::MAX)
+                || file == parent
+                || (wide_ids
+                    && (value::<8>(record, 16)? != [0; 8]
+                        || value::<8>(record, parent_offset + 8)? != [0; 8]))
+            {
+                return None;
+            }
+            if reason & LEAF_NAME_REASONS != 0
+                && let Err(index) = parents.binary_search(&parent)
+            {
+                if parents.len() >= MAX_LEAF_PARENTS {
+                    return None;
+                }
+                parents.insert(index, parent);
+            }
+            Some(true)
+        })
+    }
+
+    #[cfg(any(test, feature = "search-perf"))]
+    fn checked_name_page(
+        bytes: &[u8],
+        start: i64,
+        end: i64,
+        remaining: &mut usize,
+        mut inspect: impl FnMut(&[u8], usize) -> Option<bool>,
+    ) -> Option<(i64, bool)> {
         let (next, mut records) = bytes.split_first_chunk::<8>()?;
         let next = i64::from_le_bytes(*next);
         if next <= start || records.is_empty() {
             return None;
         }
         let mut previous = start.checked_sub(1)?;
-        let mut stable = true;
+        let mut accepted = true;
         while !records.is_empty() {
             *remaining = remaining.checked_sub(1)?;
             let (version, record, rest) = split_record(records)?;
@@ -282,14 +370,10 @@ mod windows_journal {
             }
             previous = offset;
             if offset < end {
-                let reason = u32::from_le_bytes(value(record, 40 + field_shift)?);
-                let attributes = u32::from_le_bytes(value(record, 52 + field_shift)?);
-                stable &= reason & DATA_REASONS != 0
-                    && reason & !(DATA_REASONS | USN_REASON_CLOSE) == 0
-                    && attributes & (DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0;
+                accepted &= inspect(record, field_shift)?;
             }
         }
-        Some((next, stable))
+        Some((next, accepted))
     }
 
     pub(in crate::search) fn read(
@@ -386,6 +470,131 @@ mod windows_journal {
             record[40 + shift..44 + shift].copy_from_slice(&reason.to_le_bytes());
             record[52 + shift..56 + shift].copy_from_slice(&attributes.to_le_bytes());
             record
+        }
+
+        fn identified_record(version: u16, offset: i64, reason: u32, parent: u64) -> Vec<u8> {
+            let mut row = record(version, offset, reason, FILE_ATTRIBUTE_NORMAL.0);
+            let parent_start = if version == 3 { 24 } else { 16 };
+            row[8..16].copy_from_slice(&77_u64.to_le_bytes());
+            row[parent_start..parent_start + 8].copy_from_slice(&parent.to_le_bytes());
+            row
+        }
+
+        #[test]
+        fn leaf_parent_pages_keep_sorted_unique_rename_parents_and_ignore_safe_data() {
+            let mut first = 130_i64.to_le_bytes().to_vec();
+            first.extend(identified_record(2, 100, USN_REASON_RENAME_OLD_NAME, 9));
+            first.extend(identified_record(3, 110, USN_REASON_RENAME_NEW_NAME, 4));
+            first.extend(identified_record(
+                2,
+                120,
+                USN_REASON_DATA_OVERWRITE | USN_REASON_CLOSE,
+                8,
+            ));
+            let mut second = 180_i64.to_le_bytes().to_vec();
+            second.extend(identified_record(
+                3,
+                130,
+                USN_REASON_FILE_CREATE | USN_REASON_DATA_EXTEND | USN_REASON_CLOSE,
+                4,
+            ));
+            second.extend(identified_record(2, 140, USN_REASON_FILE_DELETE, 6));
+            second.extend(identified_record(3, 155, USN_REASON_SECURITY_CHANGE, 2));
+            let mut parents = Vec::new();
+            let mut remaining = 6;
+            assert_eq!(
+                leaf_parent_page(&first, 100, 155, &mut remaining, &mut parents),
+                Some((130, true))
+            );
+            assert_eq!(
+                leaf_parent_page(&second, 130, 155, &mut remaining, &mut parents),
+                Some((180, true))
+            );
+            assert_eq!(parents, [4, 6, 9]);
+            assert_eq!(remaining, 0);
+        }
+
+        #[test]
+        fn leaf_parent_page_rejects_special_or_ambiguous_records() {
+            let check = |row| {
+                let mut bytes = 130_i64.to_le_bytes().to_vec();
+                bytes.extend(row);
+                assert_eq!(
+                    leaf_parent_page(&bytes, 100, 125, &mut 1, &mut Vec::new()),
+                    None
+                );
+            };
+
+            for reason in [
+                0,
+                USN_REASON_CLOSE,
+                USN_REASON_BASIC_INFO_CHANGE,
+                USN_REASON_HARD_LINK_CHANGE,
+                USN_REASON_REPARSE_POINT_CHANGE,
+                USN_REASON_SECURITY_CHANGE,
+                USN_REASON_RENAME_NEW_NAME | (1 << 30),
+            ] {
+                check(identified_record(2, 100, reason, 4));
+            }
+            for attributes in [DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT.0] {
+                let mut row = identified_record(2, 100, USN_REASON_FILE_CREATE, 4);
+                row[52..56].copy_from_slice(&attributes.to_le_bytes());
+                check(row);
+            }
+            for parent in [0, u64::MAX, 77] {
+                check(identified_record(3, 100, USN_REASON_FILE_DELETE, parent));
+            }
+            for file in [0_u64, u64::MAX] {
+                let mut row = identified_record(2, 100, USN_REASON_DATA_EXTEND, 4);
+                row[8..16].copy_from_slice(&file.to_le_bytes());
+                check(row);
+            }
+            for high_identifier in [16, 32] {
+                let mut row = identified_record(3, 100, USN_REASON_FILE_CREATE, 4);
+                row[high_identifier] = 1;
+                check(row);
+            }
+        }
+
+        #[test]
+        fn leaf_parent_page_caps_distinct_parents_and_preserves_cursor_checks() {
+            let mut bytes = 300_i64.to_le_bytes().to_vec();
+            for index in 0..MAX_LEAF_PARENTS {
+                bytes.extend(identified_record(
+                    2,
+                    100 + index as i64,
+                    USN_REASON_FILE_CREATE,
+                    100 + index as u64,
+                ));
+            }
+            bytes.extend(identified_record(2, 200, USN_REASON_FILE_DELETE, 100));
+            let mut parents = Vec::new();
+            assert_eq!(
+                leaf_parent_page(&bytes, 100, 250, &mut (MAX_LEAF_PARENTS + 1), &mut parents),
+                Some((300, true))
+            );
+            assert_eq!(parents.len(), MAX_LEAF_PARENTS);
+            assert_eq!(
+                leaf_parent_page(
+                    &bytes,
+                    101,
+                    250,
+                    &mut (MAX_LEAF_PARENTS + 1),
+                    &mut Vec::new()
+                ),
+                None
+            );
+            bytes.extend(identified_record(2, 201, USN_REASON_FILE_CREATE, 999));
+            assert_eq!(
+                leaf_parent_page(
+                    &bytes,
+                    100,
+                    250,
+                    &mut (MAX_LEAF_PARENTS + 2),
+                    &mut Vec::new()
+                ),
+                None
+            );
         }
 
         #[test]

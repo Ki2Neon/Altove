@@ -19,6 +19,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "search-perf")]
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_NOTIFY_EXTENDED_INFORMATION,
+    ReadDirectoryChangesExW, ReadDirectoryNotifyExtendedInformation,
+};
 use windows::{
     Win32::{
         Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0},
@@ -49,6 +54,29 @@ const BUFFER_WORDS: usize = 16 * 1024;
 pub(super) struct ChangeBatch {
     pub(super) subtree: bool,
     pub(super) paths: Vec<PathBuf>,
+}
+
+#[cfg(feature = "search-perf")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LeafAction {
+    Added,
+    Removed,
+    RenameOld,
+    RenameNew,
+}
+
+#[cfg(feature = "search-perf")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LeafNameChange {
+    pub(super) file: u64,
+    pub(super) parent: u64,
+    pub(super) action: LeafAction,
+}
+
+enum Notification {
+    Paths(ChangeBatch),
+    #[cfg(feature = "search-perf")]
+    LeafNames(Vec<LeafNameChange>),
 }
 
 struct Signals {
@@ -84,10 +112,44 @@ impl Watch {
                 | FILE_NOTIFY_CHANGE_SECURITY,
             true,
         )?;
+        Self::start_pair([metadata, structure], move |batch| {
+            emit(match batch {
+                Some(Notification::Paths(paths)) => Some(paths),
+                _ => None,
+            });
+        })
+    }
+
+    #[cfg(feature = "search-perf")]
+    pub(super) fn start_leaf_names(
+        root: &Path,
+        emit: impl Fn(Option<Vec<LeafNameChange>>) + Send + Sync + 'static,
+    ) -> Option<Self> {
+        let mut names = Subscription::open(root, FILE_NOTIFY_CHANGE_FILE_NAME, true)?;
+        names.extended = true;
+        let structure = Subscription::open(
+            root,
+            FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_ATTRIBUTES
+                | FILE_NOTIFY_CHANGE_SECURITY,
+            true,
+        )?;
+        Self::start_pair([names, structure], move |batch| {
+            emit(match batch {
+                Some(Notification::LeafNames(names)) => Some(names),
+                _ => None,
+            });
+        })
+    }
+
+    fn start_pair(
+        subscriptions: [Subscription; 2],
+        emit: impl Fn(Option<Notification>) + Send + Sync + 'static,
+    ) -> Option<Self> {
         // The watches use different file objects so their filters and buffers
         // are independent. A rename during setup must not split the streams.
-        let directory_identity = identity(&structure.file)?;
-        if identity(&metadata.file)? != directory_identity {
+        let directory_identity = identity(&subscriptions[0].file)?;
+        if identity(&subscriptions[1].file)? != directory_identity {
             return None;
         }
         let signals = Arc::new(Signals {
@@ -104,7 +166,7 @@ impl Watch {
             .spawn(move || {
                 super::lower_index_priority();
                 let _exit = Offline(&worker_signals);
-                let mut requests = [metadata, structure].map(Pending::new);
+                let mut requests = subscriptions.map(Pending::new);
                 if !requests.iter_mut().all(Pending::arm) {
                     return;
                 }
@@ -211,6 +273,8 @@ struct Subscription {
     completion: OwnedHandle,
     filter: FILE_NOTIFY_CHANGE,
     subtree: bool,
+    #[cfg(feature = "search-perf")]
+    extended: bool,
 }
 
 impl Subscription {
@@ -233,6 +297,8 @@ impl Subscription {
             completion: event(true)?,
             filter,
             subtree,
+            #[cfg(feature = "search-perf")]
+            extended: false,
         })
     }
 }
@@ -264,19 +330,7 @@ impl Pending {
             hEvent: completion,
             ..OVERLAPPED::default()
         };
-        // Both allocations remain in place until completion or drained cancellation.
-        let issued = unsafe {
-            ReadDirectoryChangesW(
-                HANDLE(self.subscription.file.as_raw_handle()),
-                self.buffer.as_mut_ptr().cast(),
-                size_of_val(self.buffer.as_ref()) as u32,
-                true,
-                self.subscription.filter,
-                None,
-                Some(self.request.as_mut()),
-                None,
-            )
-        };
+        let issued = self.issue();
         self.active = match issued {
             Ok(()) => true,
             Err(error) => error.code() == ERROR_IO_PENDING.to_hresult(),
@@ -284,7 +338,33 @@ impl Pending {
         self.active
     }
 
-    fn read(&mut self) -> Option<ChangeBatch> {
+    fn issue(&mut self) -> windows::core::Result<()> {
+        let handle = HANDLE(self.subscription.file.as_raw_handle());
+        let buffer = self.buffer.as_mut_ptr().cast();
+        let length = size_of_val(self.buffer.as_ref()) as u32;
+        let filter = self.subscription.filter;
+        let state = Some(self.request.as_mut() as *mut OVERLAPPED);
+        // Both allocations remain in place until completion or drained cancellation.
+        #[cfg(feature = "search-perf")]
+        if self.subscription.extended {
+            return unsafe {
+                ReadDirectoryChangesExW(
+                    handle,
+                    buffer,
+                    length,
+                    true,
+                    filter,
+                    None,
+                    state,
+                    None,
+                    ReadDirectoryNotifyExtendedInformation,
+                )
+            };
+        }
+        unsafe { ReadDirectoryChangesW(handle, buffer, length, true, filter, None, state, None) }
+    }
+
+    fn read(&mut self) -> Option<Notification> {
         let mut transferred = 0;
         // Keep active on failure so destruction also handles an incomplete request.
         unsafe {
@@ -303,7 +383,11 @@ impl Pending {
         }
         // All words are initialized, and completion bounded the valid bytes.
         let bytes = unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast(), size) };
-        decode(bytes, self.subscription.subtree)
+        #[cfg(feature = "search-perf")]
+        if self.subscription.extended {
+            return decode_leaf_names(bytes).map(Notification::LeafNames);
+        }
+        decode(bytes, self.subscription.subtree).map(Notification::Paths)
     }
 }
 
@@ -324,7 +408,7 @@ impl Drop for Pending {
 fn maintain(
     requests: &mut [Pending; 2],
     signals: &Signals,
-    emit: &impl Fn(Option<ChangeBatch>),
+    emit: &impl Fn(Option<Notification>),
 ) -> bool {
     let waits = [
         raw(&signals.stop),
@@ -405,6 +489,66 @@ pub(super) fn decode(mut bytes: &[u8], subtree: bool) -> Option<ChangeBatch> {
     }
 }
 
+#[cfg(feature = "search-perf")]
+fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafNameChange>> {
+    use std::mem::offset_of;
+
+    type Record = FILE_NOTIFY_EXTENDED_INFORMATION;
+    const NAME_START: usize = offset_of!(Record, FileName);
+    let mut changes = Vec::new();
+    loop {
+        let (header, tail) = bytes.split_at_checked(NAME_START)?;
+        let next = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
+        let action = u32::from_le_bytes(header[4..8].try_into().ok()?);
+        let action = match action {
+            action if action == FILE_ACTION_ADDED.0 => LeafAction::Added,
+            action if action == FILE_ACTION_REMOVED.0 => LeafAction::Removed,
+            action if action == FILE_ACTION_RENAMED_OLD_NAME.0 => LeafAction::RenameOld,
+            action if action == FILE_ACTION_RENAMED_NEW_NAME.0 => LeafAction::RenameNew,
+            _ => return None,
+        };
+        let name_len = u32::from_le_bytes(
+            header[offset_of!(Record, FileNameLength)..][..4]
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let attributes = u32::from_le_bytes(
+            header[offset_of!(Record, FileAttributes)..][..4]
+                .try_into()
+                .ok()?,
+        );
+        let file = u64::from_le_bytes(header[offset_of!(Record, FileId)..][..8].try_into().ok()?);
+        let parent = u64::from_le_bytes(
+            header[offset_of!(Record, ParentFileId)..][..8]
+                .try_into()
+                .ok()?,
+        );
+        if name_len == 0
+            || !name_len.is_multiple_of(2)
+            || name_len > tail.len()
+            || attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT).0 != 0
+            || matches!(file, 0 | u64::MAX)
+            || matches!(parent, 0 | u64::MAX)
+            || file == parent
+        {
+            return None;
+        }
+        // NTFS may report an 8.3 alias. The parent ID selects the live listing.
+        changes.push(LeafNameChange {
+            file,
+            parent,
+            action,
+        });
+        if next == 0 {
+            return (tail.len() - name_len < 8).then_some(changes);
+        }
+        if next < NAME_START.checked_add(name_len)? || !next.is_multiple_of(4) {
+            return None;
+        }
+        bytes = bytes.get(next..)?;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, io::Write, sync::atomic::AtomicUsize, time::Instant};
@@ -442,6 +586,74 @@ mod tests {
         assert!(decode(&record("a", 12, FILE_ACTION_MODIFIED.0), false).is_none());
         for name in [r"C:\absolute", r"a\..\escape", r"\rooted", "a:stream"] {
             assert!(decode(&record(name, 0, FILE_ACTION_MODIFIED.0), false).is_none());
+        }
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn extended_leaf_notifications_keep_ids_and_reject_invalid_records() {
+        use std::mem::offset_of;
+
+        type Record = FILE_NOTIFY_EXTENDED_INFORMATION;
+        const NAME_START: usize = offset_of!(Record, FileName);
+        let record = |name: &str, action: u32, file: u64, parent: u64, attrs: u32| {
+            let name: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut record = vec![0; NAME_START];
+            record[4..8].copy_from_slice(&action.to_le_bytes());
+            record[offset_of!(Record, FileId)..][..8].copy_from_slice(&file.to_le_bytes());
+            record[offset_of!(Record, ParentFileId)..][..8].copy_from_slice(&parent.to_le_bytes());
+            record[offset_of!(Record, FileAttributes)..][..4].copy_from_slice(&attrs.to_le_bytes());
+            record[offset_of!(Record, FileNameLength)..][..4]
+                .copy_from_slice(&(name.len() as u32).to_le_bytes());
+            record.extend(name);
+            record
+        };
+        let mut old = record(
+            r"long\FILEAB~1.TXT",
+            FILE_ACTION_RENAMED_OLD_NAME.0,
+            20,
+            9,
+            0,
+        );
+        let offset = old.len().next_multiple_of(4);
+        old[..4].copy_from_slice(&(offset as u32).to_le_bytes());
+        old.resize(offset, 0);
+        let new = record(
+            r"別\長い名前.txt",
+            FILE_ACTION_RENAMED_NEW_NAME.0,
+            20,
+            31,
+            0,
+        );
+        old.extend_from_slice(&new);
+        assert_eq!(
+            decode_leaf_names(&old),
+            Some(vec![
+                LeafNameChange {
+                    file: 20,
+                    parent: 9,
+                    action: LeafAction::RenameOld,
+                },
+                LeafNameChange {
+                    file: 20,
+                    parent: 31,
+                    action: LeafAction::RenameNew,
+                },
+            ])
+        );
+        assert!(decode_leaf_names(&old[..old.len() - 1]).is_none());
+        old[..4].copy_from_slice(&4_u32.to_le_bytes());
+        assert!(decode_leaf_names(&old).is_none());
+        assert!(decode_leaf_names(&[]).is_none());
+        for (action, parent, attrs) in [
+            (FILE_ACTION_MODIFIED.0, 9, 0),
+            (FILE_ACTION_ADDED.0, 0, 0),
+            (FILE_ACTION_ADDED.0, u64::MAX, 0),
+            (FILE_ACTION_ADDED.0, 20, 0),
+            (FILE_ACTION_ADDED.0, 9, FILE_ATTRIBUTE_DIRECTORY.0),
+            (FILE_ACTION_REMOVED.0, 9, FILE_ATTRIBUTE_REPARSE_POINT.0),
+        ] {
+            assert!(decode_leaf_names(&record("file", action, 20, parent, attrs)).is_none());
         }
     }
 
