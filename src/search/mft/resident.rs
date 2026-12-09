@@ -1,13 +1,15 @@
 //! A packed snapshot of the names reported by a single volume walk.
 //!
-//! Matching touches only name offsets and bytes. Identities and attributes are
-//! read for candidates on the caller's thread, where it can check visibility.
+//! Matching touches only name offsets, name bytes and an optional signature
+//! column. The caller reads candidate identities and attributes to check visibility.
 
 use std::{ops::Range, path::PathBuf};
 
 use rayon::{ThreadPool, prelude::*};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
+#[cfg(any(test, feature = "search-perf"))]
+use super::matcher::name_pair_mask;
 use super::{layout::LayoutName, matcher::Needle, namespace};
 
 const EARLY_ROWS: usize = 256;
@@ -118,6 +120,8 @@ pub(super) struct Resident {
     references: Vec<[u64; 2]>,
     attributes: Vec<u32>,
     directory_index: Option<DirectoryIndex>,
+    #[cfg(any(test, feature = "search-perf"))]
+    name_pairs: Vec<u32>,
 }
 
 struct DirectoryIndex {
@@ -146,14 +150,56 @@ impl Resident {
     }
 
     pub(super) fn memory(&self) -> usize {
-        self.ends.capacity() * size_of::<u32>()
+        let allocated = self.ends.capacity() * size_of::<u32>()
             + self.references.capacity() * size_of::<[u64; 2]>()
             + self.attributes.capacity() * size_of::<u32>()
             + self.names.capacity()
             + self
                 .directory_index
                 .as_ref()
-                .map_or(0, |index| index.rows.capacity() * size_of::<u32>())
+                .map_or(0, |index| index.rows.capacity() * size_of::<u32>());
+        #[cfg(any(test, feature = "search-perf"))]
+        let allocated = allocated + self.name_pairs.capacity() * size_of::<u32>();
+        allocated
+    }
+
+    /// Optionally prepares a per-row name signature within the snapshot budget.
+    #[cfg(any(test, feature = "search-perf"))]
+    pub(super) fn index_names(&mut self, limit: usize, stop: &dyn Fn() -> bool) {
+        const ROWS_PER_CHUNK: usize = WORDS_PER_WINDOW * ROWS_PER_WORD;
+        let count = self.len();
+        let available = limit.saturating_sub(self.memory()) / size_of::<u32>();
+        if count == 0 || count > available || !self.name_pairs.is_empty() || stop() {
+            return;
+        }
+        let mut pairs = Vec::new();
+        if pairs.try_reserve_exact(count).is_err() || pairs.capacity() > available {
+            return;
+        }
+        pairs.resize(count, 0);
+        let pool = super::super::search_pool(count);
+        for (chunk, pairs) in pairs.chunks_mut(ROWS_PER_CHUNK).enumerate() {
+            if stop() {
+                return;
+            }
+            let start = chunk * ROWS_PER_CHUNK;
+            if let Some(pool) = pool {
+                pool.install(|| {
+                    pairs
+                        .par_iter_mut()
+                        .with_min_len(1_024)
+                        .enumerate()
+                        .for_each(|(row, mask)| *mask = name_pair_mask(self.name(start + row)));
+                });
+            } else {
+                for (row, mask) in pairs.iter_mut().enumerate() {
+                    *mask = name_pair_mask(self.name(start + row));
+                }
+            }
+        }
+        if !stop() {
+            self.name_pairs = pairs;
+        }
     }
 
     pub(super) fn index_directories(
@@ -232,6 +278,22 @@ impl Resident {
         &self.names[start as usize..self.ends[row] as usize]
     }
 
+    fn name_matcher(&self, needle: &Needle) -> impl Fn(usize) -> bool {
+        #[cfg(any(test, feature = "search-perf"))]
+        let required = needle
+            .required_pairs()
+            .filter(|_| !self.name_pairs.is_empty());
+        move |row| {
+            #[cfg(any(test, feature = "search-perf"))]
+            if let Some(required) = required
+                && self.name_pairs[row] & required != required
+            {
+                return false;
+            }
+            needle.matches(self.name(row))
+        }
+    }
+
     fn emit(&self, row: usize, visit: &mut CandidateVisitor<'_>) -> bool {
         let [file, parent] = self.references[row];
         visit(file, parent, self.attributes[row], self.name(row))
@@ -261,11 +323,12 @@ impl Resident {
         stop: &dyn Fn() -> bool,
         visit: &mut CandidateVisitor<'_>,
     ) -> bool {
+        let matches_name = self.name_matcher(needle);
         for row in rows {
             if row.is_multiple_of(ROWS_PER_WORD) && stop() {
                 return false;
             }
-            if needle.matches(self.name(row)) && (stop() || !self.emit(row, visit)) {
+            if matches_name(row) && (stop() || !self.emit(row, visit)) {
                 return false;
             }
         }
@@ -280,6 +343,7 @@ impl Resident {
         stop: &dyn Fn() -> bool,
         visit: &mut CandidateVisitor<'_>,
     ) -> bool {
+        let matches_name = self.name_matcher(needle);
         let mut masks = [0_u64; WORDS_PER_WINDOW];
         let window_rows = masks.len() * ROWS_PER_WORD;
         for start in (first..self.ends.len()).step_by(window_rows) {
@@ -293,7 +357,7 @@ impl Resident {
                     let first = start + word * ROWS_PER_WORD;
                     let last = end.min(first + ROWS_PER_WORD);
                     *mask = (first..last).enumerate().fold(0, |matches, (bit, row)| {
-                        matches | (u64::from(needle.matches(self.name(row))) << bit)
+                        matches | (u64::from(matches_name(row)) << bit)
                     });
                 });
             });
@@ -398,6 +462,96 @@ mod tests {
     }
 
     #[test]
+    fn resident_name_index_checks_budget_and_discards_cancelled_work() {
+        use std::cell::Cell;
+
+        let mut builder = Builder::new(4_096);
+        assert!(builder.push_parts(1, 2, 0, &utf16("abcdefghijklmnop")));
+        let mut resident = builder.finish();
+        let before = resident.memory();
+        let exact = before + size_of::<u32>();
+        resident.index_names(exact - 1, &|| false);
+        assert!(resident.name_pairs.is_empty());
+        assert_eq!(resident.memory(), before);
+
+        let polls = Cell::new(0);
+        resident.index_names(exact, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 3
+        });
+        assert_eq!(polls.get(), 3);
+        assert!(resident.name_pairs.is_empty());
+        assert_eq!(resident.memory(), before);
+
+        resident.index_names(exact, &|| false);
+        assert_eq!(resident.memory(), exact);
+        assert_eq!(resident.name_pairs, [name_pair_mask(resident.name(0))]);
+        resident.index_names(usize::MAX, &|| panic!("index already present"));
+        assert_eq!(resident.memory(), exact);
+    }
+
+    #[test]
+    fn resident_name_index_preserves_substring_order_and_unicode() {
+        const TERM: &str = "abcdefghijklmnop";
+        let gap = "ab!bc!cd!de!ef!fg!gh!hi!ij!jk!kl!lm!mn!no!op";
+        let mut builder = Builder::new(64 * 1024);
+        let mut invalid = vec![0, 0xd8];
+        invalid.extend(utf16(TERM));
+        for row in 0..EARLY_ROWS + 2 {
+            let name = match row {
+                0 => utf16(TERM),
+                1 => utf16(gap),
+                2 => utf16("pre-ABCDEFGHIJKLMNOP-post"),
+                3 => utf16("pre-abcdefghijKlmnop-post"),
+                EARLY_ROWS => invalid.clone(),
+                _ => utf16("a"),
+            };
+            assert!(builder.push_parts(row as u64, 1, 0, &name));
+        }
+        let mut resident = builder.finish();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let collect = |resident: &Resident, needle: &Needle| {
+            let mut hits = Vec::new();
+            let mut add = |id, _, _, _: &[u8]| {
+                hits.push(id);
+                true
+            };
+            assert!(resident.visit_serial(0..EARLY_ROWS, needle, &|| false, &mut add));
+            assert!(resident.visit_parallel(&pool, EARLY_ROWS, needle, &|| false, &mut add));
+            hits
+        };
+
+        let insensitive = Needle::new(TERM, true);
+        let sensitive = Needle::new(TERM, false);
+        let short = Needle::new("abc", true);
+        let baseline = collect(&resident, &insensitive);
+        assert_eq!(baseline, [0, 2, 3, EARLY_ROWS as u64]);
+        let sensitive_baseline = collect(&resident, &sensitive);
+        assert_eq!(sensitive_baseline, [0, EARLY_ROWS as u64]);
+        let short_baseline = collect(&resident, &short);
+        assert_eq!(short_baseline, baseline);
+
+        resident.index_names(usize::MAX, &|| false);
+        let required = insensitive.required_pairs().unwrap();
+        assert_eq!(resident.name_pairs[1] & required, required);
+        assert_eq!(resident.name_pairs[3], u32::MAX);
+        assert_eq!(resident.name_pairs[EARLY_ROWS], u32::MAX);
+        assert_eq!(resident.name_pairs[EARLY_ROWS - 1], 0);
+        assert!(short.required_pairs().is_none());
+        assert!(
+            Needle::new("abcdefghijklmnop資料", true)
+                .required_pairs()
+                .is_none()
+        );
+        assert_eq!(collect(&resident, &insensitive), baseline);
+        assert_eq!(collect(&resident, &sensitive), sensitive_baseline);
+        assert_eq!(collect(&resident, &short), short_baseline);
+    }
+
+    #[test]
     fn resident_parallel_visit_matches_serial_in_source_order_and_stops() {
         let window = WORDS_PER_WINDOW * ROWS_PER_WORD;
         let count = window + 1;
@@ -462,7 +616,6 @@ mod tests {
         const DIGIT_BYTES: usize = 32;
         const NAME_BYTES: usize = DIGIT_BYTES + 8;
 
-        #[derive(Debug, PartialEq, Eq)]
         struct Measurement {
             first: Option<Duration>,
             first_file: Option<u64>,
@@ -516,7 +669,7 @@ mod tests {
                 hit = format!("{rng:016x}");
             }
         }
-        let resident = builder.finish();
+        let mut resident = builder.finish();
         assert_eq!(resident.len(), ROWS);
         println!(
             "resident rows={} build={:?} logical_bytes_per_row={:.2} allocated_bytes_per_row={:.2}",
@@ -526,20 +679,22 @@ mod tests {
             resident.memory() as f64 / ROWS as f64,
         );
 
+        let before = resident.memory();
+        let started = Instant::now();
+        resident.index_names(usize::MAX, &|| false);
+        assert_eq!(resident.name_pairs.len(), ROWS);
+        println!(
+            "resident rows={ROWS} name_index_build={:?} name_index_bytes={}",
+            started.elapsed(),
+            resident.memory() - before,
+        );
+        let mut inactive = std::mem::take(&mut resident.name_pairs);
         for (case, term, expected) in [
             ("hit", hit.as_str(), Some(HIT as u64)),
-            ("miss", "0000000000000000", None),
+            ("miss", "3a5c2e7190b4d6f8", None),
         ] {
             let needle = Needle::new(term, false);
-            let started = Instant::now();
-            let mut indexed = Measurement::new();
-            assert!(
-                resident.visit(&needle, &|| false, &mut |file, parent, _, name| {
-                    indexed.record(started, file, parent, name);
-                    true
-                })
-            );
-            let indexed_total = started.elapsed();
+            assert!(needle.required_pairs().is_some());
 
             let prefix = utf16(term);
             let started = Instant::now();
@@ -551,15 +706,34 @@ mod tests {
                 }
             }
             let raw_total = started.elapsed();
-            assert_eq!(indexed.first_file, expected);
-            assert_eq!(indexed.first_file, raw.first_file);
-            assert_eq!(indexed.count, usize::from(expected.is_some()));
-            assert_eq!(indexed.count, raw.count);
-            assert_eq!(indexed.digest, raw.digest);
+            assert_eq!(raw.first_file, expected);
+            assert_eq!(raw.count, usize::from(expected.is_some()));
             println!(
-                "resident {case} rows_checked={ROWS} results={} digest={:016x} first={:?} total={indexed_total:?} raw_first={:?} raw_total={raw_total:?}",
-                indexed.count, indexed.digest, indexed.first, raw.first,
+                "resident {case} raw_first={:?} raw_total={raw_total:?}",
+                raw.first,
             );
+
+            for enabled in [false, true, true, false] {
+                if enabled == resident.name_pairs.is_empty() {
+                    std::mem::swap(&mut resident.name_pairs, &mut inactive);
+                }
+                let started = Instant::now();
+                let mut found = Measurement::new();
+                assert!(
+                    resident.visit(&needle, &|| false, &mut |file, parent, _, name| {
+                        found.record(started, file, parent, name);
+                        true
+                    })
+                );
+                let total = started.elapsed();
+                assert_eq!(found.first_file, raw.first_file);
+                assert_eq!(found.count, raw.count);
+                assert_eq!(found.digest, raw.digest);
+                println!(
+                    "resident {case} indexed={enabled} rows_checked={ROWS} results={} digest={:016x} first={:?} total={total:?}",
+                    found.count, found.digest, found.first,
+                );
+            }
         }
     }
 }

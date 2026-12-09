@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -36,7 +37,18 @@ public sealed class PrivateDesktop : IDisposable
     private const uint UseStandardHandles = 0x00000100;
     private const uint ExtendedStartupInfo = 0x00080000;
     private const uint UnicodeEnvironment = 0x00000400;
+    private const uint CreateSuspended = 0x00000004;
     private const uint NoConsole = 0x08000000;
+    private const uint TokenAssignPrimary = 0x0001;
+    private const uint TokenDuplicate = 0x0002;
+    private const uint TokenQuery = 0x0008;
+    private const int TokenPrimary = 1;
+    private const int SecurityImpersonation = 2;
+    private const int TokenElevationType = 18;
+    private const int TokenLinkedToken = 19;
+    private const int TokenElevation = 20;
+    private const int TokenElevationTypeFull = 2;
+    private const int TokenElevationTypeLimited = 3;
     private const uint KillOnJobClose = 0x00002000;
     private const int ExtendedJobLimits = 9;
     private const int HandleListAttribute = 0x00020002;
@@ -50,6 +62,7 @@ public sealed class PrivateDesktop : IDisposable
     private SafeFileHandle process;
     private bool disposed;
     private readonly string artifactDirectory;
+    private readonly bool useLinkedLimitedToken;
 
     public string DesktopName { get; }
     public string InputDesktopBefore { get; }
@@ -61,10 +74,12 @@ public sealed class PrivateDesktop : IDisposable
 
     public PrivateDesktop(string executable, string folder, string caseDirectory, string settingsJson,
         bool allowExplorerMigration = false, IReadOnlyDictionary<string, string> extraEnvironment = null,
-        bool selectItem = false, string isolatedProfile = null, bool searchBenchmark = false)
+        bool selectItem = false, string isolatedProfile = null, bool searchBenchmark = false,
+        bool useLinkedLimitedToken = false)
     {
         string directory = Path.GetFullPath(caseDirectory);
         artifactDirectory = directory;
+        this.useLinkedLimitedToken = useLinkedLimitedToken;
         Directory.CreateDirectory(directory);
         string copy = Path.Combine(directory, "altove.exe");
         File.Copy(Path.GetFullPath(executable), copy);
@@ -901,8 +916,11 @@ public sealed class PrivateDesktop : IDisposable
                 },
                 Attributes = attributes,
             };
-            if (!CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, true,
-                ExtendedStartupInfo | UnicodeEnvironment | NoConsole, env, directory, ref startup, out var result))
+            const uint flags = ExtendedStartupInfo | UnicodeEnvironment | NoConsole;
+            if (useLinkedLimitedToken)
+                return LaunchAsLinkedLimitedUser(executable, command, flags, env, directory, ref startup);
+            if (!CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, true, flags,
+                env, directory, ref startup, out var result))
                 throw LastError("CreateProcessW on private desktop");
             return result;
         }
@@ -917,6 +935,72 @@ public sealed class PrivateDesktop : IDisposable
             Marshal.FreeHGlobal(attributes);
             Marshal.FreeHGlobal(env);
         }
+    }
+
+    private static ProcessInfo LaunchAsLinkedLimitedUser(string executable, StringBuilder command, uint flags,
+        IntPtr environment, string directory, ref StartupInfoEx startup)
+    {
+        using var caller = QueryProcessToken(GetCurrentProcess());
+        if (ReadTokenFlag(caller, TokenElevationType) != TokenElevationTypeFull)
+            throw new InvalidOperationException("The directory control needs an elevated split token with a linked limited token.");
+
+        if (!GetTokenInformation(caller, TokenLinkedToken, out IntPtr linkedHandle, IntPtr.Size, out _))
+            throw LastError("GetTokenInformation (linked token)");
+        using var linked = new SafeAccessTokenHandle(linkedHandle);
+        using var callerIdentity = new WindowsIdentity(caller.DangerousGetHandle());
+        SecurityIdentifier callerSid = callerIdentity.User;
+        RequireLimitedToken(linked, callerSid);
+        if (!DuplicateTokenEx(linked, TokenAssignPrimary | TokenDuplicate | TokenQuery, IntPtr.Zero,
+            SecurityImpersonation, TokenPrimary, out var primary))
+            throw LastError("DuplicateTokenEx (linked limited token)");
+        using var launchToken = primary;
+        if (!CreateProcessAsUserW(launchToken, executable, command, IntPtr.Zero, IntPtr.Zero, true,
+            flags | CreateSuspended, environment, directory, ref startup, out var child))
+            throw LastError("CreateProcessAsUserW (linked limited token on private desktop)");
+
+        try
+        {
+            // Check the actual process token before allowing Altove to execute any code.
+            using var childToken = QueryProcessToken(child.Process);
+            RequireLimitedToken(childToken, callerSid);
+            uint suspended = ResumeThread(child.Thread);
+            if (suspended == uint.MaxValue)
+                throw LastError("ResumeThread (directory control)");
+            if (suspended != 1)
+                throw new InvalidOperationException("Unexpected primary thread suspend count for the directory control.");
+            return child;
+        }
+        catch
+        {
+            using var childProcess = new SafeFileHandle(child.Process, true);
+            using var childThread = new SafeFileHandle(child.Thread, true);
+            TerminateProcess(childProcess, 1);
+            throw;
+        }
+    }
+
+    private static SafeAccessTokenHandle QueryProcessToken(IntPtr process)
+    {
+        if (!OpenProcessToken(process, TokenQuery, out var token))
+            throw LastError("OpenProcessToken");
+        return token;
+    }
+
+    private static void RequireLimitedToken(SafeAccessTokenHandle token, SecurityIdentifier expectedSid)
+    {
+        if (ReadTokenFlag(token, TokenElevationType) != TokenElevationTypeLimited
+            || ReadTokenFlag(token, TokenElevation) != 0)
+            throw new InvalidOperationException("The directory control must run with a limited token.");
+        using var identity = new WindowsIdentity(token.DangerousGetHandle());
+        if (expectedSid == null || !expectedSid.Equals(identity.User))
+            throw new InvalidOperationException("The directory control token does not belong to the benchmark user.");
+    }
+
+    private static int ReadTokenFlag(SafeAccessTokenHandle token, int information)
+    {
+        if (!GetTokenInformation(token, information, out int value, sizeof(int), out _))
+            throw LastError($"GetTokenInformation (class {information})");
+        return value;
     }
 
     private static void SetAttribute(IntPtr attributes, int name, GCHandle values, int count)
@@ -1198,6 +1282,25 @@ public sealed class PrivateDesktop : IDisposable
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateProcessW(string program, StringBuilder command, IntPtr processSecurity, IntPtr threadSecurity,
         bool inherit, uint flags, IntPtr environment, string directory, ref StartupInfoEx startup, out ProcessInfo process);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool CreateProcessAsUserW(SafeAccessTokenHandle token, string program, StringBuilder command,
+        IntPtr processSecurity, IntPtr threadSecurity, bool inherit, uint flags, IntPtr environment, string directory,
+        ref StartupInfoEx startup, out ProcessInfo process);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint rights, out SafeAccessTokenHandle token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int information, out IntPtr value, int bytes, out int required);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int information, out int value, int bytes, out int required);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool DuplicateTokenEx(SafeAccessTokenHandle token, uint rights, IntPtr security,
+        int impersonation, int type, out SafeAccessTokenHandle duplicate);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(SafeFileHandle process, uint exitCode);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, ref SecurityAttributes security, uint creation, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true)]

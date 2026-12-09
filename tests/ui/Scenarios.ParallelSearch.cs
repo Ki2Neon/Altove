@@ -25,9 +25,51 @@ public static partial class Scenarios
         @"(?m)^altove_perf search_mft_prepare (ready|unavailable) [0-9]+(?:\.[0-9]+)?\r?$");
 
     private sealed record ParallelRenderCase(string Id, string Query, bool Regex, int Rows);
+    private sealed record ParallelMftReplay(string MissReplacement);
     private sealed record ParallelRenderFixture(
         string Id, string Query, bool Regex, int Rows, string Mode, string[] Phases, bool Seeded,
-        ParallelRenderCase[]? Queries = null, string? SearchBackend = null);
+        ParallelRenderCase[]? Queries = null, string? SearchBackend = null, ParallelMftReplay? Replay = null);
+
+    private static void ApplyMftReplay(string profile, ParallelRenderCase query, ParallelMftReplay replay)
+    {
+        static bool FixtureName(string? name) => name is { Length: 36 }
+            && name.EndsWith(".txt", StringComparison.Ordinal)
+            && Guid.TryParseExact(name[..^4], "N", out _);
+        if (query.Regex || !FixtureName(query.Query) || !FixtureName(replay.MissReplacement)
+            || query.Query.Equals(replay.MissReplacement, StringComparison.OrdinalIgnoreCase)
+            || (query.Id, query.Rows) is not (("exact", 2) or ("miss", 0)))
+            throw new InvalidOperationException("Invalid MFT replay names or result count.");
+
+        var local = new DirectoryInfo(profile);
+        var run = local.Parent?.Parent
+            ?? throw new InvalidOperationException("The replay profile must be inside the trial.");
+        if (local.Name != "local" || !Regex.IsMatch(run.Name, @"^\d{8}-\d{6}-[0-9a-f]{7}$")
+            || !string.Equals(run.Root.FullName, @"C:\", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The replay must use a generated profile on the C: drive.");
+
+        static void CheckDirectory(string path)
+        {
+            const FileAttributes mask = FileAttributes.Directory | FileAttributes.ReparsePoint;
+            if ((File.GetAttributes(path) & mask) != FileAttributes.Directory)
+                throw new InvalidOperationException("A replay path is not an ordinary directory.");
+        }
+        for (DirectoryInfo? directory = local; directory != null; directory = directory.Parent)
+            CheckDirectory(directory.FullName);
+        string fixture = Path.Combine(run.FullName, "fixture");
+        string sourceDirectory = Path.Combine(fixture, "replay-source");
+        string destination = Path.Combine(fixture, "replay-destination");
+        string creation = Path.Combine(fixture, "replay-creation");
+        foreach (string directory in new[] { fixture, sourceDirectory, destination, creation })
+            CheckDirectory(directory);
+
+        bool hit = query.Id == "exact";
+        string source = Path.Combine(sourceDirectory, query.Query);
+        if ((File.GetAttributes(source) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            throw new InvalidOperationException("A replay input is not an ordinary file.");
+        File.Move(source, Path.Combine(destination, hit ? "prefix-" + query.Query : replay.MissReplacement));
+        if (hit)
+            using (File.Open(Path.Combine(creation, query.Query), FileMode.CreateNew, FileAccess.Write)) { }
+    }
 
     private static void ParallelSearchRender(string executable, string artifacts, string? profile, int diskIndexGiB)
     {
@@ -50,13 +92,17 @@ public static partial class Scenarios
             || workload.Phases.Length == 0 || workload.Phases.Any(phase => phase is not ("clean" or "restart" or "warm"))
             || ((grouped || workload.Seeded) && workload.Phases.Contains("clean")) || (grouped && !restart)
             || workload.SearchBackend is not (null or "directory" or "mft")
+            || (workload.Replay != null && (grouped || workload.Seeded || diskIndexGiB != 0
+                || !workload.Phases.SequenceEqual(new[] { "clean" }) || workload.SearchBackend == null
+                || (workload.SearchBackend == "mft" && mftExperiment != "prepared")))
             || (workload.SearchBackend != null && !IsUserAnAdmin()))
             throw new InvalidOperationException("Invalid parallel render workload or profile.");
         string backend = workload.SearchBackend == null ? "" : $",\"search_backend\":\"{workload.SearchBackend}\"";
         string settings = DraculaSettings[..^1]
             + $",\"search_index_memory_mib\":{memoryMiB},\"search_index_disk_gib\":{diskIndexGiB},\"watch_search_after_exit\":{(restart ? "true" : "false")}{backend}}}";
         using var desktop = new PrivateDesktop(executable, scope, artifacts, settings,
-            isolatedProfile: profile, searchBenchmark: true);
+            isolatedProfile: profile, searchBenchmark: true,
+            useLinkedLimitedToken: workload.SearchBackend == "directory");
         var samples = new List<object>();
         IntPtr window = IntPtr.Zero;
         WindowClient client = default;
@@ -90,12 +136,16 @@ public static partial class Scenarios
             if (workload.SearchBackend == "mft" && mftExperiment == "prepared")
             {
                 long started = Stopwatch.GetTimestamp();
-                while (!MftPrepare.IsMatch(desktop.ReadStandardError()))
+                Match preparation = MftPrepare.Match(desktop.ReadStandardError());
+                while (!preparation.Success)
                 {
                     if (Stopwatch.GetElapsedTime(started) >= TimeSpan.FromSeconds(40))
                         throw new TimeoutException("The MFT preparation did not report its outcome before input.");
                     Thread.Sleep(20);
+                    preparation = MftPrepare.Match(desktop.ReadStandardError());
                 }
+                if (workload.Replay != null && preparation.Groups[1].Value != "ready")
+                    throw new InvalidOperationException("The MFT snapshot was unavailable before the replay.");
             }
         }
 
@@ -284,6 +334,8 @@ public static partial class Scenarios
         }
 
         PrepareWindow(single);
+        if (workload.Replay != null)
+            ApplyMftReplay(profile, single, workload.Replay);
         uint initialPid = desktop.ProcessId;
         object prime = Measure(single, workload.Phases.Contains("clean") ? "clean" : "prime", artifacts);
         if (workload.Phases.Contains("clean")) samples.Add(prime);

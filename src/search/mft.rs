@@ -752,6 +752,7 @@ mod native {
         if let Some(root_id) = root_id {
             resident.index_directories(root_id, limit, stop);
         }
+        resident.index_names(limit, stop);
         (!resident.is_empty()
             && resident.memory() <= limit
             && !stop()

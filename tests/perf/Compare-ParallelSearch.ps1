@@ -17,6 +17,7 @@ param(
     [switch] $CompareMftPrepared,
     [switch] $MftHardLink,
     [switch] $MftMultiple,
+    [switch] $MftReplay,
     [switch] $DirectoryIoProfile
 )
 
@@ -24,6 +25,9 @@ $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The private desktop benchmark needs Windows.' }
 if ($CompareMftPrepared -and (!$CompareMft -or !$CompareMftFinal)) {
     throw 'Use -CompareMftPrepared together with -CompareMft and -CompareMftFinal.'
+}
+if ($MftReplay -and (!$CompareMftPrepared -or $MftHardLink -or $MftMultiple)) {
+    throw 'Use -MftReplay with -CompareMftPrepared and without -MftHardLink or -MftMultiple.'
 }
 if ($MftMultiple -and !$CompareMftFinal) { throw 'Use -MftMultiple together with -CompareMftFinal.' }
 if ($MftHardLink -and !$CompareMft) { throw 'Use -MftHardLink together with -CompareMft.' }
@@ -44,7 +48,8 @@ if ($CompareMft) {
     $Phases = @('clean')
     if (!$PSBoundParameters.ContainsKey('Pairs')) { $Pairs = 2 }
     if (!$PSBoundParameters.ContainsKey('OutputRoot')) {
-        $OutputRoot = if ($CompareMftPrepared) { 'target/mft-prepared-search' }
+        $OutputRoot = if ($MftReplay) { 'target/mft-replay-search' }
+        elseif ($CompareMftPrepared) { 'target/mft-prepared-search' }
         elseif ($CompareMftFinal) { 'target/mft-final-search' }
         else { 'target/mft-layout-search' }
     }
@@ -102,9 +107,23 @@ if ($CompareMft) {
     $fixtureDirectory = $run.CreateSubdirectory('fixture')
     $hitName = [guid]::NewGuid().ToString('N') + '.txt'
     $missName = [guid]::NewGuid().ToString('N') + '.txt'
-    $hitPath = Join-Path $fixtureDirectory.CreateSubdirectory('nested').FullName $hitName
+    $sourceName = if ($MftReplay) { 'replay-source' } else { 'nested' }
+    $sourceDirectory = $fixtureDirectory.CreateSubdirectory($sourceName).FullName
+    $hitPath = Join-Path $sourceDirectory $hitName
     $manifest = [ordered]@{ exact_path = $hitPath; exact_name = $hitName; missing_name = $missName }
-    if ($MftHardLink) {
+    $hitRows = 1
+    if ($MftReplay) {
+        $destination = $fixtureDirectory.CreateSubdirectory('replay-destination').FullName
+        $creation = $fixtureDirectory.CreateSubdirectory('replay-creation').FullName
+        $missReplacement = [guid]::NewGuid().ToString('N') + '.txt'
+        $manifest.replay = [ordered]@{
+            moved_hit = Join-Path $destination "prefix-$hitName"
+            new_hit = Join-Path $creation $hitName
+            old_miss = Join-Path $sourceDirectory $missName
+            moved_miss = Join-Path $destination $missReplacement
+        }
+        $hitRows = 2
+    } elseif ($MftHardLink) {
         $sourcePath = Join-Path $fixtureDirectory.CreateSubdirectory('source').FullName 'opaque.bin'
         [IO.File]::Open($sourcePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
         $null = New-Item -ItemType HardLink -Path $hitPath -Target $sourcePath
@@ -113,7 +132,6 @@ if ($CompareMft) {
     } else {
         [IO.File]::Open($hitPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
     }
-    $hitRows = 1
     if ($MftMultiple) {
         # The second exact name is created after the first but sorts before it
         # in the NTFS directory walk. Both substring hits sort ahead of these
@@ -180,6 +198,15 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
         $settings.Mode = 'baseline'
         $settings.SearchBackend = if ($Mode -eq 'mft') { 'mft' } else { 'directory' }
     }
+    if ($MftReplay) {
+        foreach ($path in @($manifest.exact_path, $manifest.replay.moved_hit, $manifest.replay.new_hit,
+            $manifest.replay.old_miss, $manifest.replay.moved_miss)) {
+            [IO.File]::Delete($path)
+        }
+        $source = if ($case -eq 'exact') { $manifest.exact_path } else { $manifest.replay.old_miss }
+        [IO.File]::Open($source, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+        $settings.Replay = @{ MissReplacement = $missReplacement }
+    }
     $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $workload -Encoding utf8NoBOM
 
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
@@ -245,6 +272,7 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
         $mftFinalRoute = 'directory_fallback'
         $finalSignal = $null
         $prepareSignal = $null
+        $replayParents = $null
         if ($CompareMft) {
             $stored = Get-Content -LiteralPath (Join-Path $profile.FullName 'Altove/settings.json') -Raw |
                 ConvertFrom-Json -AsHashtable
@@ -307,6 +335,20 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
                     } elseif ($null -eq $finalSignal -and !$directoryEnumerated) {
                         $problems.Add("Neither MFT completion nor directory fallback was verified; see $directory\stderr.log.")
                     }
+                    if ($MftReplay) {
+                        $minimumParents = if ($query.Id -eq 'exact') { 3 } else { 2 }
+                        if ($mftFinalRoute -eq 'mft_prepared') {
+                            foreach ($replay in [regex]::Matches($trace,
+                                '(?m)^altove_perf search_mft_replay_parents ([0-9]+)\r?$')) {
+                                if ($prepareSignal.Index -lt $replay.Index -and $replay.Index -lt $finalSignal.Index) {
+                                    $replayParents = [int]$replay.Groups[1].Value
+                                }
+                            }
+                        }
+                        if ($null -eq $replayParents -or $replayParents -lt $minimumParents) {
+                            $problems.Add("Prepared MFT did not replay all changed fixture parents; see $directory\stderr.log.")
+                        }
+                    }
                 }
             }
             if ($Mode -eq 'mft' -and !$CompareMftFinal -and !$layoutVerified) {
@@ -350,6 +392,7 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
             if ($CompareMftFinal -and $Mode -eq 'mft') {
                 $sample.mft_final_route = $mftFinalRoute
                 $sample.mft_final_signal = if ($null -ne $finalSignal) { $finalSignal.Value.TrimEnd("`r") }
+                if ($MftReplay) { $sample.mft_replay_parents = $replayParents }
                 if ($CompareMftPrepared -and $null -ne $prepareSignal) {
                     $sample.mft_prepare_status = $prepareSignal.Groups[1].Value
                     $sample.mft_prepare_ms = [double]::Parse($prepareSignal.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture)
@@ -511,6 +554,7 @@ if ($CompareMftFinal) { $result.compare_mft_final = $true }
 if ($CompareMftPrepared) { $result.compare_mft_prepared = $true }
 if ($MftHardLink) { $result.mft_hardlink = $true }
 if ($MftMultiple) { $result.mft_multiple = $true }
+if ($MftReplay) { $result.mft_replay = $true }
 if ($DirectoryIoProfile) { $result.directory_io_profile = $true }
 $result | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $report -Encoding utf8NoBOM
 Write-Output $report

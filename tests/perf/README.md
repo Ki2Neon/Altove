@@ -147,6 +147,8 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 両方式に同じ乱数ファイル名を入力し、完全一致1件と該当なしを計測する。各試行で分離プロファイルを使い、Altove のディスク索引を無効にする。既定は2組で、組ごとに実行順を入れ替える。画面は非表示デスクトップで取得する。
 
+フォルダー列挙側は、計測を起動したユーザーと同一の非昇格トークンで実行する。起動前に同一ユーザーと非昇格状態を検証できなければ、その試行は失敗する。
+
 `report.json` には確定描画までの時間と全件のパス・順位のダイジェストが残る。MFT 試行は、レイアウト API が1件以上の名前を列挙して正常終了または中断したことをログで確認する。走査中の USN ジャーナルの状態も記録する。Windows のファイルキャッシュは試行間で共有される。
 
 `-MftHardLink` を併用すると、乱数名の一致対象を別名のハードリンクにする。MFT が検証した別名のパスは、フォルダー列挙と MFT の確定結果で照合する。レポートには元ファイルと別名の両方のパスを記録する。
@@ -164,6 +166,14 @@ cargo build --locked --release --features search-perf --target-dir target/search
 ```powershell
 & ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -CompareMftPrepared -Binary ./target/search-perf-build/release/altove.exe
 ```
+
+`-MftReplay` を追加すると、準備済みになった後、入力前に計測専用フォルダーのファイルを移動・改名する。一致ありの試行では移動先の部分一致と新規の完全一致を返し、一致なしの試行では改名前の名前が消えたことを確認する。変更した親の再列挙、準備済み経路での確定、通常列挙とのパス・順位一致をすべて検証する。
+
+```powershell
+& ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -CompareMftPrepared -MftReplay -Binary ./target/search-perf-build/release/altove.exe
+```
+
+準備済み MFT の計測ビルドでは、メモリ予算内で隣接する ASCII 文字対のビット集合を1行4バイトで持つ。候補だけを元の部分一致判定で照合する。Unicode を含む名前や絞り込みに向かない短い検索語も、元の名前と照合する。
 
 `-MftMultiple` を追加すると、異なるフォルダーにある同名の完全一致2件、空白で区切られた部分一致1件、名前の途中に検索語が続けて含まれる部分一致1件を検索する。検索語の末尾だけが異なるファイルも置き、除外を件数で確認する。全4件のパスと順位はフォルダー列挙のダイジェストと比較する。`-MftHardLink` を併用した場合、同名の2件は同じファイル実体への別パスになる。準備済み MFT でも同じ条件を使える。
 

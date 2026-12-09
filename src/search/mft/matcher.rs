@@ -62,6 +62,13 @@ impl Needle {
         }
     }
 
+    #[cfg(any(test, feature = "search-perf"))]
+    pub(super) fn required_pairs(&self) -> Option<u32> {
+        let pairs = self.ascii.as_ref()?.pairs;
+        // A weak signature adds a memory stream without rejecting many rows.
+        (pairs.count_ones() >= 8).then_some(pairs)
+    }
+
     fn contains(&self, chars: impl Iterator<Item = char>) -> bool {
         let mut matched = 0;
         for ch in chars {
@@ -83,6 +90,8 @@ struct AsciiNeedle {
     bytes: Box<[u8]>,
     head: u64,
     mask: u64,
+    #[cfg(any(test, feature = "search-perf"))]
+    pairs: u32,
 }
 
 const LANE_ONES: u64 = 0x0001_0001_0001_0001;
@@ -97,8 +106,11 @@ impl AsciiNeedle {
         } else {
             u64::MAX
         };
+        let bytes: Box<[u8]> = chars.iter().flat_map(|&ch| [ch as u8, 0]).collect();
         Self {
-            bytes: chars.iter().flat_map(|&ch| [ch as u8, 0]).collect(),
+            #[cfg(any(test, feature = "search-perf"))]
+            pairs: name_pair_mask(&bytes),
+            bytes,
             head: (u64::from(first) * LANE_ONES) & mask,
             mask,
         }
@@ -142,6 +154,35 @@ impl AsciiNeedle {
         }
         (false, code_bits & NON_ASCII != 0)
     }
+}
+
+/// A folded signature for rejecting ASCII names before touching the matcher.
+/// Unicode and ill-formed UTF-16 must reach the full matcher.
+#[cfg(any(test, feature = "search-perf"))]
+pub(super) fn name_pair_mask(name: &[u8]) -> u32 {
+    let (units, tail) = name.as_chunks::<2>();
+    if !tail.is_empty() {
+        return u32::MAX;
+    }
+    let Some((&[first, high], rest)) = units.split_first() else {
+        return 0;
+    };
+    if high != 0 || !first.is_ascii() {
+        return u32::MAX;
+    }
+    let mut previous = first.to_ascii_lowercase();
+    let mut pairs = 0;
+    for &[low, high] in rest {
+        if high != 0 || !low.is_ascii() {
+            return u32::MAX;
+        }
+        let next = low.to_ascii_lowercase();
+        let pair = (u32::from(previous) << 7) | u32::from(next);
+        let bit = pair.wrapping_mul(0x9e37_79b9) >> 27;
+        pairs |= 1 << bit;
+        previous = next;
+    }
+    pairs
 }
 
 #[cfg(test)]
