@@ -571,6 +571,31 @@ pub(crate) fn prepare_nested(root: PathBuf, options: ListingOptions) {
     catalogue::prewarm(root, options);
 }
 
+pub(crate) fn prepare_saved_volume(root: &Path, options: ListingOptions) {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        #[cfg(feature = "search-perf")]
+        if mft_experiment_mode().is_some() {
+            return;
+        }
+        if !disk_index::enabled() || !resident_watch::enabled() {
+            return;
+        }
+        let mut path = root.components();
+        if let Some(Component::Prefix(prefix)) = path.next()
+            && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            && path.next() == Some(Component::RootDir)
+            && path.next().is_none()
+        {
+            catalogue::prewarm_checkpoint(root.to_path_buf(), options);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (root, options);
+}
+
 #[derive(Clone)]
 enum Source {
     Listing(Arc<[Entry]>),

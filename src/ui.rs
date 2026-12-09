@@ -1403,6 +1403,7 @@ impl Explorer {
         if let Some(path) = location.path() {
             self.browser.watch(view, path.to_path_buf());
             if moved && index == self.active {
+                search::prepare_saved_volume(path, self.listing_options(path));
                 self.settings
                     .change(|prefs| prefs.last_folder = Some(StoredPath::from_path(path)));
             }
@@ -2148,6 +2149,11 @@ impl Explorer {
             self.reset_selection_panes(cx);
             self.sync_address(cx);
             self.sync_query(cx);
+            if self.current().pending.is_none()
+                && let Some(path) = self.current().path()
+            {
+                search::prepare_saved_volume(path, self.listing_options(path));
+            }
             self.schedule_search(cx);
         }
         self.tab_strip.scroll_to_item(index);

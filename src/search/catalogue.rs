@@ -332,6 +332,16 @@ struct PrewarmQueue {
     active: Option<Key>,
 }
 
+impl PrewarmQueue {
+    fn has_other_work(&self, key: &Key, jobs: usize) -> bool {
+        jobs > 1
+            || self
+                .pending
+                .as_ref()
+                .is_none_or(|(pending, _)| pending != key)
+    }
+}
+
 #[cfg(all(windows, feature = "search-perf"))]
 struct ActivePrewarm;
 
@@ -344,6 +354,7 @@ impl Drop for ActivePrewarm {
 
 #[derive(Default)]
 struct PrewarmLease {
+    checkpoint_only: bool,
     #[cfg(all(windows, feature = "search-perf"))]
     fallback: Option<FallbackPrewarm>,
 }
@@ -634,6 +645,17 @@ pub(super) fn prewarm(root: PathBuf, options: ListingOptions) {
     queue_prewarm(Key::new(root, options), PrewarmLease::default());
 }
 
+#[cfg(windows)]
+pub(super) fn prewarm_checkpoint(root: PathBuf, options: ListingOptions) {
+    queue_prewarm(
+        Key::new(root, options),
+        PrewarmLease {
+            checkpoint_only: true,
+            ..Default::default()
+        },
+    );
+}
+
 #[cfg(all(windows, feature = "search-perf"))]
 pub(super) fn prewarm_fallback(
     root: PathBuf,
@@ -653,6 +675,7 @@ pub(super) fn prewarm_fallback(
     queue_prewarm(
         key,
         PrewarmLease {
+            checkpoint_only: false,
             fallback: Some(FallbackPrewarm {
                 cancelled,
                 stop,
@@ -669,6 +692,14 @@ fn queue_prewarm(key: Key, lease: PrewarmLease) {
     // Updating the latest intent must not probe a drive on the UI thread.
     let index = catalogue();
     let mut queue = index.prewarm.lock().unwrap();
+    if lease.checkpoint_only
+        && queue
+            .pending
+            .as_ref()
+            .is_some_and(|(_, pending)| !pending.checkpoint_only)
+    {
+        return;
+    }
     #[cfg(all(windows, feature = "search-perf"))]
     if lease.fallback.is_some() && (queue.pending.is_some() || queue.active.as_ref() == Some(&key))
     {
@@ -678,6 +709,23 @@ fn queue_prewarm(key: Key, lease: PrewarmLease) {
     if !already_queued && index.jobs.try_send(BuildJob::Prewarm).is_err() {
         queue.pending = None;
     }
+}
+
+fn prewarm_has_other_work(
+    receiver: &flume::Receiver<BuildJob>,
+    key: &Key,
+    checkpoint_only: bool,
+) -> bool {
+    if receiver.is_empty() {
+        return false;
+    }
+    if !checkpoint_only {
+        return true;
+    }
+    // Toggling or focusing nested search can queue a full prewarm for the
+    // same scope. Keep that fallback queued without restarting the decode.
+    let queue = catalogue().prewarm.lock().unwrap();
+    queue.has_other_work(key, receiver.len())
 }
 
 fn scope_for(key: Key) -> Option<Arc<Scope>> {
@@ -1037,12 +1085,23 @@ fn build_scopes(receiver: flume::Receiver<BuildJob>, writes: flume::Sender<Persi
                 if lease.stopped() || !receiver.is_empty() {
                     continue;
                 }
+                #[cfg(windows)]
+                if lease.checkpoint_only
+                    && (!super::resident_watch::enabled()
+                        || !super::disk_index::has_catalogue_checkpoint(&key.root, key.options()))
+                {
+                    continue;
+                }
                 let Some(scope) = scope_for(key) else {
                     continue;
                 };
                 let mut state = scope.state.lock().unwrap();
                 let evicted = state.reconcile_memory_limit(memory_limit());
-                if state.dirty.is_none() || state.direct.is_some() || state.queued {
+                if state.dirty.is_none()
+                    || state.direct.is_some()
+                    || state.queued
+                    || (lease.checkpoint_only && state.snapshot.is_some())
+                {
                     drop(state);
                     if evicted.is_some() {
                         close_limited_watcher(&scope);
@@ -1079,10 +1138,14 @@ fn build_scopes(receiver: flume::Receiver<BuildJob>, writes: flume::Sender<Persi
             .and_then(|lease| lease.fallback.as_ref())
             .and_then(|fallback| fallback.preview.as_ref())
             .and_then(|preview| PrewarmPreview::start(&scope, preview));
+        let checkpoint_only = speculative
+            .as_ref()
+            .is_some_and(|lease| lease.checkpoint_only);
         let preempt = || {
             speculative.as_ref().is_some_and(|lease| {
                 scope.waiters.load(Ordering::Relaxed) == 0
-                    && (lease.stopped() || !receiver.is_empty())
+                    && (lease.stopped()
+                        || prewarm_has_other_work(&receiver, &scope.key, checkpoint_only))
             })
         };
         #[cfg(all(windows, feature = "search-perf"))]
@@ -1093,7 +1156,7 @@ fn build_scopes(receiver: flume::Receiver<BuildJob>, writes: flume::Sender<Persi
         {
             eprintln!("altove_perf search_mft_fallback_started");
         }
-        let write = rebuild_scope(&scope, &preempt, &memory_limit);
+        let write = rebuild_scope(&scope, &preempt, &memory_limit, checkpoint_only);
         #[cfg(all(windows, feature = "search-perf"))]
         drop(prewarm_preview);
         if let Some(write) = write {
@@ -1254,6 +1317,7 @@ fn rebuild_scope(
     scope: &Arc<Scope>,
     preempt: &(dyn Fn() -> bool + Sync),
     limit: &(dyn Fn() -> usize + Sync),
+    checkpoint_only: bool,
 ) -> Option<Persist> {
     let disk_revision = super::disk_index::revision();
     let (mut dirty, previous) = {
@@ -1276,23 +1340,26 @@ fn rebuild_scope(
     };
     // Both watchers are armed before the first live listing. The saved worker
     // cursor predates the listings, so replay may recheck work but never skips it.
-    let resident =
-        (watch_ready && (previous.is_none() || dirty.all) && super::disk_index::enabled())
-            .then(|| super::resident_watch::register(&scope.key.root))
-            .flatten()
-            .map(|watch| (watch, super::journal::position(&scope.key.root)));
+    let resident = (watch_ready
+        && !checkpoint_only
+        && (previous.is_none() || dirty.all)
+        && super::disk_index::enabled())
+    .then(|| super::resident_watch::register(&scope.key.root))
+    .flatten()
+    .map(|watch| (watch, super::journal::position(&scope.key.root)));
     let mut coverage = ScanCoverage {
         scope,
         verified: HashMap::new(),
-        capture_ids: resident.is_some()
+        capture_ids: checkpoint_only
+            || resident.is_some()
             || previous
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.file_identities.is_some()),
         relisted: AtomicUsize::new(0),
         relist_limit: None,
     };
-    let snapshot = watch_ready.then(|| {
-        if resident.is_some() && previous.is_none() {
+    let snapshot = (watch_ready || checkpoint_only).then(|| {
+        if watch_ready && previous.is_none() && (resident.is_some() || checkpoint_only) {
             let elapsed = Instant::now();
             let preempted = AtomicBool::new(false);
             let stop_restore = || {
@@ -1325,6 +1392,10 @@ fn rebuild_scope(
             coverage.verified.clear();
             coverage.relist_limit = None;
             coverage.relisted.store(0, Ordering::Relaxed);
+        }
+        if checkpoint_only {
+            // Retain the dirty request so demand can perform the ordinary walk.
+            return Err(ScanAbort::Preempted);
         }
         if let Some(previous) = previous.as_ref()
             && !dirty.all
@@ -1360,6 +1431,10 @@ fn rebuild_scope(
     let current_limit = limit();
     let retry = matches!(snapshot, Some(Err(ScanAbort::Preempted)))
         || matches!(snapshot, Some(Err(ScanAbort::MemoryLimit(attempted))) if attempted < current_limit);
+    #[cfg(feature = "search-perf")]
+    if checkpoint_only && retry && super::search_performance_trace() {
+        eprintln!("altove_perf search_checkpoint_prewarm unavailable");
+    }
     if retry {
         state.snapshot = previous.filter(|snapshot| snapshot.memory <= current_limit);
         state.dirty.get_or_insert_with(Dirty::default).merge(dirty);
@@ -1414,6 +1489,15 @@ fn rebuild_scope(
         );
     }
     state.snapshot = Some(snapshot);
+    #[cfg(feature = "search-perf")]
+    if checkpoint_only && super::search_performance_trace() {
+        let status = if state.dirty.is_none() {
+            "ready"
+        } else {
+            "pending"
+        };
+        eprintln!("altove_perf search_checkpoint_prewarm {status}");
+    }
     let persist = state
         .snapshot
         .as_ref()
@@ -4384,7 +4468,7 @@ mod tests {
             root.clone(),
             ListingOptions::default(),
         )));
-        rebuild_scope(&scope, &|| false, &unbounded).unwrap();
+        rebuild_scope(&scope, &|| false, &unbounded, false).unwrap();
         let before = scope
             .state
             .lock()
@@ -4397,7 +4481,7 @@ mod tests {
 
         let event = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(file.clone());
         scope.state.lock().unwrap().dirty = classify_change(root, Ok(event));
-        assert!(rebuild_scope(&scope, &|| false, &unbounded).is_none());
+        assert!(rebuild_scope(&scope, &|| false, &unbounded, false).is_none());
         let state = scope.state.lock().unwrap();
         let after = state.snapshot.as_ref().unwrap();
         assert!(Arc::ptr_eq(&before, &after.rows));
@@ -5622,7 +5706,7 @@ mod tests {
         )
         .unwrap()
         .memory;
-        assert!(rebuild_scope(&scope, &|| false, &|| exact - 1).is_none());
+        assert!(rebuild_scope(&scope, &|| false, &|| exact - 1, false).is_none());
         {
             let mut state = scope.state.lock().unwrap();
             assert_eq!(state.direct, Some(DirectReason::MemoryLimit(exact - 1)));
@@ -5631,7 +5715,7 @@ mod tests {
             assert!(state.reconcile_memory_limit(exact).is_none());
             assert!(state.direct.is_none());
         }
-        assert!(rebuild_scope(&scope, &|| false, &|| exact).is_some());
+        assert!(rebuild_scope(&scope, &|| false, &|| exact, false).is_some());
         let mut state = scope.state.lock().unwrap();
         assert!(state.reconcile_memory_limit(exact).is_none());
         let evicted = state.reconcile_memory_limit(exact - 1).unwrap();
@@ -5657,7 +5741,7 @@ mod tests {
                 0
             }
         };
-        assert!(rebuild_scope(&scope, &|| false, &limit).is_none());
+        assert!(rebuild_scope(&scope, &|| false, &limit, false).is_none());
         let state = scope.state.lock().unwrap();
         assert!(state.snapshot.is_none());
         assert_eq!(state.direct, Some(DirectReason::MemoryLimit(0)));
@@ -5672,7 +5756,7 @@ mod tests {
             fixture.0.clone(),
             ListingOptions::default(),
         )));
-        assert!(rebuild_scope(&scope, &|| true, &unbounded).is_none());
+        assert!(rebuild_scope(&scope, &|| true, &unbounded, false).is_none());
         mark_dirty(&scope, Dirty::all());
         {
             let state = scope.state.lock().unwrap();
@@ -5681,12 +5765,52 @@ mod tests {
             assert!(state.direct.is_none());
             assert!(!state.queued);
         }
-        assert!(rebuild_scope(&scope, &|| false, &unbounded).is_some());
+        assert!(rebuild_scope(&scope, &|| false, &unbounded, false).is_some());
         let state = scope.state.lock().unwrap();
         assert_eq!(
             state.snapshot.as_ref().unwrap().rows.get(0).unwrap().path(),
             result
         );
+    }
+
+    #[test]
+    fn startup_checkpoint_miss_leaves_the_live_catalogue_available_on_demand() {
+        let fixture = Fixture::new();
+        let result = fixture.0.join("a-file.txt");
+        fs::write(&result, b"fixture").unwrap();
+        let scope = Arc::new(Scope::new(Key::new(
+            fixture.0.clone(),
+            ListingOptions::default(),
+        )));
+
+        assert!(rebuild_scope(&scope, &|| false, &unbounded, true).is_none());
+        assert_eq!(scope.processed.load(Ordering::Relaxed), 0);
+        {
+            let state = scope.state.lock().unwrap();
+            assert!(state.snapshot.is_none() && state.direct.is_none());
+            assert!(state.dirty.as_ref().is_some_and(|dirty| dirty.all));
+            assert!(!state.running && !state.queued);
+        }
+
+        rebuild_scope(&scope, &|| false, &unbounded, false);
+        let state = scope.state.lock().unwrap();
+        assert_eq!(
+            state.snapshot.as_ref().unwrap().rows.get(0).unwrap().path(),
+            result
+        );
+    }
+
+    #[test]
+    fn startup_checkpoint_only_yields_to_other_queued_work() {
+        let root = Key::new(PathBuf::from("root"), ListingOptions::default());
+        let other = Key::new(PathBuf::from("other"), ListingOptions::default());
+        let mut queue = PrewarmQueue::default();
+
+        assert!(queue.has_other_work(&root, 1));
+        queue.pending = Some((root.clone(), PrewarmLease::default()));
+        assert!(!queue.has_other_work(&root, 1));
+        assert!(queue.has_other_work(&root, 2));
+        assert!(queue.has_other_work(&other, 1));
     }
 
     #[cfg(all(windows, feature = "search-perf"))]
@@ -5750,6 +5874,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let lease = PrewarmLease {
+            checkpoint_only: false,
             fallback: Some(FallbackPrewarm {
                 cancelled: cancelled.clone(),
                 stop: stop.clone(),

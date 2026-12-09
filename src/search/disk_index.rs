@@ -511,6 +511,26 @@ pub(super) fn has_scope(root: &Path, options: ListingOptions) -> bool {
     result.unwrap_or(false)
 }
 
+#[cfg(windows)]
+pub(super) fn has_catalogue_checkpoint(root: &Path, options: ListingOptions) -> bool {
+    let found = || -> Result<bool> {
+        if !enabled() {
+            return Ok(false);
+        }
+        let Some(db) = database(false).map_err(message)? else {
+            return Ok(false);
+        };
+        let scope = key(root, options)?;
+        if scope.get(2) != Some(&1) {
+            return Ok(false);
+        }
+        let transaction = db.begin_read().map_err(message)?;
+        Ok(manifest(&transaction, &scope)?
+            .is_some_and(|saved| saved.4 & CATALOGUE_VALID != 0 && saved.1 <= budget()))
+    };
+    found().unwrap_or(false)
+}
+
 pub(super) fn load_catalogue<T>(
     root: &Path,
     options: ListingOptions,
