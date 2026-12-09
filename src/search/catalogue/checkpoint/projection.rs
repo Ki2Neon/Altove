@@ -16,7 +16,7 @@ use super::{
     parse_order, valid_entry_name,
 };
 use crate::{
-    browser::EntryKind,
+    browser::{EntryKind, REPARSE_POINT},
     search::{
         MatchMode, MatchPlan, RESULT_LIMIT, disk_index::CataloguePages,
         local_directory::DirectoryName,
@@ -29,12 +29,15 @@ use std::ffi::OsString;
 const MAX_DENIED: usize = 256;
 const MAX_PARENT_BYTES: usize = 128 * 1024;
 const MAX_NAME_BYTES: usize = 1024;
+const DIRECTORY_ATTRIBUTE: u32 = 0x10;
 
 pub(in crate::search::catalogue) struct Projection {
     /// Complete result set, sorted by match rank and then by DFS position.
     pub(in crate::search::catalogue) candidates: Vec<Candidate>,
     /// Absolute paths of the permission-denied frontiers from the checkpoint.
     pub(in crate::search::catalogue) denied: HashMap<PathBuf, i32>,
+    /// Exact root-relative paths of requested directory IDs with saved listings.
+    pub(in crate::search::catalogue) selected_parents: HashMap<u64, PathBuf>,
 }
 
 pub(in crate::search::catalogue) struct Candidate {
@@ -51,6 +54,7 @@ pub(in crate::search::catalogue) fn scan(
     stamp: &Stamp,
     pages: CataloguePages<'_>,
     plan: &MatchPlan,
+    selected_parents: &HashSet<u64>,
     limit: usize,
 ) -> Result<Option<Projection>, String> {
     if stamp.version != VERSION
@@ -63,13 +67,28 @@ pub(in crate::search::catalogue) fn scan(
     // Half of the projection budget is reserved for page results. The disk
     // reader accounts for borrowed input pages independently.
     let page_limit = (limit / 2) / in_flight;
-    let mut proof = match Proof::new(root, stamp.rows, stamp.directories, limit - limit / 2) {
+    let mut proof = match Proof::new(
+        root,
+        stamp.rows,
+        stamp.directories,
+        selected_parents.len(),
+        limit - limit / 2,
+    ) {
         Some(proof) => proof,
         None => return Ok(None),
     };
     let hasher = RandomState::new();
     if !pages.visit(
-        |bytes| decode_page(bytes, stamp.rows, plan, &hasher, page_limit),
+        |bytes| {
+            decode_page(
+                bytes,
+                stamp.rows,
+                plan,
+                &hasher,
+                selected_parents,
+                page_limit,
+            )
+        },
         |page| proof.consume(page).is_some(),
         pool,
     )? {
@@ -81,7 +100,27 @@ pub(in crate::search::catalogue) fn scan(
 struct PageProof {
     records: Vec<RecordProof>,
     candidates: Vec<Candidate>,
+    selected: Vec<SelectedParent>,
+    listed_names: Vec<u8>,
     indirect_bytes: usize,
+}
+
+impl PageProof {
+    fn remaining(&self, limit: usize) -> Option<usize> {
+        limit
+            .checked_sub(self.indirect_bytes)?
+            .checked_sub(reserved_bytes(&self.records)?)?
+            .checked_sub(reserved_bytes(&self.candidates)?)?
+            .checked_sub(reserved_bytes(&self.selected)?)?
+            .checked_sub(self.listed_names.capacity())
+    }
+}
+
+struct SelectedParent {
+    id: u64,
+    relative: PathBuf,
+    position: u32,
+    listed: bool,
 }
 
 struct RecordProof {
@@ -94,6 +133,7 @@ struct RecordProof {
     start: usize,
     count: usize,
     order: RecordOrder,
+    listed_name: Option<u32>,
 }
 
 fn decode_page(
@@ -101,6 +141,7 @@ fn decode_page(
     total_rows: usize,
     plan: &MatchPlan,
     hasher: &RandomState,
+    selected_parents: &HashSet<u64>,
     limit: usize,
 ) -> Option<PageProof> {
     if bytes.is_empty() {
@@ -110,13 +151,23 @@ fn decode_page(
     let mut page = PageProof {
         records: Vec::new(),
         candidates: Vec::new(),
+        selected: Vec::new(),
+        listed_names: Vec::new(),
         indirect_bytes: 0,
     };
     let mut matcher = plan.matcher();
     while !input.0.is_empty() {
         let length = u32::from_le_bytes(input.take()?) as usize;
         let record = input.bytes(length)?;
-        decode_record(record, total_rows, hasher, &mut matcher, &mut page, limit)?;
+        decode_record(
+            record,
+            total_rows,
+            hasher,
+            &mut matcher,
+            selected_parents,
+            &mut page,
+            limit,
+        )?;
     }
     Some(page)
 }
@@ -126,6 +177,7 @@ fn decode_record(
     total_rows: usize,
     hasher: &RandomState,
     matcher: &mut MatchMode<'_>,
+    selected_parents: &HashSet<u64>,
     page: &mut PageProof,
     limit: usize,
 ) -> Option<()> {
@@ -135,6 +187,7 @@ fn decode_record(
         #[cfg(windows)]
         DirectoryName::Wide(_) => relative_identity(Path::new(&owned_name(name)), hasher),
     })?;
+    let path_bytes = bytes.len() - input.0.len();
     let error = i32::from_le_bytes(input.take()?);
     let start = u32::from_le_bytes(input.take()?) as usize;
     let count = u16::from_le_bytes(input.take()?) as usize;
@@ -149,6 +202,7 @@ fn decode_record(
     }
     let mut parent = None;
     let match_start = page.candidates.len();
+    let selected_start = page.selected.len();
     for index in 0..count {
         let id = u64::from_le_bytes(input.take()?);
         let attributes = u32::from_le_bytes(input.take()?);
@@ -162,6 +216,13 @@ fn decode_record(
             2 => EntryKind::Other,
             _ => return None,
         };
+        let selected = !selected_parents.is_empty() && selected_parents.contains(&id);
+        if selected
+            && (kind != EntryKind::Directory
+                || attributes & (DIRECTORY_ATTRIBUTE | REPARSE_POINT) != DIRECTORY_ATTRIBUTE)
+        {
+            return None;
+        }
         if flags & HAS_SIZE != 0 {
             input.take::<8>()?;
         }
@@ -172,60 +233,76 @@ fn decode_record(
                 return None;
             }
             Some(match name {
-                DirectoryName::Os(name) => matcher
-                    .score(&name.to_string_lossy())
-                    .map(|score| (score, name.to_owned())),
+                DirectoryName::Os(name) => {
+                    let score = matcher.score(&name.to_string_lossy());
+                    (selected || score.is_some()).then(|| (score, name.to_owned()))
+                }
                 #[cfg(windows)]
                 DirectoryName::Wide(_) => {
                     let name = owned_name(name);
-                    matcher
-                        .score(&name.to_string_lossy())
-                        .map(|score| (score, name))
+                    let score = matcher.score(&name.to_string_lossy());
+                    (selected || score.is_some()).then_some((score, name))
                 }
             })
         })?;
         let Some((score, name)) = candidate else {
             continue;
         };
-        if page.candidates.len() == RESULT_LIMIT {
+        if (score.is_some() && page.candidates.len() == RESULT_LIMIT)
+            || (selected && page.selected.len() == selected_parents.len())
+        {
             return None;
         }
         if parent.is_none() {
             parent = Some(PathBuf::from(Reader(bytes).string::<true>()?));
         }
         let relative = parent.as_ref()?.join(name);
-        page.indirect_bytes = page.indirect_bytes.checked_add(relative.capacity())?;
-        let remaining = limit.checked_sub(page.indirect_bytes)?.checked_sub(
-            page.records
-                .capacity()
-                .checked_mul(size_of::<RecordProof>())?,
-        )?;
-        reserve_one(&mut page.candidates, remaining)?;
-        page.candidates.push(Candidate {
-            relative,
-            id,
-            ordinal: u32::try_from(index).ok()?,
-            score,
-            kind,
-            attributes,
-        });
+        let position = u32::try_from(index).ok()?;
+        let retained = if let Some(score) = score {
+            let retained = selected.then(|| relative.clone());
+            page.indirect_bytes = page.indirect_bytes.checked_add(relative.capacity())?;
+            let remaining = page.remaining(limit)?;
+            push_bounded(
+                &mut page.candidates,
+                Candidate {
+                    relative,
+                    id,
+                    ordinal: position,
+                    score,
+                    kind,
+                    attributes,
+                },
+                remaining,
+            )?;
+            retained
+        } else {
+            Some(relative)
+        };
+        if let Some(relative) = retained {
+            page.indirect_bytes = page.indirect_bytes.checked_add(relative.capacity())?;
+            let remaining = page.remaining(limit)?;
+            push_bounded(
+                &mut page.selected,
+                SelectedParent {
+                    id,
+                    relative,
+                    position,
+                    listed: false,
+                },
+                remaining,
+            )?;
+        }
     }
     let order = parse_order(&mut input, start, count, total_rows)?;
     if !input.0.is_empty() {
         return None;
     }
     for candidate in &mut page.candidates[match_start..] {
-        let mut local = candidate.ordinal;
-        let mut absolute = None;
-        for run in &order.runs {
-            let length = u32::from(run.len);
-            if local < length {
-                absolute = run.first.checked_add(local);
-                break;
-            }
-            local -= length;
-        }
-        candidate.ordinal = absolute?;
+        candidate.ordinal = ordinal(&order, candidate.ordinal)?;
+    }
+    for selected in &mut page.selected[selected_start..] {
+        // DFS emits the directory row immediately before entering its listing.
+        selected.position = ordinal(&order, selected.position)?.checked_add(1)?;
     }
     let keep_parent = count == PAGE_ROWS || start != 0 || error != 0;
     if keep_parent && parent.is_none() {
@@ -241,21 +318,58 @@ fn decode_record(
             .indirect_bytes
             .checked_add(order.runs.capacity().checked_mul(size_of::<Run>())?)?;
     }
-    let remaining = limit.checked_sub(page.indirect_bytes)?.checked_sub(
-        page.candidates
-            .capacity()
-            .checked_mul(size_of::<Candidate>())?,
-    )?;
-    reserve_one(&mut page.records, remaining)?;
-    page.records.push(RecordProof {
-        fingerprint,
-        is_root,
-        parent: keep_parent.then_some(parent).flatten(),
-        error,
-        start,
-        count,
-        order,
-    });
+    let listed_name = if !selected_parents.is_empty() && start == 0 && error == 0 && !is_root {
+        let remaining = page.remaining(limit)?;
+        let offset = u32::try_from(page.listed_names.len()).ok()?;
+        append_bounded(&mut page.listed_names, &bytes[..path_bytes], remaining)?;
+        Some(offset)
+    } else {
+        None
+    };
+    let remaining = page.remaining(limit)?;
+    push_bounded(
+        &mut page.records,
+        RecordProof {
+            fingerprint,
+            is_root,
+            parent: keep_parent.then_some(parent).flatten(),
+            error,
+            start,
+            count,
+            order,
+            listed_name,
+        },
+        remaining,
+    )
+}
+
+fn ordinal(order: &RecordOrder, mut local: u32) -> Option<u32> {
+    for run in &order.runs {
+        let length = u32::from(run.len);
+        if local < length {
+            return run.first.checked_add(local);
+        }
+        local -= length;
+    }
+    None
+}
+
+fn append_bounded(target: &mut Vec<u8>, bytes: &[u8], free: usize) -> Option<()> {
+    let available = free.checked_add(target.capacity())?;
+    let length = target.len().checked_add(bytes.len())?;
+    if length > available {
+        return None;
+    }
+    if length > target.capacity() {
+        let capacity = length
+            .max(target.capacity().saturating_mul(2))
+            .min(available);
+        target.try_reserve_exact(capacity - target.len()).ok()?;
+    }
+    if target.capacity() > available {
+        return None;
+    }
+    target.extend_from_slice(bytes);
     Some(())
 }
 
@@ -303,6 +417,17 @@ fn reserve_one<T>(items: &mut Vec<T>, available: usize) -> Option<()> {
     (items.capacity() <= max).then_some(())
 }
 
+fn reserved_bytes<T>(items: &Vec<T>) -> Option<usize> {
+    items.capacity().checked_mul(size_of::<T>())
+}
+
+fn push_bounded<T>(items: &mut Vec<T>, item: T, free: usize) -> Option<()> {
+    let available = free.checked_add(reserved_bytes(items)?)?;
+    reserve_one(items, available)?;
+    items.push(item);
+    Some(())
+}
+
 struct Continuation {
     parent: PathBuf,
     next: usize,
@@ -323,19 +448,38 @@ struct Proof<'a> {
     continuation: Option<Continuation>,
     candidates: Vec<Candidate>,
     denials: Vec<(PathBuf, i32)>,
+    selected_count: usize,
+    selected: HashMap<u32, SelectedParent>,
+    selected_storage: usize,
     indirect_bytes: usize,
 }
 
 impl<'a> Proof<'a> {
-    fn new(root: &'a Path, rows: usize, dirs: usize, limit: usize) -> Option<Self> {
+    fn new(
+        root: &'a Path,
+        rows: usize,
+        dirs: usize,
+        selected_count: usize,
+        limit: usize,
+    ) -> Option<Self> {
         u32::try_from(rows).ok()?;
         // Every listed folder except the root has a directory row.
-        if dirs == 0 || dirs - 1 > rows {
+        if dirs == 0 || dirs - 1 > rows || selected_count >= dirs {
             return None;
         }
         let words = rows.div_ceil(u64::BITS as usize);
         let keys = dirs.checked_add(MAX_DENIED)?;
-        if words.checked_add(keys)?.checked_mul(size_of::<u64>())? > limit {
+        // Allow for spare buckets and control bytes in both small maps while
+        // moving the validated paths into the result at the end of the scan.
+        let selected_storage = selected_count.checked_mul(
+            4 * (size_of::<(u32, SelectedParent)>() + size_of::<(u64, PathBuf)>() + 2),
+        )?;
+        if words
+            .checked_add(keys)?
+            .checked_mul(size_of::<u64>())?
+            .checked_add(selected_storage)?
+            > limit
+        {
             return None;
         }
         let mut ordinals = Vec::new();
@@ -343,6 +487,8 @@ impl<'a> Proof<'a> {
         ordinals.resize(words, 0);
         let mut directory_keys = Vec::new();
         directory_keys.try_reserve_exact(keys).ok()?;
+        let mut selected = HashMap::new();
+        selected.try_reserve(selected_count).ok()?;
         let proof = Self {
             root,
             limit,
@@ -356,6 +502,9 @@ impl<'a> Proof<'a> {
             continuation: None,
             candidates: Vec::new(),
             denials: Vec::new(),
+            selected_count,
+            selected,
+            selected_storage,
             indirect_bytes: 0,
         };
         proof.remaining().map(|_| proof)
@@ -364,12 +513,11 @@ impl<'a> Proof<'a> {
     fn remaining(&self) -> Option<usize> {
         self.limit
             .checked_sub(self.indirect_bytes)?
-            .checked_sub(
-                self.directory_keys
-                    .capacity()
-                    .checked_mul(size_of::<u64>())?,
-            )?
-            .checked_sub(self.ordinals.capacity().checked_mul(size_of::<u64>())?)?
+            .checked_sub(reserved_bytes(&self.directory_keys)?)?
+            .checked_sub(reserved_bytes(&self.ordinals)?)?
+            .checked_sub(reserved_bytes(&self.candidates)?)?
+            .checked_sub(reserved_bytes(&self.denials)?)?
+            .checked_sub(self.selected_storage)?
             .checked_sub(
                 self.continuation
                     .as_ref()
@@ -378,26 +526,37 @@ impl<'a> Proof<'a> {
     }
 
     fn consume(&mut self, page: PageProof) -> Option<()> {
+        // Process selections before the page's listings. The writer stores a
+        // directory's own row before the first block for its child listing.
+        for selected in page.selected {
+            if self.selected.len() == self.selected_count
+                || self.selected.values().any(|other| other.id == selected.id)
+            {
+                return None;
+            }
+            self.indirect_bytes = self
+                .indirect_bytes
+                .checked_add(selected.relative.capacity())?;
+            self.remaining()?;
+            if self.selected.insert(selected.position, selected).is_some() {
+                return None;
+            }
+        }
         for record in page.records {
-            self.consume_record(record)?;
+            self.consume_record(record, &page.listed_names)?;
         }
         for hit in page.candidates {
             if self.candidates.len() == RESULT_LIMIT {
                 return None;
             }
             self.indirect_bytes = self.indirect_bytes.checked_add(hit.relative.capacity())?;
-            let remaining = self.remaining()?.checked_sub(
-                self.denials
-                    .capacity()
-                    .checked_mul(size_of::<(PathBuf, i32)>())?,
-            )?;
-            reserve_one(&mut self.candidates, remaining)?;
-            self.candidates.push(hit);
+            let remaining = self.remaining()?;
+            push_bounded(&mut self.candidates, hit, remaining)?;
         }
         Some(())
     }
 
-    fn consume_record(&mut self, record: RecordProof) -> Option<()> {
+    fn consume_record(&mut self, record: RecordProof, listed_names: &[u8]) -> Option<()> {
         let (range_end, mut previous_run_end) = if record.start == 0 {
             let range = record.order.range?;
             if self.directory_keys.len() == self.directory_keys.capacity()
@@ -415,19 +574,35 @@ impl<'a> Proof<'a> {
                 }
                 self.saw_root = true;
             }
+            if !self.selected.is_empty()
+                && let Some(selected) = self.selected.get_mut(&u32::try_from(range.start).ok()?)
+            {
+                // Matching positions are a lookup key, not a path proof.
+                let offset = record.listed_name? as usize;
+                let path = selected.relative.as_os_str();
+                let same = Reader(listed_names.get(offset..)?).name::<true, _>(|name| {
+                    Some(match name {
+                        DirectoryName::Os(name) => path == name,
+                        #[cfg(windows)]
+                        DirectoryName::Wide(name) => {
+                            use std::os::windows::ffi::OsStrExt;
+                            path.encode_wide().eq(name.iter().copied())
+                        }
+                    })
+                })?;
+                if selected.listed || !same {
+                    return None;
+                }
+                selected.listed = true;
+            }
             if record.error != 0 {
                 if self.denials.len() == MAX_DENIED || !range.is_empty() {
                     return None;
                 }
                 let path = self.root.join(record.parent?);
                 self.indirect_bytes = self.indirect_bytes.checked_add(path.capacity())?;
-                let remaining = self.remaining()?.checked_sub(
-                    self.candidates
-                        .capacity()
-                        .checked_mul(size_of::<Candidate>())?,
-                )?;
-                reserve_one(&mut self.denials, remaining)?;
-                self.denials.push((path, record.error));
+                let remaining = self.remaining()?;
+                push_bounded(&mut self.denials, (path, record.error), remaining)?;
                 return Some(());
             }
             self.dirs += 1;
@@ -463,23 +638,19 @@ impl<'a> Proof<'a> {
                 previous_run_end,
             });
         }
-        let retained = self
-            .candidates
-            .capacity()
-            .checked_mul(size_of::<Candidate>())?
-            .checked_add(
-                self.denials
-                    .capacity()
-                    .checked_mul(size_of::<(PathBuf, i32)>())?,
-            )?;
-        self.remaining()?.checked_sub(retained)?;
+        self.remaining()?;
         Some(())
     }
 
     fn finish(mut self) -> Option<Projection> {
         // Disjoint in-bounds runs covering exactly total_rows prove there
         // were no missing ordinals without an additional pass over the bits.
-        if !self.saw_root || self.dirs != self.total_dirs || self.rows != self.total_rows {
+        if !self.saw_root
+            || self.dirs != self.total_dirs
+            || self.rows != self.total_rows
+            || self.selected.len() != self.selected_count
+            || self.selected.values().any(|parent| !parent.listed)
+        {
             return None;
         }
         self.directory_keys.sort_unstable();
@@ -514,9 +685,20 @@ impl<'a> Proof<'a> {
                 return None;
             }
         }
+        let mut selected_parents = HashMap::new();
+        selected_parents.try_reserve(self.selected_count).ok()?;
+        for parent in self.selected.into_values() {
+            if selected_parents
+                .insert(parent.id, parent.relative)
+                .is_some()
+            {
+                return None;
+            }
+        }
         Some(Projection {
             candidates: self.candidates,
             denied,
+            selected_parents,
         })
     }
 }
@@ -579,13 +761,166 @@ mod tests {
     }
 
     fn project(pages: &[Vec<u8>], rows: usize, dirs: usize, needle: &str) -> Option<Projection> {
+        project_selected(pages, rows, dirs, needle, &[])
+    }
+
+    fn project_selected(
+        pages: &[Vec<u8>],
+        rows: usize,
+        dirs: usize,
+        needle: &str,
+        selected: &[u64],
+    ) -> Option<Projection> {
         let plan = MatchPlan::new(needle, Options::default()).ok()?;
         let hasher = RandomState::new();
-        let mut proof = Proof::new(Path::new("root"), rows, dirs, 4 * 1024 * 1024)?;
+        let selected = HashSet::from_iter(selected.iter().copied());
+        let mut proof = Proof::new(
+            Path::new("root"),
+            rows,
+            dirs,
+            selected.len(),
+            4 * 1024 * 1024,
+        )?;
         for bytes in pages {
-            proof.consume(decode_page(bytes, rows, &plan, &hasher, 4 * 1024 * 1024)?)?;
+            proof.consume(decode_page(
+                bytes,
+                rows,
+                &plan,
+                &hasher,
+                &selected,
+                4 * 1024 * 1024,
+            )?)?;
         }
         proof.finish()
+    }
+
+    #[test]
+    fn selected_parents_keep_exact_relative_paths_without_changing_ranking() {
+        let root = frame(
+            "",
+            0,
+            &[(2, 16, 0, OsStr::new("a")), (3, 16, 0, OsStr::new("b"))],
+            Some(0..3),
+            &[(0, 1), (2, 1)],
+            0,
+        );
+        let first = frame(
+            "a",
+            0,
+            &[(7, 32, 1, OsStr::new("key.log"))],
+            Some(1..2),
+            &[(1, 1)],
+            0,
+        );
+        let second = frame("b", 0, &[], Some(3..3), &[], 0);
+        let pages = vec![root, first, second];
+        for layout in [pages.clone(), vec![pages.concat()]] {
+            let result = project_selected(&layout, 3, 3, "key", &[3, 2]).unwrap();
+            assert_eq!(
+                result.selected_parents,
+                HashMap::from([(2, PathBuf::from("a")), (3, PathBuf::from("b"))])
+            );
+            assert_eq!(result.candidates.len(), 1);
+            assert_eq!(result.candidates[0].ordinal, 1);
+            assert_eq!(
+                result.candidates[0].relative,
+                Path::new("a").join("key.log")
+            );
+        }
+    }
+
+    #[test]
+    fn selected_parent_requires_a_listing_for_the_exact_path() {
+        let root = frame(
+            "",
+            0,
+            &[(2, 16, 0, OsStr::new("a")), (3, 16, 0, OsStr::new("b"))],
+            Some(0..2),
+            &[(0, 2)],
+            0,
+        );
+        let first = frame("a", 0, &[], Some(1..1), &[], 0);
+        let second = frame("b", 0, &[], Some(2..2), &[], 0);
+        assert!(
+            project_selected(&[root.clone(), first, second.clone()], 2, 3, "key", &[99]).is_none()
+        );
+
+        let wrong_path = frame("other", 0, &[], Some(1..1), &[], 0);
+        assert!(
+            project_selected(
+                &[root.clone(), wrong_path, second.clone()],
+                2,
+                3,
+                "key",
+                &[2]
+            )
+            .is_none()
+        );
+        let denied = frame("a", 0, &[], Some(1..1), &[], 5);
+        assert!(
+            project_selected(&[root.clone(), second.clone(), denied], 2, 2, "key", &[2]).is_none()
+        );
+        assert!(project_selected(&[root, second], 2, 2, "key", &[2]).is_none());
+    }
+
+    #[test]
+    fn selected_parent_rejects_reparse_files_and_duplicate_ids_across_pages() {
+        for (attributes, kind) in [(16 | REPARSE_POINT, 0), (32, 1)] {
+            let root = frame(
+                "",
+                0,
+                &[(2, attributes, kind, OsStr::new("a"))],
+                Some(0..1),
+                &[(0, 1)],
+                0,
+            );
+            let child = frame("a", 0, &[], Some(1..1), &[], 0);
+            assert!(project_selected(&[root, child], 1, 2, "key", &[2]).is_none());
+        }
+        let root = frame(
+            "",
+            0,
+            &[(2, 16, 0, OsStr::new("a"))],
+            Some(0..2),
+            &[(0, 1)],
+            0,
+        );
+        let child = frame(
+            "a",
+            0,
+            &[(2, 16, 0, OsStr::new("b"))],
+            Some(1..2),
+            &[(1, 1)],
+            0,
+        );
+        let leaf = frame(
+            Path::new("a").join("b").to_str().unwrap(),
+            0,
+            &[],
+            Some(2..2),
+            &[],
+            0,
+        );
+        assert!(project_selected(&[root, child, leaf], 2, 3, "key", &[2]).is_none());
+    }
+
+    #[test]
+    fn selected_paths_respect_page_and_retained_byte_budgets() {
+        let name = "a".repeat(240);
+        let listing = frame(&name, 0, &[], Some(1..1), &[], 0);
+        let plan = MatchPlan::new("key", Options::default()).unwrap();
+        let hasher = RandomState::new();
+        let expected = HashSet::from([2]);
+        let frame_path_bytes = u32::from_le_bytes(listing[4..8].try_into().unwrap()) as usize + 4;
+        let exact = frame_path_bytes + size_of::<RecordProof>();
+        assert!(decode_page(&listing, 1, &plan, &hasher, &expected, exact).is_some());
+        assert!(decode_page(&listing, 1, &plan, &hasher, &expected, exact - 1).is_none());
+        assert!(decode_page(&listing, 1, &plan, &hasher, &HashSet::new(), exact - 1).is_some());
+
+        let proof = Proof::new(Path::new("root"), 1, 2, 1, 8 * 1024).unwrap();
+        let exact = proof.limit - proof.remaining().unwrap();
+        assert!(Proof::new(Path::new("root"), 1, 2, 1, exact).is_some());
+        assert!(Proof::new(Path::new("root"), 1, 2, 1, exact - 1).is_none());
     }
 
     #[test]

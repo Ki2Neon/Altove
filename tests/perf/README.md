@@ -227,7 +227,11 @@ cargo test --locked --release --features search-perf search::mft::resident::test
 
 `search-perf` を有効にした Release ビルドで、索引を保存する最初のプロセスと再起動後の両方に `ALTOVE_TEST_CHECKPOINT_PROJECTION=1` を設定する。標準権限の非表示デスクトップで、NTFS ボリューム直下から単一語の名前検索を測る。設定を外した同じビルドを比較に使う。両方で最初の描画と確定描画までの時間、結果の順序付きパス、プロセスの使用メモリを記録する。
 
-試験経路は保存ページを並列で照合し、一致した行だけを復元する。索引保存後の名前・属性・アクセス権に関わる変更、監視欠落、ページ破損のいずれかを検知すると通常検索で確定する。`ALTOVE_PERF=1` のログで `search_checkpoint_projected` は試験経路の採用、`search_checkpoint_projection_declined` は通常検索へ移った理由を示す。試験中は先読みを止めるため、同じ結果が返った試行でも採用時と通常検索に移った場合を区別して測る。
+試験経路は保存ページを並列で照合し、一致した行だけを復元する。通常ファイル名だけが変わった場合は、拡張監視の親 ID を保存ページで解決し、現在の親一覧を標準権限で読み直す。再列挙で一致候補が見つかる場合や結果に同順位がある場合は通常検索で確定する。ディレクトリ名、属性、アクセス権の変更や監視欠落、ページ破損でも通常検索に戻る。 [拡張監視の親 ID](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-file_notify_extended_information)
+
+`ALTOVE_PERF=1` の `search_checkpoint_projected` と `search_checkpoint_projection_leaf_parents` は試験経路の採用と再列挙した親の数を示す。`search_checkpoint_projection_declined` は通常検索へ移った理由を記録する。監視の拒否理由は `search_checkpoint_projection_leaf_watch_declined` にパスや ID を含めず記録する。試験中は先読みを止めるため、初回描画と確定描画は採用の有無を区別して測る。
+
+実機の C:\ では、終了中に検索と無関係な改名、一致する名前への改名、ディレクトリの追加をそれぞれ行った。再起動後の確定結果と順序は従来経路と一致した。無関係な改名の診断試行でも、キャッシュ外の構造通知で試験経路を見送った。保存索引を無効にした独立試行では、一致ありで5.30秒、該当なしで5.51秒かかった。
 
 ## Windows での測定例
 

@@ -73,10 +73,16 @@ pub(super) struct LeafNameChange {
     pub(super) action: LeafAction,
 }
 
-enum Notification {
+#[cfg(feature = "search-perf")]
+pub(super) struct LeafPathChange {
+    pub(super) path: PathBuf,
+    pub(super) identity: LeafNameChange,
+}
+
+pub(super) enum Notification {
     Paths(ChangeBatch),
     #[cfg(feature = "search-perf")]
-    LeafNames(Vec<LeafNameChange>),
+    LeafNames(Vec<LeafPathChange>),
 }
 
 struct Signals {
@@ -99,11 +105,7 @@ impl Watch {
         root: &Path,
         emit: impl Fn(Option<ChangeBatch>) + Send + Sync + 'static,
     ) -> Option<Self> {
-        let metadata = Subscription::open(
-            root,
-            FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION,
-            false,
-        )?;
+        let metadata = Subscription::metadata(root)?;
         let structure = Subscription::open(
             root,
             FILE_NOTIFY_CHANGE_FILE_NAME
@@ -112,7 +114,7 @@ impl Watch {
                 | FILE_NOTIFY_CHANGE_SECURITY,
             true,
         )?;
-        Self::start_pair([metadata, structure], move |batch| {
+        Self::start_subscriptions([metadata, structure], move |batch| {
             emit(match batch {
                 Some(Notification::Paths(paths)) => Some(paths),
                 _ => None,
@@ -125,31 +127,46 @@ impl Watch {
         root: &Path,
         emit: impl Fn(Option<Vec<LeafNameChange>>) + Send + Sync + 'static,
     ) -> Option<Self> {
-        let mut names = Subscription::open(root, FILE_NOTIFY_CHANGE_FILE_NAME, true)?;
-        names.extended = true;
-        let structure = Subscription::open(
-            root,
-            FILE_NOTIFY_CHANGE_DIR_NAME
-                | FILE_NOTIFY_CHANGE_ATTRIBUTES
-                | FILE_NOTIFY_CHANGE_SECURITY,
-            true,
-        )?;
-        Self::start_pair([names, structure], move |batch| {
+        let names = Subscription::leaf_names(root)?;
+        let structure = Subscription::structure(root)?;
+        Self::start_subscriptions([names, structure], move |batch| {
             emit(match batch {
-                Some(Notification::LeafNames(names)) => Some(names),
+                Some(Notification::LeafNames(names)) => {
+                    Some(names.into_iter().map(|change| change.identity).collect())
+                }
                 _ => None,
             });
         })
     }
 
-    fn start_pair(
-        subscriptions: [Subscription; 2],
+    #[cfg(feature = "search-perf")]
+    pub(super) fn start_classified(
+        root: &Path,
+        emit: impl Fn(Option<Notification>) + Send + Sync + 'static,
+    ) -> Option<Self> {
+        let mut subscriptions = [
+            Subscription::metadata(root)?,
+            Subscription::leaf_names(root)?,
+            Subscription::structure(root)?,
+        ];
+        for subscription in &mut subscriptions {
+            subscription.classified = true;
+        }
+        Self::start_subscriptions(subscriptions, emit)
+    }
+
+    fn start_subscriptions<const N: usize>(
+        subscriptions: [Subscription; N],
         emit: impl Fn(Option<Notification>) + Send + Sync + 'static,
     ) -> Option<Self> {
         // The watches use different file objects so their filters and buffers
         // are independent. A rename during setup must not split the streams.
-        let directory_identity = identity(&subscriptions[0].file)?;
-        if identity(&subscriptions[1].file)? != directory_identity {
+        let (first, rest) = subscriptions.split_first()?;
+        let directory_identity = identity(&first.file)?;
+        if rest
+            .iter()
+            .any(|watch| identity(&watch.file) != Some(directory_identity))
+        {
             return None;
         }
         let signals = Arc::new(Signals {
@@ -212,7 +229,7 @@ impl Watch {
         if !self.signals.online.load(Ordering::Acquire) {
             return false;
         }
-        // Readiness is sampled after the worker processes both ready completions.
+        // Readiness is sampled after the worker processes all ready completions.
         let ready = unsafe {
             SetEvent(raw(&self.signals.check)).is_ok()
                 && WaitForSingleObject(raw(&self.signals.checked), DRAIN_TIMEOUT_MS)
@@ -279,9 +296,37 @@ struct Subscription {
     subtree: bool,
     #[cfg(feature = "search-perf")]
     extended: bool,
+    #[cfg(feature = "search-perf")]
+    classified: bool,
 }
 
 impl Subscription {
+    fn metadata(root: &Path) -> Option<Self> {
+        Self::open(
+            root,
+            FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION,
+            false,
+        )
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn leaf_names(root: &Path) -> Option<Self> {
+        let mut names = Self::open(root, FILE_NOTIFY_CHANGE_FILE_NAME, true)?;
+        names.extended = true;
+        Some(names)
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn structure(root: &Path) -> Option<Self> {
+        Self::open(
+            root,
+            FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_ATTRIBUTES
+                | FILE_NOTIFY_CHANGE_SECURITY,
+            true,
+        )
+    }
+
     fn open(root: &Path, filter: FILE_NOTIFY_CHANGE, subtree: bool) -> Option<Self> {
         let file = OpenOptions::new()
             .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
@@ -303,6 +348,8 @@ impl Subscription {
             subtree,
             #[cfg(feature = "search-perf")]
             extended: false,
+            #[cfg(feature = "search-perf")]
+            classified: false,
         })
     }
 }
@@ -391,6 +438,10 @@ impl Pending {
         if self.subscription.extended {
             return decode_leaf_names(bytes).map(Notification::LeafNames);
         }
+        #[cfg(feature = "search-perf")]
+        if self.subscription.classified {
+            return decode_paths(bytes, self.subscription.subtree, true).map(Notification::Paths);
+        }
         decode(bytes, self.subscription.subtree).map(Notification::Paths)
     }
 }
@@ -410,22 +461,28 @@ impl Drop for Pending {
 }
 
 fn maintain(
-    requests: &mut [Pending; 2],
+    requests: &mut [Pending],
     signals: &Signals,
     emit: &impl Fn(Option<Notification>),
 ) -> bool {
-    let waits = [
-        raw(&signals.stop),
-        raw(&requests[0].subscription.completion),
-        raw(&requests[1].subscription.completion),
-        raw(&signals.check),
-    ];
+    let mut waits = Vec::with_capacity(requests.len() + 2);
+    waits.push(raw(&signals.stop));
+    waits.extend(
+        requests
+            .iter()
+            .map(|request| raw(&request.subscription.completion)),
+    );
+    waits.push(raw(&signals.check));
     loop {
         let result = unsafe { WaitForMultipleObjects(&waits, false, INFINITE) };
-        match result.0.checked_sub(WAIT_OBJECT_0.0) {
+        match result
+            .0
+            .checked_sub(WAIT_OBJECT_0.0)
+            .map(|index| index as usize)
+        {
             Some(0) => return true,
-            Some(index @ (1 | 2)) => {
-                let request = &mut requests[index as usize - 1];
+            Some(index) if index <= requests.len() => {
+                let request = &mut requests[index - 1];
                 let Some(batch) = request.read() else {
                     return false;
                 };
@@ -434,8 +491,8 @@ fn maintain(
                 }
                 emit(Some(batch));
             }
-            Some(3) => {
-                // Both completion events have priority over the drain signal.
+            Some(index) if index == requests.len() + 1 => {
+                // All completion events have priority over the drain signal.
                 if unsafe { SetEvent(raw(&signals.checked)) }.is_err() {
                     return false;
                 }
@@ -445,7 +502,11 @@ fn maintain(
     }
 }
 
-pub(super) fn decode(mut bytes: &[u8], subtree: bool) -> Option<ChangeBatch> {
+pub(super) fn decode(bytes: &[u8], subtree: bool) -> Option<ChangeBatch> {
+    decode_paths(bytes, subtree, false)
+}
+
+fn decode_paths(mut bytes: &[u8], subtree: bool, classified: bool) -> Option<ChangeBatch> {
     let mut batch = ChangeBatch {
         subtree,
         paths: Vec::new(),
@@ -469,22 +530,10 @@ pub(super) fn decode(mut bytes: &[u8], subtree: bool) -> Option<ChangeBatch> {
         {
             return None;
         }
-        let wide: Vec<_> = tail
-            .get(..size)?
-            .chunks_exact(2)
-            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-            .collect();
-        if wide.iter().any(|&unit| matches!(unit, 0 | 47 | 58))
-            || wide
-                .split(|&unit| unit == b'\\' as u16)
-                .any(|part| matches!(part, [] | [46] | [46, 46]))
-        {
-            return None;
-        }
-        batch.paths.push(PathBuf::from(OsString::from_wide(&wide)));
+        batch.paths.push(relative_name(tail.get(..size)?)?);
         batch.subtree |= action != FILE_ACTION_MODIFIED.0;
         if next == 0 {
-            return Some(batch);
+            return (!classified || tail.len() - size < 8).then_some(batch);
         }
         if next < header.len().checked_add(size)? || !next.is_multiple_of(4) {
             return None;
@@ -493,8 +542,23 @@ pub(super) fn decode(mut bytes: &[u8], subtree: bool) -> Option<ChangeBatch> {
     }
 }
 
+fn relative_name(bytes: &[u8]) -> Option<PathBuf> {
+    let wide: Vec<_> = bytes
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+        .collect();
+    if wide.iter().any(|&unit| matches!(unit, 0 | 47 | 58))
+        || wide
+            .split(|&unit| unit == b'\\' as u16)
+            .any(|part| matches!(part, [] | [46] | [46, 46]))
+    {
+        return None;
+    }
+    Some(OsString::from_wide(&wide).into())
+}
+
 #[cfg(feature = "search-perf")]
-fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafNameChange>> {
+fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafPathChange>> {
     use std::mem::offset_of;
 
     type Record = FILE_NOTIFY_EXTENDED_INFORMATION;
@@ -538,10 +602,13 @@ fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafNameChange>> {
             return None;
         }
         // NTFS may report an 8.3 alias. The parent ID selects the live listing.
-        changes.push(LeafNameChange {
-            file,
-            parent,
-            action,
+        changes.push(LeafPathChange {
+            path: relative_name(tail.get(..name_len)?)?,
+            identity: LeafNameChange {
+                file,
+                parent,
+                action,
+            },
         });
         if next == 0 {
             return (tail.len() - name_len < 8).then_some(changes);
@@ -630,9 +697,15 @@ mod tests {
             0,
         );
         old.extend_from_slice(&new);
+        let decoded = decode_leaf_names(&old).unwrap();
+        assert_eq!(decoded[0].path, Path::new(r"long\FILEAB~1.TXT"));
+        assert_eq!(decoded[1].path, Path::new(r"別\長い名前.txt"));
         assert_eq!(
-            decode_leaf_names(&old),
-            Some(vec![
+            decoded
+                .into_iter()
+                .map(|change| change.identity)
+                .collect::<Vec<_>>(),
+            [
                 LeafNameChange {
                     file: 20,
                     parent: 9,
@@ -643,7 +716,7 @@ mod tests {
                     parent: 31,
                     action: LeafAction::RenameNew,
                 },
-            ])
+            ]
         );
         assert!(decode_leaf_names(&old[..old.len() - 1]).is_none());
         old[..4].copy_from_slice(&4_u32.to_le_bytes());
@@ -658,6 +731,9 @@ mod tests {
             (FILE_ACTION_REMOVED.0, 9, FILE_ATTRIBUTE_REPARSE_POINT.0),
         ] {
             assert!(decode_leaf_names(&record("file", action, 20, parent, attrs)).is_none());
+        }
+        for name in [r"C:\absolute", r"a\..\escape", r"\rooted", "a:stream"] {
+            assert!(decode_leaf_names(&record(name, FILE_ACTION_ADDED.0, 20, 9, 0)).is_none());
         }
     }
 

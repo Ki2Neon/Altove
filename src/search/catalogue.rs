@@ -1589,22 +1589,20 @@ pub(super) fn project_saved_names(
     let memory = memory_limit();
     let mut gate = "database";
     let outcome = (|| {
-        let (cursor, volume_cursor, stored) =
+        let (cursor, volume_cursor, root_identity, stored) =
             disk_index::load_catalogue(root, options, memory / 2, stop, |header, pages| {
                 gate = "stamp";
                 // The saved resident memory estimate does not describe this reader.
                 let Some(stamp) = checkpoint::Stamp::parse(header, usize::MAX) else {
                     return Ok(None);
                 };
-                gate = "watch";
-                let Some((cursor, changes)) = resident_watch::verified_changes(root, &stamp.watch)
+                gate = "leaf_watch";
+                let Some((cursor, parents)) =
+                    resident_watch::verified_leaf_changes(root, &stamp.watch)
                 else {
                     return Ok(None);
                 };
-                gate = "changed_before_scan";
-                if changes.iter().any(|change| change.subtree) {
-                    return Ok(None);
-                }
+                let mut parents: HashSet<_> = parents.into_iter().collect();
                 gate = "journal_history";
                 let (Some(written), Some(volume_cursor)) = (stamp.journal, journal::position(root))
                 else {
@@ -1613,13 +1611,62 @@ pub(super) fn project_saved_names(
                 if !journal::history_covers(root, written, volume_cursor) {
                     return Ok(None);
                 }
+                gate = "leaf_parent_unavailable";
+                let (root_identity, dirty_root) = if parents.is_empty() {
+                    (None, false)
+                } else {
+                    if parents.len() > 64 {
+                        return Ok(None);
+                    }
+                    let Some(identity) = local_directory::mft_scope_identity(root) else {
+                        return Ok(None);
+                    };
+                    (Some(identity), parents.remove(&identity.1))
+                };
                 gate = "scan";
                 Ok(
-                    checkpoint::projection::scan(root, &stamp, pages, plan, memory / 2)?
-                        .map(|stored| (cursor, volume_cursor, stored)),
+                    checkpoint::projection::scan(root, &stamp, pages, plan, &parents, memory / 2)?
+                        .map(|mut stored| {
+                            if dirty_root && let Some((_, id)) = root_identity {
+                                stored.selected_parents.insert(id, PathBuf::new());
+                            }
+                            (cursor, volume_cursor, root_identity, stored)
+                        }),
                 )
             })
             .ok()??;
+
+        let leaf_parent_count = stored.selected_parents.len();
+        if let Some((volume, _)) = root_identity {
+            // A file-name event may carry an 8.3 name. Check each parent's
+            // current listing for possible hits without using that spelling.
+            let mut remaining = 32_768;
+            for (&id, relative) in &stored.selected_parents {
+                gate = "leaf_parent_unavailable";
+                let matched = projection_parent_has_match(
+                    &root.join(relative),
+                    (volume, id),
+                    options,
+                    plan,
+                    &mut remaining,
+                    &stop,
+                )?;
+                gate = "leaf_parent_match";
+                if matched {
+                    return None;
+                }
+            }
+            // A relist may shift native entry ordinals. Distinct scores are
+            // enough to retain rank without relying on those ordinals.
+            gate = "leaf_order";
+            if stored
+                .candidates
+                .windows(2)
+                .any(|pair| pair[0].score == pair[1].score)
+            {
+                return None;
+            }
+        }
 
         gate = "denied_frontier";
         let progress = ScanProgress {
@@ -1667,20 +1714,23 @@ pub(super) fn project_saved_names(
             scope.projected_results.generation()
         };
 
-        gate = "journal";
-        if journal::name_stability(root, volume_cursor, journal::position(root)?, stop)
-            != journal::NameStability::Stable
+        gate = "leaf_journal";
+        if !journal::leaf_parent_changes(root, volume_cursor, journal::position(root)?, stop)?
+            .is_empty()
         {
             return None;
         }
-        gate = "changed_during_scan";
-        let (_, changes) = resident_watch::verified_changes(root, &cursor)?;
-        if stop() || changes.iter().any(|change| change.subtree) {
+        gate = "leaf_changed_during_scan";
+        let (_, parents) = resident_watch::verified_leaf_changes(root, &cursor)?;
+        if !parents.is_empty() {
             return None;
         }
         gate = "live_watch_changed";
-        if !scope.projected_results.publish(generation) {
+        if stop() || !scope.projected_results.publish(generation) {
             return None;
+        }
+        if super::search_performance_trace() {
+            eprintln!("altove_perf search_checkpoint_projection_leaf_parents {leaf_parent_count}");
         }
         Some(super::Outcome {
             entries,
@@ -1695,6 +1745,38 @@ pub(super) fn project_saved_names(
         eprintln!("altove_perf search_checkpoint_projection_declined {gate}");
     }
     outcome
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+fn projection_parent_has_match(
+    path: &Path,
+    expected: (u64, u64),
+    options: ListingOptions,
+    plan: &super::MatchPlan,
+    remaining: &mut usize,
+    stop: &impl Fn() -> bool,
+) -> Option<bool> {
+    if stop() {
+        return None;
+    }
+    let mut listing = super::local_directory::read_mft_candidate_identified(path).ok()?;
+    if listing.mft_candidate_directory_identity() != Some(expected) {
+        return None;
+    }
+    let mut matcher = plan.matcher();
+    while !stop() {
+        let Some(row) = listing.next_identified() else {
+            return Some(false);
+        };
+        *remaining = remaining.checked_sub(1)?;
+        let (entry, _) = row.ok()?;
+        if super::visible_tree_entry(&entry, options)
+            && matcher.score(&entry.name.to_string_lossy()).is_some()
+        {
+            return Some(true);
+        }
+    }
+    None
 }
 
 fn restore_catalogue(
@@ -4468,6 +4550,34 @@ mod tests {
         assert!(watch.invalidate());
         assert!(!watch.invalidate());
         assert!(!watch.publish(next));
+    }
+
+    #[cfg(all(windows, feature = "search-perf"))]
+    #[test]
+    fn projected_leaf_parent_requires_live_identity_complete_read_and_no_new_match() {
+        let fixture = Fixture::new();
+        let parent = &fixture.0;
+        fs::write(parent.join("unrelated.txt"), []).unwrap();
+        let (volume, id) = super::super::local_directory::mft_scope_identity(parent).unwrap();
+        let plan =
+            super::super::MatchPlan::new("再照合", super::super::Options::default()).unwrap();
+        let inspect = |expected, mut remaining, stop: bool| {
+            projection_parent_has_match(
+                parent,
+                expected,
+                ListingOptions::default(),
+                &plan,
+                &mut remaining,
+                &|| stop,
+            )
+        };
+        assert_eq!(inspect((volume, id), 1, false), Some(false));
+        assert_eq!(inspect((volume, id), 0, false), None);
+        assert_eq!(inspect((volume, id), 1, true), None);
+        assert_eq!(inspect((volume, id ^ 1), 1, false), None);
+
+        fs::rename(parent.join("unrelated.txt"), parent.join("新規-再照合.txt")).unwrap();
+        assert_eq!(inspect((volume, id), 1, false), Some(true));
     }
 
     #[test]

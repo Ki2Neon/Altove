@@ -78,6 +78,10 @@ const POLICY_POLL_MS: u32 = 1_500;
 const MAGIC: &[u8; 4] = b"ASW2";
 const LEGACY_REPLY: u8 = 1;
 const VERIFIED_REPLY: u8 = 2;
+#[cfg(feature = "search-perf")]
+const VERIFIED_LEAVES_REPLY: u8 = 3;
+#[cfg(feature = "search-perf")]
+const VERIFIED_LEAVES_REFUSAL: u8 = 4;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE: Mutex<()> = Mutex::new(());
@@ -153,26 +157,52 @@ pub(super) fn changes(
     root: &Path,
     checkpoint: &Checkpoint,
 ) -> Option<(Checkpoint, Vec<WatchChange>)> {
-    request_changes(root, checkpoint, false)
+    let request = Request::Changes(root.to_owned(), checkpoint.clone(), false);
+    let (next, paths) = decode_reply(&exchange_changes(root, false, &request)?, LEGACY_REPLY)?;
+    continued_checkpoint(checkpoint, &next).then(|| {
+        (
+            next,
+            paths
+                .into_iter()
+                .map(|change| WatchChange {
+                    path: root.join(change.path),
+                    subtree: change.subtree,
+                })
+                .collect(),
+        )
+    })
 }
 
-/// Drain both native streams on a volume root. Here a non-subtree change is
-/// a size, last-write or creation-time notification, with no name, attribute
-/// or security notification for that path in this cursor window.
+/// Obtain the parents of every ordinary file name operation since the cursor.
+/// Independent directory, attributes, and security notifications end this proof.
 #[cfg(feature = "search-perf")]
-pub(super) fn verified_changes(
+pub(super) fn verified_leaf_changes(
     root: &Path,
     checkpoint: &Checkpoint,
-) -> Option<(Checkpoint, Vec<WatchChange>)> {
-    request_changes(root, checkpoint, true)
+) -> Option<(Checkpoint, Vec<u64>)> {
+    let request = Request::VerifiedLeaves(root.to_owned(), checkpoint.clone());
+    let result = (|| {
+        let reply = exchange_changes(root, true, &request).ok_or("transport_or_scope")?;
+        let (next, parents) = decode_leaf_reply(&reply)
+            .ok_or_else(|| decode_leaf_refusal(&reply).unwrap_or("unavailable_or_old_worker"))?;
+        continued_checkpoint(checkpoint, &next)
+            .then_some((next, parents))
+            .ok_or("cursor_discontinuity")
+    })();
+    if let Err(reason) = result
+        && super::search_performance_trace()
+    {
+        eprintln!("altove_perf search_checkpoint_projection_leaf_watch_declined {reason}");
+    }
+    result.ok()
 }
 
-fn request_changes(
-    root: &Path,
-    checkpoint: &Checkpoint,
-    verified: bool,
-) -> Option<(Checkpoint, Vec<WatchChange>)> {
-    if !enabled() || !valid_root(root) || (verified && volume_root_letter(root).is_none()) {
+fn continued_checkpoint(previous: &Checkpoint, next: &Checkpoint) -> bool {
+    enabled() && next.watch == previous.watch && next.sequence >= previous.sequence
+}
+
+fn exchange_changes(root: &Path, volume_root: bool, request: &Request) -> Option<Vec<u8>> {
+    if !enabled() || !valid_root(root) || (volume_root && volume_root_letter(root).is_none()) {
         return None;
     }
     let endpoint = Endpoint::open().ok()?;
@@ -188,27 +218,7 @@ fn request_changes(
             Err(_) => return None,
         }
     };
-    let request = Request::Changes(root.to_owned(), checkpoint.clone(), verified);
-    let reply_kind = if verified {
-        VERIFIED_REPLY
-    } else {
-        LEGACY_REPLY
-    };
-    let (next, paths) = decode_reply(&endpoint.exchange(&pipe, &request).ok()?, reply_kind)?;
-    (enabled() && next.watch == checkpoint.watch && next.sequence >= checkpoint.sequence).then(
-        || {
-            (
-                next,
-                paths
-                    .into_iter()
-                    .map(|change| WatchChange {
-                        path: root.join(change.path),
-                        subtree: change.subtree,
-                    })
-                    .collect(),
-            )
-        },
-    )
+    endpoint.exchange(&pipe, request).ok()
 }
 
 pub(crate) fn run_worker(arguments: &mut Peekable<impl Iterator<Item = OsString>>) -> bool {
@@ -493,6 +503,13 @@ fn serve() -> io::Result<()> {
                     };
                     encode_reply(&cursor, &paths, kind)
                 }),
+            #[cfg(feature = "search-perf")]
+            Some(Request::VerifiedLeaves(root, cursor)) => {
+                match watches.leaf_changes(&root, &cursor) {
+                    Ok((cursor, parents)) => encode_leaf_reply(&cursor, &parents),
+                    Err(reason) => Some(vec![VERIFIED_LEAVES_REFUSAL, reason as u8]),
+                }
+            }
             None => None,
         };
         if startup::write(handle, response.as_deref().unwrap_or(&[0])).is_ok() {
@@ -511,6 +528,8 @@ fn serve() -> io::Result<()> {
 enum Request {
     Register(PathBuf),
     Changes(PathBuf, Checkpoint, bool),
+    #[cfg(feature = "search-perf")]
+    VerifiedLeaves(PathBuf, Checkpoint),
     Stop,
 }
 
@@ -524,6 +543,12 @@ impl Request {
             }
             Self::Changes(root, cursor, verified) => {
                 bytes.push(if *verified { 4 } else { 2 });
+                push_path(&mut bytes, root)?;
+                push_checkpoint(&mut bytes, cursor);
+            }
+            #[cfg(feature = "search-perf")]
+            Self::VerifiedLeaves(root, cursor) => {
+                bytes.push(5);
                 push_path(&mut bytes, root)?;
                 push_checkpoint(&mut bytes, cursor);
             }
@@ -549,6 +574,12 @@ impl Request {
                 Self::Changes(root, take_checkpoint(&mut frame)?, verified)
             }
             3 => Self::Stop,
+            #[cfg(feature = "search-perf")]
+            5 => {
+                let root = take_root(&mut frame)?;
+                volume_root_letter(&root)?;
+                Self::VerifiedLeaves(root, take_checkpoint(&mut frame)?)
+            }
             _ => return None,
         };
         frame.is_empty().then_some(request)
@@ -663,6 +694,81 @@ fn decode_reply(mut frame: &[u8], kind: u8) -> Option<(Checkpoint, Vec<WatchChan
         })
         .collect::<Option<_>>()?;
     frame.is_empty().then_some((cursor, paths))
+}
+
+#[cfg(feature = "search-perf")]
+fn encode_leaf_reply(cursor: &Checkpoint, parents: &[u64]) -> Option<Vec<u8>> {
+    if parents.len() > MAX_CHANGES {
+        return None;
+    }
+    let mut bytes = vec![VERIFIED_LEAVES_REPLY];
+    push_checkpoint(&mut bytes, cursor);
+    bytes.extend((parents.len() as u16).to_le_bytes());
+    for parent in parents {
+        bytes.extend(parent.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+#[cfg(feature = "search-perf")]
+fn decode_leaf_reply(mut frame: &[u8]) -> Option<(Checkpoint, Vec<u64>)> {
+    if frame.split_off_first() != Some(&VERIFIED_LEAVES_REPLY) {
+        return None;
+    }
+    let cursor = take_checkpoint(&mut frame)?;
+    let count = u16::from_le_bytes(frame.split_off(..2)?.try_into().ok()?) as usize;
+    if count > MAX_CHANGES || frame.len() != count * size_of::<u64>() {
+        return None;
+    }
+    let mut parents = Vec::with_capacity(count);
+    for units in frame.chunks_exact(size_of::<u64>()) {
+        let parent = u64::from_le_bytes(units.try_into().ok()?);
+        if matches!(parent, 0 | u64::MAX) || parents.last().is_some_and(|last| *last >= parent) {
+            return None;
+        }
+        parents.push(parent);
+    }
+    Some((cursor, parents))
+}
+
+#[cfg(feature = "search-perf")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum LeafDecline {
+    ScopeMissing = 1,
+    Unclassified,
+    RootIdentity,
+    NativeDrain,
+    JournalInvalid,
+    WatchGeneration,
+    HistoryEvicted,
+    FutureCursor,
+    CacheStructure,
+    ExternalStructure,
+    IncompleteRename,
+}
+
+#[cfg(feature = "search-perf")]
+fn decode_leaf_refusal(frame: &[u8]) -> Option<&'static str> {
+    let [VERIFIED_LEAVES_REFUSAL, code] = frame else {
+        return None;
+    };
+    let reasons = [
+        (LeafDecline::ScopeMissing, "scope_missing"),
+        (LeafDecline::Unclassified, "unclassified"),
+        (LeafDecline::RootIdentity, "root_identity"),
+        (LeafDecline::NativeDrain, "native_drain"),
+        (LeafDecline::JournalInvalid, "journal_invalid"),
+        (LeafDecline::WatchGeneration, "watch_generation"),
+        (LeafDecline::HistoryEvicted, "history_evicted"),
+        (LeafDecline::FutureCursor, "future_cursor"),
+        (LeafDecline::CacheStructure, "cache_structure"),
+        (LeafDecline::ExternalStructure, "external_structure"),
+        (LeafDecline::IncompleteRename, "incomplete_rename"),
+    ];
+    reasons
+        .into_iter()
+        .find_map(|(reason, label)| (reason as u8 == *code).then_some(label))
 }
 
 #[derive(PartialEq, Eq)]
@@ -798,23 +904,68 @@ impl Watches {
         since: &Checkpoint,
         verified: bool,
     ) -> Option<(Checkpoint, Vec<WatchChange>)> {
-        let scope = self.roots.get_mut(root)?;
+        let scope = self.scope_at_barrier(root, verified).ok()?;
+        scope.journal.lock().unwrap().changes(since)
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn leaf_changes(
+        &mut self,
+        root: &Path,
+        since: &Checkpoint,
+    ) -> Result<(Checkpoint, Vec<u64>), LeafDecline> {
+        let scope = self.roots.get(root).ok_or(LeafDecline::ScopeMissing)?;
+        if !matches!(&scope.watch, ScopeWatch::Classified(_)) {
+            return Err(LeafDecline::Unclassified);
+        }
+        if !scope.journal.lock().unwrap().valid {
+            return Err(LeafDecline::JournalInvalid);
+        }
+        let scope = self
+            .scope_at_barrier(root, true)
+            .map_err(|failure| match failure {
+                BarrierFailure::ScopeMissing => LeafDecline::ScopeMissing,
+                BarrierFailure::NotNative => LeafDecline::Unclassified,
+                BarrierFailure::RootIdentity => LeafDecline::RootIdentity,
+                BarrierFailure::NativeDrain => LeafDecline::NativeDrain,
+            })?;
+        scope.journal.lock().unwrap().leaf_changes(since)
+    }
+
+    fn scope_at_barrier(
+        &mut self,
+        root: &Path,
+        verified: bool,
+    ) -> Result<&mut Scope, BarrierFailure> {
+        let scope = self
+            .roots
+            .get_mut(root)
+            .ok_or(BarrierFailure::ScopeMissing)?;
         if verified && !scope.watch.uses_native_coverage() {
-            return None;
+            return Err(BarrierFailure::NotNative);
         }
         if RootIdentity::open(root).as_ref() != Some(&scope.identity) {
             scope.journal.lock().unwrap().valid = false;
-            return None;
+            return Err(BarrierFailure::RootIdentity);
         }
-        if !scope.watch.drain()
-            || (verified && RootIdentity::open(root).as_ref() != Some(&scope.identity))
-        {
+        if !scope.watch.drain() {
             scope.journal.lock().unwrap().valid = false;
-            return None;
+            return Err(BarrierFailure::NativeDrain);
+        }
+        if verified && RootIdentity::open(root).as_ref() != Some(&scope.identity) {
+            scope.journal.lock().unwrap().valid = false;
+            return Err(BarrierFailure::RootIdentity);
         }
         scope.used = Instant::now();
-        scope.journal.lock().unwrap().changes(since)
+        Ok(scope)
     }
+}
+
+enum BarrierFailure {
+    ScopeMissing,
+    NotNative,
+    RootIdentity,
+    NativeDrain,
 }
 
 struct Scope {
@@ -827,6 +978,8 @@ struct Scope {
 enum ScopeWatch {
     #[cfg(any(test, feature = "search-perf"))]
     Native(filtered_watch::Watch),
+    #[cfg(feature = "search-perf")]
+    Classified(filtered_watch::Watch),
     Legacy {
         security: security::Watch,
         _watcher: RecommendedWatcher,
@@ -838,6 +991,8 @@ impl ScopeWatch {
         match self {
             #[cfg(any(test, feature = "search-perf"))]
             Self::Native(_) => true,
+            #[cfg(feature = "search-perf")]
+            Self::Classified(_) => true,
             Self::Legacy { .. } => false,
         }
     }
@@ -846,6 +1001,8 @@ impl ScopeWatch {
         match self {
             #[cfg(any(test, feature = "search-perf"))]
             Self::Native(watch) => watch.drain(),
+            #[cfg(feature = "search-perf")]
+            Self::Classified(watch) => watch.drain(),
             Self::Legacy { security, .. } => security.drain(),
         }
     }
@@ -858,6 +1015,26 @@ impl Scope {
         if identity.volume_root
             && std::env::var("ALTOVE_TEST_CHECKPOINT_PROJECTION").as_deref() == Ok("1")
         {
+            #[cfg(feature = "search-perf")]
+            {
+                let journal = Arc::new(Mutex::new(Journal::new(watch)));
+                let sink = journal.clone();
+                let target = root.to_owned();
+                if let Some(native) = filtered_watch::Watch::start_classified(root, move |batch| {
+                    sink.lock().unwrap().classified_batch(&target, batch);
+                })
+                .filter(|native| native.watches_directory((identity.volume, identity.id)))
+                {
+                    return (RootIdentity::open(root).as_ref() == Some(&identity)).then_some(
+                        Self {
+                            identity,
+                            journal,
+                            used: Instant::now(),
+                            watch: ScopeWatch::Classified(native),
+                        },
+                    );
+                }
+            }
             let journal = Arc::new(Mutex::new(Journal::new(watch)));
             let sink = journal.clone();
             let target = root.to_owned();
@@ -903,6 +1080,8 @@ impl Scope {
 struct Change {
     sequence: u64,
     change: WatchChange,
+    #[cfg(feature = "search-perf")]
+    leaf: Option<filtered_watch::LeafNameChange>,
     bytes: usize,
 }
 
@@ -910,6 +1089,8 @@ struct Journal {
     watch: [u8; 16],
     latest: u64,
     floor: u64,
+    #[cfg(feature = "search-perf")]
+    leaf_floor: u64,
     retained_bytes: usize,
     changes: VecDeque<Change>,
     valid: bool,
@@ -921,6 +1102,8 @@ impl Journal {
             watch,
             latest: 0,
             floor: 0,
+            #[cfg(feature = "search-perf")]
+            leaf_floor: 0,
             retained_bytes: 0,
             changes: VecDeque::new(),
             valid: true,
@@ -948,6 +1131,43 @@ impl Journal {
             if !super::catalogue::is_cache_path(&root.join(&path)) {
                 self.push(path, batch.subtree);
             }
+        }
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn classified_batch(&mut self, root: &Path, batch: Option<filtered_watch::Notification>) {
+        match batch {
+            Some(filtered_watch::Notification::LeafNames(changes)) => {
+                for change in changes {
+                    if !relative(&change.path) {
+                        self.valid = false;
+                        return;
+                    }
+                    if !super::catalogue::is_cache_path(&root.join(&change.path)) {
+                        // Normal V4 replay still sees this as a structural name notification.
+                        self.push_record(change.path, true, Some(change.identity));
+                    }
+                }
+            }
+            Some(filtered_watch::Notification::Paths(batch)) => {
+                for path in batch.paths {
+                    if !relative(&path) {
+                        self.valid = false;
+                        return;
+                    }
+                    if !super::catalogue::is_cache_path(&root.join(&path)) {
+                        self.push(path, batch.subtree);
+                    } else if batch.subtree
+                        && let Some(sequence) = self.advance()
+                    {
+                        // An attribute change at an ignored cache name may affect
+                        // another hard link. Decline leaf proof without adding
+                        // an own-cache path to the legacy reconciliation list.
+                        self.leaf_floor = sequence;
+                    }
+                }
+            }
+            None => self.valid = false,
         }
     }
 
@@ -1001,17 +1221,29 @@ impl Journal {
     }
 
     fn push(&mut self, path: PathBuf, subtree: bool) {
+        self.push_record(
+            path,
+            subtree,
+            #[cfg(feature = "search-perf")]
+            None,
+        );
+    }
+
+    fn push_record(
+        &mut self,
+        path: PathBuf,
+        subtree: bool,
+        #[cfg(feature = "search-perf")] leaf: Option<filtered_watch::LeafNameChange>,
+    ) {
         let units = path.as_os_str().encode_wide().count();
         let bytes = path.as_os_str().len().max(units * 2) + size_of::<Change>();
-        let Some(next) = self.latest.checked_add(1) else {
-            self.valid = false;
-            return;
-        };
         if !self.valid || units > MAX_PATH_UNITS || bytes > CHANGE_BYTES {
             self.valid = false;
             return;
         }
-        self.latest = next;
+        let Some(next) = self.advance() else {
+            return;
+        };
         while self.changes.len() >= MAX_CHANGES || self.retained_bytes + bytes > CHANGE_BYTES {
             let old = self
                 .changes
@@ -1024,15 +1256,23 @@ impl Journal {
         self.changes.push_back(Change {
             sequence: next,
             change: WatchChange { path, subtree },
+            #[cfg(feature = "search-perf")]
+            leaf,
             bytes,
         });
     }
 
-    fn changes(&self, since: &Checkpoint) -> Option<(Checkpoint, Vec<WatchChange>)> {
-        if since.watch != self.watch || !(self.floor..=self.latest).contains(&since.sequence) {
+    fn advance(&mut self) -> Option<u64> {
+        let Some(next) = self.latest.checked_add(1).filter(|_| self.valid) else {
+            self.valid = false;
             return None;
-        }
-        let next = self.cursor()?;
+        };
+        self.latest = next;
+        Some(next)
+    }
+
+    fn changes(&self, since: &Checkpoint) -> Option<(Checkpoint, Vec<WatchChange>)> {
+        let next = self.cursor_since(since)?;
         let mut indices = HashMap::<_, usize>::new();
         let mut paths: Vec<WatchChange> = Vec::new();
         for entry in self
@@ -1048,6 +1288,58 @@ impl Journal {
             }
         }
         Some((next, paths))
+    }
+
+    fn cursor_since(&self, since: &Checkpoint) -> Option<Checkpoint> {
+        if since.watch != self.watch || !(self.floor..=self.latest).contains(&since.sequence) {
+            return None;
+        }
+        self.cursor()
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn leaf_changes(&self, since: &Checkpoint) -> Result<(Checkpoint, Vec<u64>), LeafDecline> {
+        use filtered_watch::LeafAction;
+        use std::collections::{BTreeSet, HashSet};
+
+        if since.watch != self.watch {
+            return Err(LeafDecline::WatchGeneration);
+        }
+        if since.sequence < self.floor {
+            return Err(LeafDecline::HistoryEvicted);
+        }
+        if since.sequence > self.latest {
+            return Err(LeafDecline::FutureCursor);
+        }
+        if since.sequence < self.leaf_floor {
+            return Err(LeafDecline::CacheStructure);
+        }
+        let next = self.cursor().ok_or(LeafDecline::JournalInvalid)?;
+        let mut parents = BTreeSet::new();
+        let mut renaming = HashSet::new();
+        for entry in self
+            .changes
+            .iter()
+            .filter(|entry| entry.sequence > since.sequence)
+        {
+            if entry.change.subtree {
+                let leaf = entry.leaf.ok_or(LeafDecline::ExternalStructure)?;
+                parents.insert(leaf.parent);
+                match leaf.action {
+                    LeafAction::RenameOld if !renaming.insert(leaf.file) => {
+                        return Err(LeafDecline::IncompleteRename);
+                    }
+                    LeafAction::RenameNew if !renaming.remove(&leaf.file) => {
+                        return Err(LeafDecline::IncompleteRename);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        renaming
+            .is_empty()
+            .then(|| (next, parents.into_iter().collect()))
+            .ok_or(LeafDecline::IncompleteRename)
     }
 }
 
@@ -1201,6 +1493,256 @@ mod tests {
         );
         journal.native_batch(root, None);
         assert!(journal.changes(&initial).is_none());
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn leaf_wire_keeps_the_old_replies_distinct_and_validates_parent_ids() {
+        let point = Checkpoint {
+            watch: [7; 16],
+            sequence: 42,
+        };
+        let command = Request::VerifiedLeaves(PathBuf::from(r"C:\"), point.clone());
+        assert_eq!(command.encode().unwrap()[MAGIC.len()], 5);
+        assert_eq!(Request::decode(&command.encode().unwrap()), Some(command));
+        let subtree = Request::VerifiedLeaves(PathBuf::from(r"C:\folder"), point.clone());
+        assert!(Request::decode(&subtree.encode().unwrap()).is_none());
+
+        let reply = encode_leaf_reply(&point, &[8, 20]).unwrap();
+        assert_eq!(
+            decode_leaf_reply(&reply),
+            Some((point.clone(), vec![8, 20]))
+        );
+        assert!(decode_reply(&reply, VERIFIED_REPLY).is_none());
+        assert!(decode_leaf_reply(&encode_reply(&point, &[], VERIFIED_REPLY).unwrap()).is_none());
+        assert!(decode_leaf_reply(&reply[..reply.len() - 1]).is_none());
+        for parents in [[0, 8], [8, 8], [20, 8], [8, u64::MAX]] {
+            assert!(decode_leaf_reply(&encode_leaf_reply(&point, &parents).unwrap()).is_none());
+        }
+        let refusal = [VERIFIED_LEAVES_REFUSAL, LeafDecline::CacheStructure as u8];
+        assert_eq!(decode_leaf_refusal(&refusal), Some("cache_structure"));
+        assert!(decode_leaf_reply(&refusal).is_none());
+        assert!(decode_reply(&refusal, LEGACY_REPLY).is_none());
+        assert!(decode_leaf_refusal(&[VERIFIED_LEAVES_REFUSAL, u8::MAX]).is_none());
+        assert!(decode_leaf_refusal(&[refusal[0], refusal[1], 0]).is_none());
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn leaf_journal_rejects_partial_renames_structure_and_evicted_history() {
+        use filtered_watch::{LeafAction, LeafNameChange, LeafPathChange, Notification};
+
+        let mut journal = Journal::new([8; 16]);
+        let start = journal.cursor().unwrap();
+        let root = Path::new(r"C:\");
+        let original = PathBuf::from(r"old\file.txt");
+        let new = PathBuf::from(r"new\file.txt");
+        let rename = |path, parent, action| {
+            Some(Notification::LeafNames(vec![LeafPathChange {
+                path,
+                identity: LeafNameChange {
+                    file: 15,
+                    parent,
+                    action,
+                },
+            }]))
+        };
+        journal.classified_batch(root, rename(original.clone(), 20, LeafAction::RenameOld));
+        let partial = journal.cursor().unwrap();
+        assert_eq!(
+            journal.leaf_changes(&start),
+            Err(LeafDecline::IncompleteRename)
+        );
+        journal.classified_batch(root, rename(new.clone(), 8, LeafAction::RenameNew));
+        let (after, parents) = journal.leaf_changes(&start).unwrap();
+        assert_eq!(parents, [8, 20]);
+        assert_eq!(
+            journal.leaf_changes(&partial),
+            Err(LeafDecline::IncompleteRename)
+        );
+        let (_, paths) = journal.changes(&start).unwrap();
+        assert_eq!(
+            paths
+                .iter()
+                .map(|change| change.path.clone())
+                .collect::<Vec<_>>(),
+            [original, new]
+        );
+        assert!(paths.iter().all(|path| path.subtree));
+
+        journal.classified_batch(
+            root,
+            Some(Notification::Paths(filtered_watch::ChangeBatch {
+                paths: vec![PathBuf::from("directory")],
+                subtree: true,
+            })),
+        );
+        assert_eq!(
+            journal.leaf_changes(&after),
+            Err(LeafDecline::ExternalStructure)
+        );
+        let structural = journal.cursor().unwrap();
+        for _ in 0..MAX_CHANGES {
+            journal.push(PathBuf::from("data.txt"), false);
+        }
+        assert_eq!(
+            journal.leaf_changes(&after),
+            Err(LeafDecline::HistoryEvicted)
+        );
+        assert!(journal.leaf_changes(&structural).unwrap().1.is_empty());
+        journal.classified_batch(root, None);
+        assert_eq!(
+            journal.leaf_changes(&structural),
+            Err(LeafDecline::JournalInvalid)
+        );
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn leaf_journal_excludes_only_the_own_cache_subtree() {
+        use filtered_watch::{LeafAction, LeafNameChange, LeafPathChange, Notification};
+        let cache = super::super::catalogue::cache_dir().unwrap();
+        let root = cache.ancestors().last().unwrap();
+        let inside = cache
+            .join("temporary.txt")
+            .strip_prefix(root)
+            .unwrap()
+            .to_owned();
+        let outside = cache
+            .with_file_name("search-cache-neighbor")
+            .join("temporary.txt")
+            .strip_prefix(root)
+            .unwrap()
+            .to_owned();
+
+        let mut journal = Journal::new([9; 16]);
+        let start = journal.cursor().unwrap();
+        journal.classified_batch(
+            root,
+            Some(Notification::LeafNames(vec![
+                LeafPathChange {
+                    path: inside.clone(),
+                    identity: LeafNameChange {
+                        file: 21,
+                        parent: 8,
+                        action: LeafAction::Added,
+                    },
+                },
+                LeafPathChange {
+                    path: outside.clone(),
+                    identity: LeafNameChange {
+                        file: 22,
+                        parent: 9,
+                        action: LeafAction::Added,
+                    },
+                },
+            ])),
+        );
+        let (cache_unaffected, parents) = journal.leaf_changes(&start).unwrap();
+        assert_eq!(parents, [9]);
+        journal.classified_batch(
+            root,
+            Some(Notification::Paths(filtered_watch::ChangeBatch {
+                paths: vec![inside.clone()],
+                subtree: false,
+            })),
+        );
+        assert_eq!(journal.leaf_changes(&start).unwrap().0, cache_unaffected);
+        journal.classified_batch(
+            root,
+            Some(Notification::Paths(filtered_watch::ChangeBatch {
+                paths: vec![inside],
+                subtree: true,
+            })),
+        );
+        assert_eq!(
+            journal.leaf_changes(&cache_unaffected),
+            Err(LeafDecline::CacheStructure)
+        );
+        assert_eq!(
+            journal.changes(&start).unwrap().1,
+            [WatchChange {
+                path: outside,
+                subtree: true
+            }]
+        );
+        assert!(
+            journal
+                .leaf_changes(&journal.cursor().unwrap())
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn classified_watch_tracks_live_file_parent_ids_and_rejects_directory_renames() {
+        use super::super::local_directory::mft_scope_identity;
+        use std::sync::atomic::AtomicUsize;
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                for path in ["a/old.txt", "b/new.txt"] {
+                    let _ = fs::remove_file(self.0.join(path));
+                }
+                for path in ["a", "b", "c"] {
+                    let _ = fs::remove_dir(self.0.join(path));
+                }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "altove-watch-leaves-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir(&fixture.0).unwrap();
+        let a = fixture.0.join("a");
+        let b = fixture.0.join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("old.txt"), []).unwrap();
+        let mut expected = [
+            mft_scope_identity(&a).unwrap().1,
+            mft_scope_identity(&b).unwrap().1,
+        ];
+        expected.sort_unstable();
+
+        let journal = Arc::new(Mutex::new(Journal::new([10; 16])));
+        let start = journal.lock().unwrap().cursor().unwrap();
+        let sink = journal.clone();
+        let root = fixture.0.clone();
+        let (changed, events) = flume::unbounded();
+        let watch = filtered_watch::Watch::start_classified(&fixture.0, move |change| {
+            sink.lock().unwrap().classified_batch(&root, change);
+            let _ = changed.send(());
+        })
+        .unwrap();
+        assert!(watch.watches_ntfs_directory(mft_scope_identity(&fixture.0).unwrap()));
+        fs::rename(a.join("old.txt"), b.join("new.txt")).unwrap();
+
+        let until = Instant::now() + Duration::from_secs(5);
+        let after = loop {
+            if let Ok((next, parents)) = journal.lock().unwrap().leaf_changes(&start)
+                && parents == expected
+            {
+                break next;
+            }
+            events
+                .recv_deadline(until)
+                .expect("the rename did not report both leaf parent IDs");
+        };
+        assert!(watch.drain());
+        fs::rename(&a, fixture.0.join("c")).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while journal.lock().unwrap().leaf_changes(&after).is_ok() {
+            events
+                .recv_deadline(until)
+                .expect("the directory rename did not invalidate leaf proof");
+        }
     }
 
     #[test]
