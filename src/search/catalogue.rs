@@ -2278,6 +2278,7 @@ fn reconcile_listings_with_pool(
     let mut parallel_pool = pool;
     let mut prefetched = VecDeque::new();
     let mut refreshed_branches: HashSet<&Path> = HashSet::new();
+    let mut inserted_subtrees = HashSet::new();
     for (ordinal, &path) in listings.iter().enumerate() {
         progress.check()?;
         if !refreshed_branches.is_empty()
@@ -2285,6 +2286,13 @@ fn reconcile_listings_with_pool(
                 .ancestors()
                 .skip(1)
                 .any(|parent| refreshed_branches.contains(parent))
+        {
+            continue;
+        }
+        if !inserted_subtrees.is_empty()
+            && path
+                .ancestors()
+                .any(|ancestor| inserted_subtrees.contains(ancestor))
         {
             continue;
         }
@@ -2374,7 +2382,73 @@ fn reconcile_listings_with_pool(
                     )? {
                         delta::SubtreeReplacement::Applied(replacement) => replacement,
                         delta::SubtreeReplacement::Declined => {
-                            return reconcile_fallback("folder-topology");
+                            let inserted =
+                                (|| {
+                                    if !previous.file_identities.as_ref().is_some_and(
+                                        |identities| identities.files.contains_key(path),
+                                    ) || !matches!(directory_reachable(key, path), Ok(true))
+                                    {
+                                        return Ok(None);
+                                    }
+                                    let (current, error, ids) =
+                                        read_listing(path, key.options(), &event_progress, true)?;
+                                    let Some(ids) = ids.filter(|_| error.is_none()) else {
+                                        return Ok(None);
+                                    };
+                                    delta::insert_subtrees(
+                                        previous,
+                                        path,
+                                        &current,
+                                        &ids,
+                                        key,
+                                        &event_progress,
+                                    )
+                                })();
+                            let (patch, fixed_metadata) = match inserted {
+                                Ok(Some(inserted)) => inserted,
+                                Ok(None) | Err(ScanAbort::MemoryLimit(_)) => {
+                                    return reconcile_fallback("folder-topology");
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            if !snapshot.update_folder_delta(path, patch, &mut delta_rows) {
+                                return reconcile_fallback("delta-capacity");
+                            }
+                            let added = &snapshot.folder_deltas[path].added;
+                            for row in added {
+                                if can_descend(&row.entry) && row.entry.path.parent() == Some(path)
+                                {
+                                    #[cfg(feature = "search-perf")]
+                                    if super::search_performance_trace()
+                                        && std::env::var_os("ALTOVE_CHECKPOINT_PROFILE_BRANCHES")
+                                            .is_some()
+                                    {
+                                        eprintln!(
+                                            "altove_perf search_catalogue_inserted_child {}",
+                                            row.entry.path.display(),
+                                        );
+                                    }
+                                    inserted_subtrees.insert(row.entry.path.clone());
+                                }
+                            }
+                            #[cfg(feature = "search-perf")]
+                            if super::search_performance_trace() {
+                                eprintln!(
+                                    "altove_perf search_catalogue_inserted_subtrees {}",
+                                    added.len(),
+                                );
+                            }
+                            for (base, metadata) in fixed_metadata {
+                                snapshot.update_metadata_at(
+                                    base.path().as_ref(),
+                                    base.metadata(),
+                                    metadata,
+                                );
+                            }
+                            if snapshot.metadata.len() > MAX_METADATA_OVERRIDES {
+                                return reconcile_fallback("metadata-capacity");
+                            }
+                            continue;
                         }
                         delta::SubtreeReplacement::NeedsRelist => {
                             // A live descendant check failed. Do not reuse its
@@ -2425,16 +2499,8 @@ fn reconcile_listings_with_pool(
                                 return reconcile_fallback("folder-topology");
                             }
                         };
-                    if snapshot.folder_deltas.get(path) != Some(&updated) {
-                        delta_rows -= snapshot
-                            .folder_deltas
-                            .get(path)
-                            .map_or(0, RowDelta::row_count);
-                        delta_rows += updated.row_count();
-                        if delta_rows > delta::MAX_DELTA_ROWS {
-                            return reconcile_fallback("delta-capacity");
-                        }
-                        Arc::make_mut(&mut snapshot.folder_deltas).insert(path.to_owned(), updated);
+                    if !snapshot.update_folder_delta(path, updated, &mut delta_rows) {
+                        return reconcile_fallback("delta-capacity");
                     }
                     if !snapshot.metadata.is_empty() {
                         for base in expected.iter().filter(|entry| !row_can_descend(*entry)) {
@@ -3063,6 +3129,20 @@ impl Snapshot {
         self.folder_deltas
             .values()
             .chain(self.branch_deltas.values())
+    }
+
+    fn update_folder_delta(&mut self, path: &Path, patch: RowDelta, total: &mut usize) -> bool {
+        let previous = self.folder_deltas.get(path);
+        if previous == Some(&patch) {
+            return true;
+        }
+        let updated = *total - previous.map_or(0, RowDelta::row_count) + patch.row_count();
+        if updated > delta::MAX_DELTA_ROWS {
+            return false;
+        }
+        *total = updated;
+        Arc::make_mut(&mut self.folder_deltas).insert(path.to_owned(), patch);
+        true
     }
 
     fn replace_branch(&mut self, parent: &Path, delta: RowDelta) {
