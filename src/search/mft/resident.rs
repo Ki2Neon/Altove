@@ -3,11 +3,12 @@
 //! Matching touches only name offsets and bytes. Identities and attributes are
 //! read for candidates on the caller's thread, where it can check visibility.
 
-use std::ops::Range;
+use std::{ops::Range, path::PathBuf};
 
 use rayon::{ThreadPool, prelude::*};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
-use super::{layout::LayoutName, matcher::Needle};
+use super::{layout::LayoutName, matcher::Needle, namespace};
 
 const EARLY_ROWS: usize = 256;
 const ROWS_PER_WORD: usize = u64::BITS as usize;
@@ -116,6 +117,12 @@ pub(super) struct Resident {
     ends: Vec<u32>,
     references: Vec<[u64; 2]>,
     attributes: Vec<u32>,
+    directory_index: Option<DirectoryIndex>,
+}
+
+struct DirectoryIndex {
+    volume_root: u64,
+    rows: Vec<u32>,
 }
 
 impl Resident {
@@ -143,6 +150,74 @@ impl Resident {
             + self.references.capacity() * size_of::<[u64; 2]>()
             + self.attributes.capacity() * size_of::<u32>()
             + self.names.capacity()
+            + self
+                .directory_index
+                .as_ref()
+                .map_or(0, |index| index.rows.capacity() * size_of::<u32>())
+    }
+
+    pub(super) fn index_directories(
+        &mut self,
+        volume_root: u64,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) {
+        if volume_root == 0 || stop() {
+            return;
+        }
+        let available = limit.saturating_sub(self.memory()) / size_of::<u32>();
+        let count = self
+            .attributes
+            .iter()
+            .filter(|&&attrs| attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
+            .count();
+        if count == 0 || count > available {
+            return;
+        }
+        let mut rows = Vec::<u32>::new();
+        if rows.try_reserve_exact(count).is_err() || rows.capacity() > available {
+            return;
+        }
+        for (index, &attrs) in self.attributes.iter().enumerate() {
+            if index.is_multiple_of(65_536) && stop() {
+                return;
+            }
+            if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                // Each row owns at least one UTF-16 code unit in a u32 arena.
+                rows.push(index as u32);
+            }
+        }
+        rows.sort_unstable_by_key(|&index| self.references[index as usize][0]);
+        if !stop() {
+            self.directory_index = Some(DirectoryIndex { volume_root, rows });
+        }
+    }
+
+    pub(super) fn directory_path(&self, parent: u64) -> Option<PathBuf> {
+        let index = self.directory_index.as_ref()?;
+        namespace::directory_path(parent, index.volume_root, |id| {
+            let first = index
+                .rows
+                .partition_point(|&row| self.references[row as usize][0] < id);
+            let (&row, remaining) = index.rows.get(first..)?.split_first()?;
+            let row = row as usize;
+            let [found, parent] = self.references[row];
+            if found != id {
+                return None;
+            }
+            let name = self.name(row);
+            for &other in remaining {
+                let other = other as usize;
+                let [file, other_parent] = self.references[other];
+                if file != id {
+                    break;
+                }
+                if other_parent != parent || self.name(other) != name {
+                    return None;
+                }
+            }
+            Some((parent, name))
+        })
     }
 
     fn has_capacity(&self, rows: usize, names: usize) -> bool {
@@ -240,6 +315,34 @@ impl Resident {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_directory_index_reuses_names_and_rejects_conflicting_links() {
+        let mut builder = Builder::new(1_024);
+        let dir = FILE_ATTRIBUTE_DIRECTORY.0;
+        assert!(builder.push_parts(63, 5, dir, &utf16("資料")));
+        assert!(builder.push_parts(83, 63, dir, &utf16("2026")));
+        assert!(builder.push_parts(83, 63, dir, &utf16("2026")));
+        assert!(builder.push_parts(91, 5, dir, &utf16("left")));
+        assert!(builder.push_parts(91, 63, dir, &utf16("right")));
+        assert!(builder.push_parts(129, 63, 0x20, &utf16("file.txt")));
+        let mut resident = builder.finish();
+        let before = resident.memory();
+        let directory_bytes = 5 * size_of::<u32>();
+        resident.index_directories(5, before + directory_bytes - 1, &|| false);
+        assert_eq!(resident.directory_path(83), None);
+        resident.index_directories(5, before + directory_bytes, &|| true);
+        assert_eq!(resident.directory_path(83), None);
+        resident.index_directories(5, before + directory_bytes, &|| false);
+        assert_eq!(resident.memory(), before + directory_bytes);
+        assert_eq!(resident.directory_path(5), Some(PathBuf::new()));
+        assert_eq!(
+            resident.directory_path(83),
+            Some(PathBuf::from(r"資料\2026"))
+        );
+        assert_eq!(resident.directory_path(91), None);
+        assert_eq!(resident.directory_path(129), None);
+    }
 
     fn utf16(name: &str) -> Vec<u8> {
         name.encode_utf16().flat_map(u16::to_le_bytes).collect()

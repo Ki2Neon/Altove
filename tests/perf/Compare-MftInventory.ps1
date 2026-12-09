@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string] $Binary,
     [ValidateRange(10, 600)][int] $TimeoutSeconds = 180,
-    [switch] $CompareResident
+    [switch] $CompareResident,
+    [switch] $CompareNamespace
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,14 +45,17 @@ $cases = @(
     @{ id = 'hardlink'; query = $aliasName; rows = 1 }
     @{ id = 'miss'; query = $missingName; rows = 0 }
 )
+$modes = @('stream')
+if ($CompareResident) { $modes += 'resident' }
+if ($CompareNamespace) { $modes += 'namespace' }
 
 function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial, [string] $Mode) {
     $start = [Diagnostics.ProcessStartInfo]::new($pinned)
     $start.ArgumentList.Add('--audit-mft-names')
     $start.ArgumentList.Add($scope)
     $start.ArgumentList.Add($Case.query)
-    if ($Mode -ceq 'resident') {
-        $start.ArgumentList.Add('--resident')
+    if ($Mode -cin 'resident', 'namespace') {
+        $start.ArgumentList.Add("--$Mode")
         $start.Environment['ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY'] = '1'
     }
     $start.WorkingDirectory = $Trial.FullName
@@ -114,12 +118,16 @@ function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial, [string] $Mode) {
     if ($result.exit_code -ne $expectedExit -or $expectedExit -eq 2) {
         $result.status = 'error'
         $result.reason = "Unexpected or unavailable audit result: $($audit.status) (exit $($result.exit_code))."
+    } elseif ($audit.mode -cne $Mode) {
+        $result.status = 'error'
+        $result.reason = "Expected $Mode audit evidence, received '$($audit.mode)'."
     } elseif ($audit.status -ceq 'parity') {
         if ($audit.eof -ne $true -or $audit.sets_equal -ne $true -or $audit.scope_stable -ne $true -or
+            $audit.watch_stable -isnot [bool] -or !$audit.watch_stable -or
             $audit.journal_stability -cne 'stable' -or $audit.unresolved -ne 0 -or $audit.layout_rows -le 0 -or
             $audit.mft_digest -cnotmatch '^[0-9a-f]{16}$' -or $audit.mft_digest -cne $audit.ordinary_digest) {
             $result.status = 'error'
-            $result.reason = 'The reported parity lacks complete, stable enumeration and equal path sets.'
+            $result.reason = 'The reported parity lacks complete enumeration, a stable watch and journal, or equal path sets.'
         } elseif ($audit.mft_rows -ne $Case.rows -or $audit.ordinary_rows -ne $Case.rows) {
             $result.status = 'mismatch'
             $result.reason = 'The matching path count differs from the fixture.'
@@ -127,14 +135,21 @@ function Invoke-Audit($Case, [IO.DirectoryInfo] $Trial, [string] $Mode) {
             ($audit.resident.bytes -le 0 -or $audit.resident.build_ms -le 0 -or $audit.resident.query_ms -le 0)) {
             $result.status = 'error'
             $result.reason = 'The resident audit did not report an inventory build and a candidate query.'
+        } elseif ($Mode -ceq 'namespace') {
+            $graph = $audit.namespace
+            if ($graph.bytes -le 0 -or $graph.directories -le 0 -or $graph.build_ms -le 0 -or
+                ![double]::IsFinite($graph.build_ms) -or $null -eq $graph.resolve_ms -or
+                $graph.resolve_ms -lt 0 -or ![double]::IsFinite($graph.resolve_ms)) {
+                $result.status = 'error'
+                $result.reason = 'The namespace audit did not report a namespace build and candidate resolution.'
+            }
         }
     }
     $result
 }
 
 $trials = @(foreach ($case in $cases) {
-    $stream = $null
-    $modes = if ($CompareResident) { 'stream', 'resident' } else { 'stream' }
+    $firstParity = $null
     foreach ($mode in $modes) {
         $trial = $run.CreateSubdirectory("$($case.id)-$mode")
         $result = try { Invoke-Audit $case $trial $mode }
@@ -142,11 +157,12 @@ $trials = @(foreach ($case in $cases) {
             [ordered]@{ id = $case.id; mode = $mode; query = $case.query; expected_rows = $case.rows
                 status = 'error'; reason = $_.Exception.Message; artifacts = $trial.FullName }
         }
-        if ($mode -ceq 'stream') { $stream = $result }
-        elseif ($stream.status -ceq 'parity' -and $result.status -ceq 'parity' -and
-            $stream.audit.mft_digest -cne $result.audit.mft_digest) {
-            $result.status = 'mismatch'
-            $result.reason = 'Streamed and resident path sets differ.'
+        if ($result.status -ceq 'parity') {
+            if ($null -eq $firstParity) { $firstParity = $result }
+            elseif ($firstParity.audit.mft_digest -cne $result.audit.mft_digest) {
+                $result.status = 'mismatch'
+                $result.reason = "$($firstParity.mode) and $mode path sets differ."
+            }
         }
         $result
     }
@@ -159,6 +175,7 @@ $report = Join-Path $run.FullName 'report.json'
 [ordered]@{
     status = $status; scope = $scope; started_from_elevated_shell = $true; timeout_seconds = $TimeoutSeconds
     compared_resident = $CompareResident.IsPresent
+    compared_namespace = $CompareNamespace.IsPresent
     binary = $original; pinned_binary = $pinned
     fixture = [ordered]@{ source_path = $source; alias_path = $aliasPath; missing_name = $missingName }
     trials = $trials

@@ -20,7 +20,10 @@ use crate::search::{
     local_directory, tree_folder, visible_tree_entry, walk_tree,
 };
 
-use super::{AuditInventory, AuditName, audit_names, broker, is_elevated, matcher::Needle};
+use super::{
+    AuditInventory, AuditMode, AuditName, audit_names, broker, fence::Fence, is_elevated,
+    matcher::Needle,
+};
 
 const FLAG: &str = "--audit-mft-names";
 
@@ -38,7 +41,15 @@ pub(in crate::search) fn run_worker(
             "absolute_root_and_one_term_required",
         ),
         Some(_) if !is_elevated() => rejection(2, "not_elevated", "administrator_required"),
-        Some((root, term, resident)) => audit(&root, &term, resident),
+        Some((root, term, mode)) => {
+            let (code, mut result) = audit(&root, &term, mode);
+            result["mode"] = json!(match mode {
+                AuditMode::Stream => "stream",
+                AuditMode::Resident => "resident",
+                AuditMode::Namespace => "namespace",
+            });
+            (code, result)
+        }
     };
     let written = {
         let mut output = io::stdout().lock();
@@ -52,32 +63,36 @@ pub(in crate::search) fn run_worker(
     true
 }
 
-fn parse_args(arguments: &mut impl Iterator<Item = OsString>) -> Option<(PathBuf, String, bool)> {
+fn parse_args(
+    arguments: &mut impl Iterator<Item = OsString>,
+) -> Option<(PathBuf, String, AuditMode)> {
     let root = PathBuf::from(arguments.next()?);
     let term = arguments.next()?.into_string().ok()?;
-    let resident = match arguments.next() {
-        None => false,
-        Some(flag) if flag == "--resident" => true,
+    let mode = match arguments.next() {
+        None => AuditMode::Stream,
+        Some(flag) if flag == "--resident" => AuditMode::Resident,
+        Some(flag) if flag == "--namespace" => AuditMode::Namespace,
         Some(_) => return None,
     };
     if !root.is_absolute() || arguments.next().is_some() {
         return None;
     }
     let term = term.trim();
-    (term.split_whitespace().count() == 1).then(|| (root, term.to_owned(), resident))
+    (term.split_whitespace().count() == 1).then(|| (root, term.to_owned(), mode))
 }
 
 fn rejection(code: i32, status: &str, reason: &str) -> (i32, Value) {
     (code, json!({ "status": status, "reason": reason }))
 }
 
-fn audit(root: &Path, term: &str, resident: bool) -> (i32, Value) {
+fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
     let Ok(token) = broker::audit_token() else {
         return rejection(1, "inconclusive", "normal_token_unavailable");
     };
     if !catalogue::fixed_drive(root) {
         return rejection(2, "invalid_arguments", "local_fixed_drive_required");
     }
+    let before = journal::position(root);
     let Ok(Some(scope_before)) =
         broker::with_audit_token(&token, || local_directory::mft_scope_identity(root))
     else {
@@ -86,12 +101,17 @@ fn audit(root: &Path, term: &str, resident: bool) -> (i32, Value) {
     if local_directory::mft_scope_identity(root) != Some(scope_before) {
         return rejection(1, "inconclusive", "scope_identity_differs_between_tokens");
     }
+    let Ok(Some(fence)) = broker::with_audit_token(&token, || Fence::start(root)) else {
+        return rejection(1, "inconclusive", "namespace_watch_unavailable");
+    };
+    if fence.scope_identity() != scope_before {
+        return rejection(1, "inconclusive", "watched_scope_identity_changed");
+    }
 
     let options = ListingOptions::default();
     let Ok(plan) = MatchPlan::new(term, Options::default(), Target::Name) else {
         return rejection(2, "invalid_arguments", "invalid_name_term");
     };
-    let before = journal::position(root);
     let started = Instant::now();
     let needle = Needle::new(term, true);
     let mut mft = Measurements::default();
@@ -102,7 +122,7 @@ fn audit(root: &Path, term: &str, resident: bool) -> (i32, Value) {
     let inventory: Result<AuditInventory, _> = audit_names(
         root,
         &needle,
-        resident.then(|| crate::search::index_memory_limits().candidate_build),
+        mode,
         || false,
         |name| {
             match broker::with_audit_token(&token, || {
@@ -194,6 +214,9 @@ fn audit(root: &Path, term: &str, resident: bool) -> (i32, Value) {
         journal::NameStability::Changed => "changed",
         journal::NameStability::Unavailable => "unavailable",
     };
+    // Drain after both enumerations and the endpoint checks. A journal can
+    // coalesce repeated changes while a handle remains open.
+    let watch_stable = fence.stable();
     let sets_equal = mft.paths == ordinary.paths;
     let unresolved = inventory.unresolved + verification_unresolved + ordinary_unresolved;
     let ordinary_warning = ordinary_coverage.warning.is_some();
@@ -202,6 +225,7 @@ fn audit(root: &Path, term: &str, resident: bool) -> (i32, Value) {
         scope_stable,
         unresolved != 0 || ordinary_warning,
         stability,
+        watch_stable,
         sets_equal,
     );
     (
@@ -212,6 +236,7 @@ fn audit(root: &Path, term: &str, resident: bool) -> (i32, Value) {
             "eof": inventory.complete,
             "layout_rows": inventory.visited,
             "resident": inventory.resident,
+            "namespace": inventory.namespace,
             "raw_matches": inventory.matched,
             "unresolved": unresolved,
             "layout_unresolved": inventory.unresolved,
@@ -233,6 +258,7 @@ fn audit(root: &Path, term: &str, resident: bool) -> (i32, Value) {
             "ordinary_warning": ordinary_warning,
             "scope_stable": scope_stable,
             "journal_stability": journal_stability,
+            "watch_stable": watch_stable,
         }),
     )
 }
@@ -242,6 +268,7 @@ fn compare(
     scope_stable: bool,
     unresolved: bool,
     stability: journal::NameStability,
+    watch_stable: bool,
     sets_equal: bool,
 ) -> (i32, &'static str, Option<&'static str>) {
     let reason = if !inventory.complete {
@@ -254,6 +281,8 @@ fn compare(
         "unresolved_entries"
     } else if stability != journal::NameStability::Stable {
         "journal_window_not_stable"
+    } else if !watch_stable {
+        "namespace_watch_not_stable"
     } else if sets_equal {
         return (0, "parity", None);
     } else {
@@ -384,30 +413,34 @@ mod tests {
         let mut inventory = AuditInventory::default();
         let stable = journal::NameStability::Stable;
         let compare_equal =
-            |inventory: &AuditInventory| compare(inventory, true, false, stable, true);
+            |inventory: &AuditInventory| compare(inventory, true, false, stable, true, true);
         assert_eq!(compare_equal(&inventory).2, Some("layout_incomplete"));
         inventory.complete = true;
         assert_eq!(compare_equal(&inventory).2, Some("layout_empty"));
         inventory.visited = 1;
         assert_eq!(compare_equal(&inventory), (0, "parity", None));
         assert_eq!(
-            compare(&inventory, true, false, stable, false),
+            compare(&inventory, true, false, stable, true, false),
             (1, "mismatch", Some("different_path_sets"))
         );
         assert_eq!(
-            compare(&inventory, false, false, stable, true).2,
+            compare(&inventory, false, false, stable, true, true).2,
             Some("scope_identity_changed")
         );
         assert_eq!(
-            compare(&inventory, true, true, stable, true).2,
+            compare(&inventory, true, true, stable, true, true).2,
             Some("unresolved_entries")
+        );
+        assert_eq!(
+            compare(&inventory, true, false, stable, false, true).2,
+            Some("namespace_watch_not_stable")
         );
         for stability in [
             journal::NameStability::Changed,
             journal::NameStability::Unavailable,
         ] {
             assert_eq!(
-                compare(&inventory, true, false, stability, true).2,
+                compare(&inventory, true, false, stability, true, true).2,
                 Some("journal_window_not_stable")
             );
         }
@@ -418,11 +451,15 @@ mod tests {
         let parse = |args: &[&str]| parse_args(&mut args.iter().copied().map(OsString::from));
         assert_eq!(
             parse(&[r"C:\", "　報告  "]),
-            Some((PathBuf::from(r"C:\"), "報告".into(), false))
+            Some((PathBuf::from(r"C:\"), "報告".into(), AuditMode::Stream))
         );
         assert_eq!(
             parse(&[r"C:\", "報告", "--resident"]),
-            Some((PathBuf::from(r"C:\"), "報告".into(), true))
+            Some((PathBuf::from(r"C:\"), "報告".into(), AuditMode::Resident))
+        );
+        assert_eq!(
+            parse(&[r"C:\", "報告", "--namespace"]),
+            Some((PathBuf::from(r"C:\"), "報告".into(), AuditMode::Namespace))
         );
         for args in [
             &["relative", "name"][..],
@@ -430,6 +467,7 @@ mod tests {
             &[r"C:\", ""],
             &[r"C:\", "name", "extra"],
             &[r"C:\", "name", "--resident", "extra"],
+            &[r"C:\", "name", "--namespace", "--resident"],
         ] {
             assert!(parse(args).is_none());
         }

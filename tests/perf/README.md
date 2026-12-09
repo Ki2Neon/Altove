@@ -157,9 +157,15 @@ cargo build --locked --release --features search-perf --target-dir target/search
 & ./tests/perf/Compare-MftInventory.ps1 -Binary ./target/search-perf-build/release/altove.exe
 ```
 
-GUI を起動せず、乱数名のハードリンク1件と該当なしを、MFT の全件列挙と標準権限のフォルダー列挙で照合する。試行ごとの上限は既定で180秒。`target/mft-inventory` 配下の `report.json` に、実行ファイルの SHA-256、各方式の時間、件数、パス集合のダイジェストと判定が残る。USN ジャーナルや検索範囲の安定性を確認できない試行は判定保留になる。
+GUI を起動せず、乱数名のハードリンク1件と該当なしを、MFT の全件列挙と標準権限のフォルダー列挙で照合する。試行ごとの上限は既定で180秒。`target/mft-inventory` 配下の `report.json` に、実行ファイルの SHA-256、各方式の時間、件数、パス集合のダイジェストと判定が残る。一致の判定には、列挙完了、USN ジャーナルと監視の継続、検索範囲の安定性が必要になる。確認できない試行は判定保留になる。
 
-`-CompareResident` を付けると、同じ条件で UTF-16 名と ID を連続配置した MFT 索引からも候補を検索する。両方式のパス集合を照合し、索引構築時間、索引サイズ、候補の照合時間を分けて記録する。常駐索引の試行では検索メモリの設定上限を解除する。候補の可視性とファイル ID は通常トークンで実際の親一覧から確認する。
+`-CompareResident` を付けると、同じ条件で UTF-16 名と ID を連続配置した MFT 索引からも候補を検索する。両方式のパス集合を照合し、索引構築時間、索引サイズ、候補の照合時間を分けて記録する。候補の可視性とファイル ID は通常トークンで実際の親一覧から確認する。
+
+`-CompareNamespace` を付けると、MFT の親ディレクトリ ID から候補のパスを復元する方式も照合する。索引構築時間、索引サイズ、ディレクトリ数、パスの復元から候補確認までの時間を記録する。両方のスイッチを指定すると、同じ乱数名を使って直接列挙、常駐索引、親 ID によるパス復元の3方式で結果のダイジェストを照合する。常駐索引と親 ID によるパス復元の試行では検索メモリの設定上限を解除する。
+
+```powershell
+& ./tests/perf/Compare-MftInventory.ps1 -Binary ./target/search-perf-build/release/altove.exe -CompareResident -CompareNamespace
+```
 
 管理者権限のない環境でも、乱数名320万件を使ってメモリ内の初回一致、全候補の照合、不一致と、索引構築・使用量を測定できる。
 

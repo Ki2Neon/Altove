@@ -13,10 +13,14 @@ use crate::browser::ListingOptions;
 pub(super) mod audit;
 #[cfg(windows)]
 mod broker;
+#[cfg(all(windows, feature = "search-perf"))]
+mod fence;
 #[cfg(windows)]
 mod layout;
 #[cfg(windows)]
 mod matcher;
+#[cfg(windows)]
+mod namespace;
 #[cfg(windows)]
 mod resident;
 #[cfg(windows)]
@@ -82,6 +86,14 @@ pub(super) use native::is_elevated;
 
 #[cfg(all(windows, feature = "search-perf"))]
 use native::{AuditInventory, AuditName, audit_names};
+
+#[cfg(all(windows, feature = "search-perf"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuditMode {
+    Stream,
+    Resident,
+    Namespace,
+}
 
 #[cfg(windows)]
 pub(super) fn candidates(
@@ -221,6 +233,7 @@ mod native {
         pub(in crate::search) matched: u64,
         pub(in crate::search) unresolved: u64,
         pub(in crate::search) resident: Option<ResidentTiming>,
+        pub(in crate::search) namespace: Option<NamespaceTiming>,
     }
 
     #[cfg(feature = "search-perf")]
@@ -231,17 +244,27 @@ mod native {
         query_ms: f64,
     }
 
+    #[cfg(feature = "search-perf")]
+    #[derive(serde::Serialize)]
+    pub(in crate::search) struct NamespaceTiming {
+        directories: usize,
+        bytes: usize,
+        build_ms: f64,
+        resolve_ms: f64,
+    }
+
     /// Inventory all matching long names with the process's existing token.
     /// A completed walk is evidence for comparison with a separate live scan.
     #[cfg(feature = "search-perf")]
     pub(super) fn audit_names(
         root: &Path,
         needle: &Needle,
-        resident_limit: Option<usize>,
+        mode: super::AuditMode,
         stop: impl Fn() -> bool,
         mut visit: impl FnMut(AuditName) -> bool,
     ) -> Result<AuditInventory, String> {
-        use crate::search::local_directory::mft_scope_identity;
+        use super::{AuditMode, namespace};
+        use crate::search::{index_memory_limits, local_directory::mft_scope_identity};
 
         if !is_elevated() {
             return Err("MFT audit requires an already elevated process".into());
@@ -258,45 +281,50 @@ mod native {
         let volume_handle = HANDLE(volume.handle.as_raw_handle());
         let mut parent_buffer = vec![0_u16; 512];
         let mut name_buffer = Vec::new();
-        let mut resolve = |file_ref, parent_ref, attributes, name: &[u8]| {
-            if stop() {
-                return false;
-            }
-            inventory.matched += 1;
-            if parent_ref == 0 {
-                inventory.unresolved += 1;
-                return true;
-            }
-            let Some(parent) = relative_parent(
-                volume_handle,
-                parent_ref,
-                &mut parent_buffer,
-                FILE_READ_ATTRIBUTES.0,
-            ) else {
-                inventory.unresolved += 1;
-                return true;
+        let mut resolve =
+            |file_ref, parent_ref, attributes, name: &[u8], parent: Option<PathBuf>| {
+                if stop() {
+                    return false;
+                }
+                inventory.matched += 1;
+                let Some(parent) = parent else {
+                    inventory.unresolved += 1;
+                    return true;
+                };
+                let Ok(relative_parent) = parent.strip_prefix(&scope) else {
+                    return true;
+                };
+                let units = || wide_units(name);
+                if file_ref == 0 || !ordinary_name(units()) {
+                    inventory.unresolved += 1;
+                    return true;
+                }
+                name_buffer.clear();
+                name_buffer.extend(units());
+                !stop()
+                    && visit(AuditName {
+                        relative: relative_parent.join(OsString::from_wide(&name_buffer)),
+                        file_ref,
+                        parent_ref,
+                        attributes,
+                    })
             };
-            let Ok(relative_parent) = parent.strip_prefix(&scope) else {
-                return true;
+        let mut resolve_live = |file, parent, attrs, name: &[u8]| {
+            let path = if parent == 0 {
+                None
+            } else {
+                relative_parent(
+                    volume_handle,
+                    parent,
+                    &mut parent_buffer,
+                    FILE_READ_ATTRIBUTES.0,
+                )
             };
-            let units = || wide_units(name);
-            if file_ref == 0 || !ordinary_name(units()) {
-                inventory.unresolved += 1;
-                return true;
-            }
-            name_buffer.clear();
-            name_buffer.extend(units());
-            !stop()
-                && visit(AuditName {
-                    relative: relative_parent.join(OsString::from_wide(&name_buffer)),
-                    file_ref,
-                    parent_ref,
-                    attributes,
-                })
+            resolve(file, parent, attrs, name, path)
         };
-        if let Some(limit) = resident_limit {
+        if mode == AuditMode::Resident {
             let build_started = Instant::now();
-            let mut builder = Builder::new(limit);
+            let mut builder = Builder::new(index_memory_limits().candidate_build);
             let mut exhausted = false;
             let outcome = layout::scan(&volume.handle, &stop, |record| {
                 let accepted = builder.push(record);
@@ -317,18 +345,61 @@ mod native {
             inventory.visited = resident.len() as u64;
             let build_ms = build_started.elapsed().as_secs_f64() * 1_000.0;
             let query_started = Instant::now();
-            inventory.complete = resident.visit(needle, &stop, &mut resolve);
+            inventory.complete = resident.visit(needle, &stop, &mut resolve_live);
             let query_ms = query_started.elapsed().as_secs_f64() * 1_000.0;
             inventory.resident = Some(ResidentTiming {
                 bytes: resident.memory(),
                 build_ms,
                 query_ms,
             });
+        } else if mode == AuditMode::Namespace {
+            let volume_root = volume_root_ref(drive).ok_or("the volume root ID is unavailable")?;
+            let build_started = Instant::now();
+            let memory = index_memory_limits().candidate_build;
+            let match_limit = memory / 4;
+            let mut graph = namespace::Builder::new(memory - match_limit);
+            let mut matches = Builder::new(match_limit);
+            let mut exhausted = false;
+            let outcome = layout::scan(&volume.handle, &stop, |record| {
+                inventory.visited += 1;
+                let accepted = graph.push(&record)
+                    && (!needle.matches(record.name_bytes()) || matches.push(record));
+                exhausted |= !accepted;
+                accepted
+            })
+            .map_err(|error| error.to_string())?;
+            if exhausted {
+                return Err(
+                    "the MFT directory graph could not retain all required links or matches".into(),
+                );
+            }
+            if outcome != layout::ScanOutcome::Complete || stop() {
+                return Ok(inventory);
+            }
+            let graph = graph.finish();
+            let matches = matches.finish();
+            let build_ms = build_started.elapsed().as_secs_f64() * 1_000.0;
+            let resolve_started = Instant::now();
+            inventory.complete = matches.visit(needle, &stop, &mut |file, parent, attrs, name| {
+                resolve(
+                    file,
+                    parent,
+                    attrs,
+                    name,
+                    graph.directory_path(parent, volume_root),
+                )
+            });
+            inventory.namespace = Some(NamespaceTiming {
+                directories: graph.len(),
+                bytes: graph.memory().saturating_add(matches.memory()),
+                build_ms,
+                resolve_ms: resolve_started.elapsed().as_secs_f64() * 1_000.0,
+            });
         } else {
             let outcome = layout::scan(&volume.handle, &stop, |record| {
                 inventory.visited += 1;
                 !needle.matches(record.name_bytes())
-                    || resolve(
+                    || resolve_live(
                         record.file_ref,
                         record.parent_ref,
                         record.attributes,
@@ -342,6 +413,11 @@ mod native {
             return Err("MFT audit scope changed during enumeration".into());
         }
         Ok(inventory)
+    }
+
+    fn volume_root_ref(drive: u8) -> Option<u64> {
+        let path = PathBuf::from(format!("{}:\\", char::from(drive.to_ascii_uppercase())));
+        crate::search::local_directory::mft_scope_identity(&path).map(|(_, file)| file)
     }
 
     pub(in crate::search) fn candidates(
@@ -371,40 +447,43 @@ mod native {
         let declined = Cell::new(false);
         #[cfg(feature = "search-perf")]
         let unresolved = Cell::new(0_u64);
-        let mut resolve = |parent_ref, bytes: &[u8], file_ref: Option<u64>| {
-            let units = || wide_units(bytes);
-            if parent_ref == 0 || file_ref == Some(0) || !ordinary_name(units()) {
-                #[cfg(feature = "search-perf")]
-                unresolved.set(unresolved.get() + 1);
-                return true;
-            }
-            if lookups.get() >= MAX_PARENT_LOOKUPS || stop() {
-                return false;
-            }
-            lookups.set(lookups.get() + 1);
-            let Some(parent) = relative_parent(
-                volume_handle,
-                parent_ref,
-                &mut parent_name,
-                FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
-            ) else {
-                #[cfg(feature = "search-perf")]
-                unresolved.set(unresolved.get() + 1);
-                return true;
+        let mut resolve =
+            |parent_ref, bytes: &[u8], file_ref: Option<u64>, cached_parent: Option<PathBuf>| {
+                let units = || wide_units(bytes);
+                if parent_ref == 0 || file_ref == Some(0) || !ordinary_name(units()) {
+                    #[cfg(feature = "search-perf")]
+                    unresolved.set(unresolved.get() + 1);
+                    return true;
+                }
+                if lookups.get() >= MAX_PARENT_LOOKUPS || stop() {
+                    return false;
+                }
+                lookups.set(lookups.get() + 1);
+                let Some(parent) = cached_parent.or_else(|| {
+                    relative_parent(
+                        volume_handle,
+                        parent_ref,
+                        &mut parent_name,
+                        FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
+                    )
+                }) else {
+                    #[cfg(feature = "search-perf")]
+                    unresolved.set(unresolved.get() + 1);
+                    return true;
+                };
+                let Ok(parent) = parent.strip_prefix(&relative_scope) else {
+                    return true;
+                };
+                name.clear();
+                name.extend(units());
+                let relative = parent.join(OsString::from_wide(&name));
+                if stop() {
+                    return false;
+                }
+                let more = visit(relative, file_ref.map(|file| (parent_ref, file)));
+                declined.set(!more);
+                more
             };
-            let Ok(parent) = parent.strip_prefix(&relative_scope) else {
-                return true;
-            };
-            name.clear();
-            name.extend(units());
-            let relative = parent.join(OsString::from_wide(&name));
-            if stop() {
-                return false;
-            }
-            let more = visit(relative, file_ref.map(|file| (parent_ref, file)));
-            declined.set(!more);
-            more
-        };
 
         if let Some(resident) = resident {
             let started = Instant::now();
@@ -417,7 +496,8 @@ mod native {
                 &needle,
                 &stop_resident,
                 &mut |file, parent, attributes, name| {
-                    !options.is_visible_attributes(attributes) || resolve(parent, name, Some(file))
+                    !options.is_visible_attributes(attributes)
+                        || resolve(parent, name, Some(file), resident.directory_path(parent))
                 },
             );
             #[cfg(feature = "search-perf")]
@@ -450,7 +530,12 @@ mod native {
             }
             !options.is_visible_attributes(name.attributes)
                 || !needle.matches(name.name_bytes())
-                || resolve(name.parent_ref, name.name_bytes(), Some(name.file_ref))
+                || resolve(
+                    name.parent_ref,
+                    name.name_bytes(),
+                    Some(name.file_ref),
+                    None,
+                )
         });
         #[cfg(feature = "search-perf")]
         if let Some(started) = started {
@@ -490,7 +575,7 @@ mod native {
         }
         if layout.is_err() && !stop() {
             usn_candidates(volume_handle, &stop, |parent, bytes| {
-                !needle.matches(bytes) || resolve(parent, bytes, None)
+                !needle.matches(bytes) || resolve(parent, bytes, None, None)
             });
         }
         if let Some(ticket) = ticket {
@@ -520,7 +605,13 @@ mod native {
         if outcome != layout::ScanOutcome::Complete || stop() {
             return None;
         }
-        let resident = builder.finish();
+        let mut resident = builder.finish();
+        if let Some(volume_root) = volume_root_ref(drive) {
+            resident.index_directories(volume_root, limit, stop);
+        }
+        if stop() {
+            return None;
+        }
         #[cfg(feature = "search-perf")]
         if let Some(started) = started {
             let elapsed = started.elapsed().as_secs_f64() * 1_000.0;

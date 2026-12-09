@@ -62,6 +62,8 @@ struct Signals {
 pub(super) struct Watch {
     signals: Arc<Signals>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(feature = "search-perf")]
+    directory_identity: (u64, [u8; 16]),
 }
 
 impl Watch {
@@ -84,7 +86,8 @@ impl Watch {
         )?;
         // The watches use different file objects so their filters and buffers
         // are independent. A rename during setup must not split the streams.
-        if identity(&metadata.file)? != identity(&structure.file)? {
+        let directory_identity = identity(&structure.file)?;
+        if identity(&metadata.file)? != directory_identity {
             return None;
         }
         let signals = Arc::new(Signals {
@@ -115,6 +118,8 @@ impl Watch {
         let watch = Self {
             signals,
             thread: Some(thread),
+            #[cfg(feature = "search-perf")]
+            directory_identity,
         };
         ready
             .recv_timeout(Duration::from_millis(u64::from(DRAIN_TIMEOUT_MS)))
@@ -124,6 +129,14 @@ impl Watch {
             .online
             .load(Ordering::Acquire)
             .then_some(watch)
+    }
+
+    #[cfg(feature = "search-perf")]
+    pub(super) fn watches_ntfs_directory(&self, (volume, file): (u64, u64)) -> bool {
+        let (watched_volume, identifier) = self.directory_identity;
+        watched_volume == volume
+            && identifier[..8] == file.to_le_bytes()
+            && identifier[8..] == [0; 8]
     }
 
     pub(super) fn drain(&self) -> bool {
