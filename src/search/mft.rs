@@ -14,6 +14,8 @@ pub(super) mod audit;
 #[cfg(windows)]
 mod broker;
 #[cfg(all(windows, feature = "search-perf"))]
+mod exact;
+#[cfg(all(windows, feature = "search-perf"))]
 mod fence;
 #[cfg(windows)]
 mod layout;
@@ -93,6 +95,40 @@ enum AuditMode {
     Stream,
     Resident,
     Namespace,
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) fn experimental_exact(
+    root: &Path,
+    options: ListingOptions,
+    term: &str,
+    ignore_case: bool,
+    stop: &dyn Fn() -> bool,
+) -> Option<Option<crate::browser::Entry>> {
+    use super::{local_directory::mft_scope_binding, preview_index::verify_mft_identified};
+
+    let read_entry = |relative: Option<PathBuf>, root_identity| {
+        if stop() || mft_scope_binding(root)? != root_identity {
+            return None;
+        }
+        let entry = match relative {
+            Some(path) => verify_mft_identified(root, &path, options, &stop, None).map(Some),
+            None => Some(None),
+        }?;
+        (!stop() && mft_scope_binding(root) == Some(root_identity)).then_some(entry)
+    };
+    if native::is_elevated() {
+        // The diagnostic executable can already be elevated. Use its linked
+        // ordinary token for access checks just like the broker would.
+        let token = broker::audit_token().ok()?;
+        let root_identity = broker::with_audit_token(&token, || mft_scope_binding(root)).ok()??;
+        let relative = exact::complete(root, options, term, ignore_case, stop, &token)?;
+        broker::with_audit_token(&token, || read_entry(relative, root_identity)).ok()?
+    } else {
+        let root_identity = mft_scope_binding(root)?;
+        let relative = broker::exact_candidate(root, options, term, ignore_case, stop)?;
+        read_entry(relative, root_identity)
+    }
 }
 
 #[cfg(windows)]
@@ -258,13 +294,14 @@ mod native {
     #[cfg(feature = "search-perf")]
     pub(super) fn audit_names(
         root: &Path,
+        scope_binding: &crate::search::local_directory::MftScope,
         needle: &Needle,
         mode: super::AuditMode,
         stop: impl Fn() -> bool,
         mut visit: impl FnMut(AuditName) -> bool,
     ) -> Result<AuditInventory, String> {
         use super::{AuditMode, namespace};
-        use crate::search::{index_memory_limits, local_directory::mft_scope_identity};
+        use crate::search::{index_memory_limits, local_directory::mft_scope_binding};
 
         if !is_elevated() {
             return Err("MFT audit requires an already elevated process".into());
@@ -275,9 +312,11 @@ mod native {
         }
         let (drive, scope) =
             split_scope(root).ok_or("MFT audit requires an absolute drive path")?;
-        let (scope_volume, scope_id) = mft_scope_identity(root)
-            .ok_or("MFT audit scope must be an exact listable directory")?;
-        let volume = open_ntfs_volume(root, drive).ok_or("could not open a fixed NTFS volume")?;
+        if mft_scope_binding(root).as_ref() != Some(scope_binding) {
+            return Err("MFT audit scope or its volume differs between access tokens".into());
+        }
+        let volume = open_ntfs_volume_at(root, drive, Some(&scope_binding.volume_device))
+            .ok_or("could not open the bound fixed NTFS volume")?;
         let volume_handle = HANDLE(volume.handle.as_raw_handle());
         let mut parent_buffer = vec![0_u16; 512];
         let mut name_buffer = Vec::new();
@@ -409,7 +448,7 @@ mod native {
             .map_err(|error| error.to_string())?;
             inventory.complete = outcome == layout::ScanOutcome::Complete;
         }
-        if inventory.complete && mft_scope_identity(root) != Some((scope_volume, scope_id)) {
+        if inventory.complete && mft_scope_binding(root).as_ref() != Some(scope_binding) {
             return Err("MFT audit scope changed during enumeration".into());
         }
         Ok(inventory)
@@ -691,6 +730,10 @@ mod native {
     }
 
     fn open_ntfs_volume(root: &Path, drive: u8) -> Option<Volume> {
+        open_ntfs_volume_at(root, drive, None)
+    }
+
+    fn open_ntfs_volume_at(root: &Path, drive: u8, device: Option<&[u16]>) -> Option<Volume> {
         if !super::super::catalogue::fixed_drive(root) {
             return None;
         }
@@ -722,6 +765,7 @@ mod native {
             b':' as u16,
             0,
         ];
+        let path = device.unwrap_or(&path);
         // This volume handle requests read access only. Access denial leaves
         // the regular search worker responsible for the entire result.
         let volume = unsafe {

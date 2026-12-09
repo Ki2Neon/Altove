@@ -47,6 +47,8 @@ pub(super) fn read_mft_candidate_identified(path: &Path) -> io::Result<LocalDire
         .map(|directory| LocalDirectory(Directory::Native(directory)))
 }
 
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) use windows_directory::{MftScope, mft_scope_binding};
 #[cfg(windows)]
 pub(super) use windows_directory::{file_id, find_mft_candidate, link_parents, mft_scope_identity};
 
@@ -699,6 +701,51 @@ mod windows_directory {
         file_identity(&file)
     }
 
+    #[cfg(feature = "search-perf")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::search) struct MftScope {
+        pub(in crate::search) identity: (u64, u64),
+        pub(in crate::search) volume_device: [u16; 49],
+    }
+
+    #[cfg(feature = "search-perf")]
+    pub(in crate::search) fn mft_scope_binding(path: &Path) -> Option<MftScope> {
+        use windows::Win32::Storage::FileSystem::VOLUME_NAME_GUID;
+
+        let (_, flags) = enumeration_options();
+        let file = open_listable(path, flags, true).ok()?;
+        let identity = file_identity(&file)?;
+        let handle = HANDLE(file.as_raw_handle());
+        let mut name = vec![0; 512];
+        let volume_device = loop {
+            let length =
+                unsafe { GetFinalPathNameByHandleW(handle, &mut name, VOLUME_NAME_GUID) } as usize;
+            if length == 0 || length >= PATH_BUFFER_UNITS {
+                return None;
+            }
+            if length < name.len() {
+                // Open the volume device itself by omitting the trailing slash.
+                let mut device: [u16; 49] = name.get(..length)?.get(..49)?.try_into().ok()?;
+                if !device[..11]
+                    .iter()
+                    .copied()
+                    .eq(r"\\?\Volume{".encode_utf16())
+                    || device[47] != u16::from(b'}')
+                    || device[48] != BACKSLASH
+                {
+                    return None;
+                }
+                device[48] = 0;
+                break device;
+            }
+            name.resize(length + 1, 0);
+        };
+        Some(MftScope {
+            identity,
+            volume_device,
+        })
+    }
+
     fn open_listable(path: &Path, flags: u32, exact: bool) -> io::Result<File> {
         let file = OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
@@ -1051,6 +1098,15 @@ mod windows_directory {
             let right = fixture.0.join("right");
             fs::create_dir(&left).unwrap();
             fs::create_dir(&right).unwrap();
+            #[cfg(feature = "search-perf")]
+            {
+                let left_scope = mft_scope_binding(&left).unwrap();
+                let right_scope = mft_scope_binding(&right).unwrap();
+                assert_eq!(Some(left_scope.identity), mft_scope_identity(&left));
+                assert_eq!(left_scope.volume_device, right_scope.volume_device);
+                assert_ne!(left_scope.identity.1, right_scope.identity.1);
+                assert_eq!(left_scope.volume_device[48], 0);
+            }
             let representative = left.join("source.txt");
             fs::write(&representative, b"linked").unwrap();
             fs::hard_link(&representative, right.join("alias.txt")).unwrap();

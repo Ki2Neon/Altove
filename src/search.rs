@@ -183,6 +183,13 @@ fn search_performance_trace() -> bool {
 }
 
 #[cfg(feature = "search-perf")]
+pub(crate) fn perf_requested_query(query: &str) -> bool {
+    static EXPECTED: LazyLock<Option<std::ffi::OsString>> =
+        LazyLock::new(|| std::env::var_os("ALTOVE_TEST_RENDER_EXPECT_QUERY"));
+    EXPECTED.as_ref().is_none_or(|expected| expected == query)
+}
+
+#[cfg(feature = "search-perf")]
 fn perf_lap(previous: &mut Option<Instant>) -> f64 {
     previous.as_mut().map_or(0.0, |started| {
         let next = Instant::now();
@@ -796,6 +803,10 @@ fn classify(shared: &Shared) {
 
 fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
     while let Some(request) = next(shared, lane) {
+        #[cfg(all(windows, feature = "search-perf"))]
+        let try_mft_final = matches!(lane, Lane::Local) && mft_final_requested(&request);
+        #[cfg(not(all(windows, feature = "search-perf")))]
+        let try_mft_final = false;
         let (candidate_preview, allow_live_preview) = match &request.source {
             Source::Tree { root, options }
                 if matches!(lane, Lane::Local)
@@ -806,13 +817,13 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
                 let mft = request.spec.target == Target::Name
                     && mft_preview_enabled()
                     && mft_access_available();
-                let preview = (saved != disk_index::SavedPreview::None || mft)
+                let preview = (saved != disk_index::SavedPreview::None || (mft && !try_mft_final))
                     .then(|| {
                         preview_index::schedule(
                             &request,
                             sender,
                             saved != disk_index::SavedPreview::None,
-                            mft,
+                            mft && !try_mft_final,
                         )
                     })
                     .flatten();
@@ -970,6 +981,16 @@ fn execute(
             });
         }
     };
+    #[cfg(all(windows, feature = "search-perf"))]
+    if !remote
+        && mft_final_requested(request)
+        && let Some(outcome) = experimental_mft_outcome(request, &query, &prepared)
+    {
+        return Some(outcome);
+    }
+    if request.cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     if !remote
         && request.options.regex
         && request.spec.target == Target::Path
@@ -1083,13 +1104,78 @@ fn execute(
         }
     }
     #[cfg(feature = "search-perf")]
-    if phase.is_some() && !request.cancelled.load(Ordering::Relaxed) {
+    if phase.is_some()
+        && perf_requested_query(&request.query)
+        && !request.cancelled.load(Ordering::Relaxed)
+    {
         eprintln!(
             "altove_perf search_pipeline {catalogue_ms:.3} {ranking_ms:.3} {verification_ms:.3} {fallback_ms:.3} {}",
             result.entries.len()
         );
     }
     (!request.cancelled.load(Ordering::Relaxed)).then_some(result)
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+fn mft_final_requested(request: &Request) -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("ALTOVE_TEST_MFT_FINAL").is_some_and(|value| value == "1")
+    });
+    *ENABLED
+        && mft_preview_enabled()
+        && request.spec.target == Target::Name
+        && request.spec.filter.is_empty()
+        && !request.options.regex
+        && !request.options.whole_word
+        && perf_requested_query(&request.query)
+        && request.query.split_whitespace().count() == 1
+        && matches!(&request.source, Source::Tree { root, options } if catalogue::ready_entries(root, *options).is_none())
+}
+
+#[cfg(all(windows, feature = "search-perf"))]
+fn experimental_mft_outcome(request: &Request, term: &str, prepared: &Prepared) -> Option<Outcome> {
+    let (Source::Tree { root, options }, Prepared::Name(plan @ MatchPlan::Terms { .. })) =
+        (&request.source, prepared)
+    else {
+        return None;
+    };
+    let started = Instant::now();
+    let stop = || {
+        request.cancelled.load(Ordering::Relaxed) || started.elapsed() >= Duration::from_millis(900)
+    };
+    let candidate =
+        mft::experimental_exact(root, *options, term, !request.options.match_case, &stop);
+    let Some(candidate) = candidate.filter(|_| !stop()) else {
+        if !request.cancelled.load(Ordering::Relaxed) {
+            eprintln!("altove_perf search_mft_final fallback proof_unavailable");
+        }
+        return None;
+    };
+    if candidate.as_ref().is_some_and(|entry| {
+        plan.matcher()
+            .rank_in_order(
+                RowOrder::base(0),
+                &entry.name.to_string_lossy(),
+                entry.kind == EntryKind::File,
+            )
+            .is_none()
+    }) {
+        eprintln!("altove_perf search_mft_final fallback candidate_changed");
+        return None;
+    }
+    let entries: Vec<_> = candidate.into_iter().collect();
+    let count = entries.len();
+    let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+    eprintln!("altove_perf search_mft_final complete {count}");
+    eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {count}");
+    Some(Outcome {
+        entries,
+        coverage: Coverage {
+            denied: 0,
+            warning: Some("MFT の計測結果 · アクセス権で除外したフォルダー総数は未計測".into()),
+        },
+        ..Outcome::default()
+    })
 }
 
 struct LiveSearchPreview {

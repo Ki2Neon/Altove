@@ -40,18 +40,22 @@ impl Fence {
         self.scope_identity
     }
 
+    pub(super) fn observed_change(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
+    }
+
     /// Drain notifications ready at the barrier. This uses the already-open
     /// handles and is only one piece of evidence alongside the journal and
     /// a fresh check of the root's identity.
     pub(super) fn stable(&self) -> bool {
-        if self.invalidated.load(Ordering::Acquire) {
+        if self.observed_change() {
             return false;
         }
         if !self.watch.drain() {
             self.invalidated.store(true, Ordering::Release);
             return false;
         }
-        !self.invalidated.load(Ordering::Acquire)
+        !self.observed_change()
     }
 }
 

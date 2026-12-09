@@ -94,17 +94,17 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
     }
     let before = journal::position(root);
     let Ok(Some(scope_before)) =
-        broker::with_audit_token(&token, || local_directory::mft_scope_identity(root))
+        broker::with_audit_token(&token, || local_directory::mft_scope_binding(root))
     else {
         return rejection(1, "inconclusive", "scope_identity_unavailable");
     };
-    if local_directory::mft_scope_identity(root) != Some(scope_before) {
+    if local_directory::mft_scope_binding(root) != Some(scope_before) {
         return rejection(1, "inconclusive", "scope_identity_differs_between_tokens");
     }
     let Ok(Some(fence)) = broker::with_audit_token(&token, || Fence::start(root)) else {
         return rejection(1, "inconclusive", "namespace_watch_unavailable");
     };
-    if fence.scope_identity() != scope_before {
+    if fence.scope_identity() != scope_before.identity {
         return rejection(1, "inconclusive", "watched_scope_identity_changed");
     }
 
@@ -121,12 +121,13 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
     let mut attribute_disagreements = 0;
     let inventory: Result<AuditInventory, _> = audit_names(
         root,
+        &scope_before,
         &needle,
         mode,
         || false,
         |name| {
             match broker::with_audit_token(&token, || {
-                verify_name(root, scope_before.0, options, &name)
+                verify_name(root, scope_before.identity.0, options, &name)
             }) {
                 Ok(Verification::Listed(entry)) => {
                     attribute_disagreements +=
@@ -162,7 +163,7 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
         }
     };
     let scope_after_mft =
-        broker::with_audit_token(&token, || local_directory::mft_scope_identity(root))
+        broker::with_audit_token(&token, || local_directory::mft_scope_binding(root))
             .ok()
             .flatten();
 
@@ -198,13 +199,12 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
     let Ok(Some(ordinary_coverage)) = ordinary_coverage else {
         return rejection(1, "inconclusive", "ordinary_traversal_unavailable");
     };
-    let scope_after =
-        broker::with_audit_token(&token, || local_directory::mft_scope_identity(root))
-            .ok()
-            .flatten();
+    let scope_after = broker::with_audit_token(&token, || local_directory::mft_scope_binding(root))
+        .ok()
+        .flatten();
     let scope_stable = scope_after_mft == Some(scope_before)
         && scope_after == Some(scope_before)
-        && local_directory::mft_scope_identity(root) == Some(scope_before);
+        && local_directory::mft_scope_binding(root) == Some(scope_before);
     let stability = match (before, journal::position(root)) {
         (Some(before), Some(after)) => journal::name_stability(root, before, after, || false),
         _ => journal::NameStability::Unavailable,
@@ -291,13 +291,13 @@ fn compare(
     (1, "inconclusive", Some(reason))
 }
 
-enum Verification {
+pub(super) enum Verification {
     Listed(Entry),
     Excluded,
     Unresolved,
 }
 
-fn verify_name(
+pub(super) fn verify_name(
     root: &Path,
     volume: u64,
     options: ListingOptions,

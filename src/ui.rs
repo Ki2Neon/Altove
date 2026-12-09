@@ -1560,9 +1560,11 @@ impl Explorer {
             tab.search_run
         };
         let refresh = finished && tab.search_refresh_pending;
-        if self.perf
-            && let Some(run) = run
-        {
+        #[cfg(feature = "search-perf")]
+        let trace_this_query = self.perf && search::perf_requested_query(&tab.query);
+        #[cfg(not(feature = "search-perf"))]
+        let trace_this_query = self.perf;
+        if trace_this_query && let Some(run) = run {
             if finished {
                 let event = if tab.search_error.is_some() {
                     "search_invalid_pattern"

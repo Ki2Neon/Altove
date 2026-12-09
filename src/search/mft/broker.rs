@@ -1,4 +1,4 @@
-//! One elevated preview worker for an authenticated Altove window process.
+//! One elevated search worker for an authenticated Altove window process.
 //! The file system is always checked using that process's regular token before
 //! a candidate path leaves the worker.
 
@@ -60,10 +60,13 @@ use crate::{
 use super::native;
 
 const WORKER: &str = "--search-mft-worker";
-const READY: &[u8; 4] = b"MFR2";
-const QUERY: &[u8; 4] = b"MFQ2";
+const READY: &[u8; 4] = b"MFR3";
+const QUERY: &[u8; 4] = b"MFQ3";
 const END: u8 = 0;
 const PATH: u8 = 1;
+#[cfg(feature = "search-perf")]
+const EXACT_COMPLETE: u8 = 2;
+const EXACT_REQUEST: u8 = 1 << 3;
 const MAX_PATH_UNITS: usize = 32_767;
 const MAX_LITERAL_BYTES: usize = 1_024;
 const REQUEST_HEADER: usize = QUERY.len() + 5 + size_of::<u32>();
@@ -71,6 +74,8 @@ const MAX_REQUEST_BYTES: usize = REQUEST_HEADER + MAX_PATH_UNITS * 2 + MAX_LITER
 const MAX_REPLY_BYTES: usize = 1 + MAX_PATH_UNITS * 2;
 const READY_TIMEOUT_MS: u32 = 5_000;
 const REQUEST_TIME: Duration = Duration::from_millis(1_700);
+#[cfg(feature = "search-perf")]
+const EXACT_REQUEST_TIME: Duration = Duration::from_millis(825);
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static CONNECTING: AtomicBool = AtomicBool::new(false);
@@ -120,6 +125,31 @@ impl Session {
                 _ => return Err(protocol_error()),
             }
         }
+    }
+
+    #[cfg(feature = "search-perf")]
+    fn query_exact(
+        &self,
+        request: &[u8],
+        stop: &impl Fn() -> bool,
+    ) -> io::Result<Option<Option<PathBuf>>> {
+        let Ok(_exchange) = self.exchange.try_lock() else {
+            return Ok(None);
+        };
+        if stop() || !self.active() {
+            return Ok(None);
+        }
+        let pipe = startup::raw(&self.pipe);
+        startup::write(pipe, request)?;
+        let mut reply = vec![0; MAX_REPLY_BYTES];
+        let size = startup::read(pipe, &mut reply)?;
+        let result = decode_exact_reply(reply.get(..size).ok_or_else(protocol_error)?)?;
+        // Read the one terminal message even when the request was cancelled
+        // after writing it so the next owner starts at a clean boundary.
+        if stop() || !self.active() {
+            return Ok(None);
+        }
+        Ok(result)
     }
 }
 
@@ -188,20 +218,44 @@ pub(super) fn candidates(
         ignore_case,
         options,
         mft_resident_budget_mib(),
+        QueryKind::Preview,
     ) else {
         return true;
     };
     if session.query(&request, stop, visit).is_ok() && session.active() {
         return true;
     }
+    retire_session(&session);
+    false
+}
+
+#[cfg(feature = "search-perf")]
+pub(super) fn exact_candidate(
+    root: &Path,
+    options: ListingOptions,
+    term: &str,
+    ignore_case: bool,
+    stop: impl Fn() -> bool,
+) -> Option<Option<PathBuf>> {
+    let session = current_session()?;
+    let request = encode_request(root, term, ignore_case, options, 0, QueryKind::Exact)?;
+    match session.query_exact(&request, &stop) {
+        Ok(result) if session.active() => result,
+        _ => {
+            retire_session(&session);
+            None
+        }
+    }
+}
+
+fn retire_session(session: &Arc<Session>) {
     let mut current = SESSION.lock().unwrap_or_else(|error| error.into_inner());
     if current
         .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current, &session))
+        .is_some_and(|current| Arc::ptr_eq(current, session))
     {
         *current = None;
     }
-    false
 }
 
 fn connect(owner: isize, epoch: u64) -> io::Result<Session> {
@@ -343,9 +397,29 @@ fn serve_query(
     token: &OwnedHandle,
     request: Request<'_>,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + REQUEST_TIME;
+    let wait = REQUEST_TIME;
+    #[cfg(feature = "search-perf")]
+    let wait = if request.kind == QueryKind::Exact {
+        EXACT_REQUEST_TIME
+    } else {
+        wait
+    };
+    let deadline = Instant::now() + wait;
     let stop =
         || Instant::now() >= deadline || unsafe { WaitForSingleObject(gui, 0) } != WAIT_TIMEOUT;
+    #[cfg(feature = "search-perf")]
+    if request.kind == QueryKind::Exact {
+        let result = super::exact::complete(
+            &request.root,
+            request.options,
+            request.literal,
+            request.ignore_case,
+            &stop,
+            token,
+        );
+        let reply = encode_exact_reply(if stop() { None } else { result });
+        return startup::write(pipe, &reply);
+    }
     let mut failure = None;
     native::candidates(
         &request.root,
@@ -385,6 +459,39 @@ fn serve_query(
         return Err(error);
     }
     startup::write(pipe, &[END])
+}
+
+#[cfg(feature = "search-perf")]
+fn encode_exact_reply(result: Option<Option<PathBuf>>) -> Vec<u8> {
+    match result {
+        None => vec![END],
+        Some(None) => vec![EXACT_COMPLETE],
+        Some(Some(path)) if valid_relative(&path) => {
+            let units = path.as_os_str().encode_wide();
+            let count = units.clone().count();
+            if count > MAX_PATH_UNITS {
+                return vec![END];
+            }
+            let mut frame = Vec::with_capacity(1 + count * 2);
+            frame.push(EXACT_COMPLETE);
+            frame.extend(units.flat_map(u16::to_le_bytes));
+            frame
+        }
+        Some(Some(_)) => vec![END],
+    }
+}
+
+#[cfg(feature = "search-perf")]
+fn decode_exact_reply(frame: &[u8]) -> io::Result<Option<Option<PathBuf>>> {
+    match frame {
+        [END] => Ok(None),
+        [EXACT_COMPLETE] => Ok(Some(None)),
+        [EXACT_COMPLETE, path @ ..] => decode_path(path)
+            .filter(|path| valid_relative(path))
+            .map(|path| Some(Some(path)))
+            .ok_or_else(protocol_error),
+        _ => Err(protocol_error()),
+    }
 }
 
 fn send_path(pipe: HANDLE, relative: &Path) -> io::Result<bool> {
@@ -458,10 +565,16 @@ pub(super) fn audit_token() -> io::Result<OwnedHandle> {
 }
 
 #[cfg(feature = "search-perf")]
-pub(super) fn with_audit_token<T>(token: &OwnedHandle, work: impl FnOnce() -> T) -> io::Result<T> {
+pub(super) fn with_impersonation<T>(
+    token: &OwnedHandle,
+    work: impl FnOnce() -> T,
+) -> io::Result<T> {
     let _impersonation = Impersonation::new(token)?;
     Ok(work())
 }
+
+#[cfg(feature = "search-perf")]
+pub(super) use with_impersonation as with_audit_token;
 
 fn impersonation_token(parent: &OwnedHandle) -> io::Result<OwnedHandle> {
     let mut token = HANDLE::default();
@@ -563,14 +676,21 @@ fn pipe_name(nonce: &str) -> String {
 }
 
 fn protocol_error() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid MFT preview message")
+    io::Error::new(io::ErrorKind::InvalidData, "invalid MFT search message")
 }
 
 fn permission_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "unrecognized MFT preview peer",
+        "unrecognized MFT search peer",
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryKind {
+    Preview,
+    #[cfg(feature = "search-perf")]
+    Exact,
 }
 
 struct Request<'a> {
@@ -579,6 +699,8 @@ struct Request<'a> {
     ignore_case: bool,
     options: ListingOptions,
     resident_budget: usize,
+    #[cfg(feature = "search-perf")]
+    kind: QueryKind,
 }
 
 pub(super) fn resident_budget_bytes(mib: u32) -> Option<usize> {
@@ -599,6 +721,7 @@ fn encode_request(
     ignore_case: bool,
     options: ListingOptions,
     resident_budget_mib: u32,
+    kind: QueryKind,
 ) -> Option<Vec<u8>> {
     resident_budget_bytes(resident_budget_mib)?;
     let units = root.as_os_str().encode_wide();
@@ -610,7 +733,15 @@ fn encode_request(
     {
         return None;
     }
-    let flags = u8::from(ignore_case)
+    let mode = match kind {
+        QueryKind::Preview => 0,
+        #[cfg(feature = "search-perf")]
+        QueryKind::Exact if resident_budget_mib == 0 && valid_exact_term(literal) => EXACT_REQUEST,
+        #[cfg(feature = "search-perf")]
+        QueryKind::Exact => return None,
+    };
+    let flags = mode
+        | u8::from(ignore_case)
         | (u8::from(options.show_hidden) << 1)
         | (u8::from(options.show_system) << 2);
     let mut request = Vec::with_capacity(REQUEST_HEADER + count * 2 + literal.len());
@@ -632,7 +763,10 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
     let resident_budget = resident_budget_bytes(u32::from_le_bytes(*budget_mib))?;
     let count = usize::from(u16::from_le_bytes([*low, *high]));
     let literal_bytes = usize::from(u16::from_le_bytes([*literal_low, *literal_high]));
-    if *flags > 7 || count > MAX_PATH_UNITS || !(1..=MAX_LITERAL_BYTES).contains(&literal_bytes) {
+    if *flags & !(EXACT_REQUEST | 7) != 0
+        || count > MAX_PATH_UNITS
+        || !(1..=MAX_LITERAL_BYTES).contains(&literal_bytes)
+    {
         return None;
     }
     let (path, literal) = payload.split_at_checked(count * 2)?;
@@ -643,9 +777,20 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
     if !root.is_absolute() {
         return None;
     }
+    let literal = std::str::from_utf8(literal).ok()?;
+    #[cfg(feature = "search-perf")]
+    let kind = match *flags & EXACT_REQUEST {
+        0 => QueryKind::Preview,
+        EXACT_REQUEST if resident_budget == 0 && valid_exact_term(literal) => QueryKind::Exact,
+        _ => return None,
+    };
+    #[cfg(not(feature = "search-perf"))]
+    if *flags & EXACT_REQUEST != 0 {
+        return None;
+    }
     Some(Request {
         root,
-        literal: std::str::from_utf8(literal).ok()?,
+        literal,
         ignore_case: *flags & 1 != 0,
         options: ListingOptions {
             show_hidden: *flags & 2 != 0,
@@ -653,7 +798,14 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
             ..ListingOptions::default()
         },
         resident_budget,
+        #[cfg(feature = "search-perf")]
+        kind,
     })
+}
+
+#[cfg(feature = "search-perf")]
+fn valid_exact_term(literal: &str) -> bool {
+    !literal.is_empty() && !literal.chars().any(|ch| ch == '\0' || ch.is_whitespace())
 }
 
 fn decode_path(bytes: &[u8]) -> Option<PathBuf> {
@@ -689,7 +841,15 @@ mod tests {
             show_system: true,
             ..ListingOptions::default()
         };
-        let request = encode_request(Path::new(r"C:\資料"), "検索", true, options, 512).unwrap();
+        let request = encode_request(
+            Path::new(r"C:\資料"),
+            "検索",
+            true,
+            options,
+            512,
+            QueryKind::Preview,
+        )
+        .unwrap();
         let decoded = decode_request(&request).unwrap();
         assert_eq!(decoded.root, Path::new(r"C:\資料"));
         assert_eq!(decoded.literal, "検索");
@@ -699,8 +859,15 @@ mod tests {
             assert!(decode_request(&request[..end]).is_none());
         }
         let largest_literal = "a".repeat(MAX_LITERAL_BYTES);
-        let largest =
-            encode_request(Path::new(r"C:\"), &largest_literal, false, options, 0).unwrap();
+        let largest = encode_request(
+            Path::new(r"C:\"),
+            &largest_literal,
+            false,
+            options,
+            0,
+            QueryKind::Preview,
+        )
+        .unwrap();
         assert_eq!(decode_request(&largest).unwrap().literal, largest_literal);
         assert!(
             encode_request(
@@ -709,14 +876,15 @@ mod tests {
                 false,
                 options,
                 0,
+                QueryKind::Preview,
             )
             .is_none()
         );
         let mut malformed = request.clone();
-        malformed[..QUERY.len()].copy_from_slice(b"MFQ1");
+        malformed[..QUERY.len()].copy_from_slice(b"MFQ2");
         assert!(decode_request(&malformed).is_none());
         malformed = request.clone();
-        malformed[QUERY.len()] = 8;
+        malformed[QUERY.len()] = EXACT_REQUEST << 1;
         assert!(decode_request(&malformed).is_none());
         malformed = request;
         malformed.push(0);
@@ -728,7 +896,7 @@ mod tests {
         let root = Path::new(r"C:\");
         let options = ListingOptions::default();
         let maximum = *INDEX_MEMORY_PRESETS_MIB.last().unwrap();
-        let disabled = encode_request(root, "name", true, options, 0).unwrap();
+        let disabled = encode_request(root, "name", true, options, 0, QueryKind::Preview).unwrap();
         assert_eq!(decode_request(&disabled).unwrap().resident_budget, 0);
         let mut frame = disabled;
         let mut decode_budget = |mib: u32| {
@@ -741,13 +909,15 @@ mod tests {
             (maximum as usize).checked_mul(1_024 * 1_024)
         );
         assert_eq!(decode_budget(maximum + 1), None);
-        assert!(encode_request(root, "name", true, options, maximum + 1).is_none());
+        assert!(
+            encode_request(root, "name", true, options, maximum + 1, QueryKind::Preview).is_none()
+        );
         let unlimited = (cfg!(feature = "search-perf")
             && std::env::var_os("ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY").is_some())
         .then_some(usize::MAX);
         assert_eq!(decode_budget(u32::MAX), unlimited);
         assert_eq!(
-            encode_request(root, "name", true, options, u32::MAX).is_some(),
+            encode_request(root, "name", true, options, u32::MAX, QueryKind::Preview).is_some(),
             unlimited.is_some()
         );
     }
@@ -768,5 +938,74 @@ mod tests {
         assert!(valid_relative(Path::new(r"資料\月.txt")));
         assert!(decode_path(&[0, 0]).is_none());
         assert!(decode_path(&[1]).is_none());
+    }
+
+    #[test]
+    fn mft_broker_exact_request_requires_performance_build() {
+        let root = Path::new(r"C:\");
+        let options = ListingOptions::default();
+        let mut frame = encode_request(root, "name", true, options, 0, QueryKind::Preview).unwrap();
+        frame[QUERY.len()] |= EXACT_REQUEST;
+        assert_eq!(
+            decode_request(&frame).is_some(),
+            cfg!(feature = "search-perf")
+        );
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_broker_exact_request_accepts_only_single_term_without_resident_budget() {
+        let root = Path::new(r"C:\資料");
+        let options = ListingOptions::default();
+        let frame = encode_request(root, "月.txt", false, options, 0, QueryKind::Exact).unwrap();
+        let decoded = decode_request(&frame).unwrap();
+        assert_eq!(decoded.kind, QueryKind::Exact);
+        assert_eq!(decoded.literal, "月.txt");
+        assert!(!decoded.ignore_case);
+        assert!(encode_request(root, "name", false, options, 1, QueryKind::Exact).is_none());
+        for malformed in ["", "two words", " padded", "name\0"] {
+            assert!(encode_request(root, malformed, true, options, 0, QueryKind::Exact).is_none());
+        }
+        for (term, budget) in [("two words", 0), ("name", 1), ("name\0", 0)] {
+            let mut frame =
+                encode_request(root, term, false, options, budget, QueryKind::Preview).unwrap();
+            frame[QUERY.len()] |= EXACT_REQUEST;
+            assert!(decode_request(&frame).is_none());
+        }
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_broker_exact_reply_distinguishes_unavailable_empty_and_one_relative_result() {
+        assert_eq!(decode_exact_reply(&encode_exact_reply(None)).unwrap(), None);
+        assert_eq!(
+            decode_exact_reply(&encode_exact_reply(Some(None))).unwrap(),
+            Some(None)
+        );
+        let relative = PathBuf::from(OsString::from_wide(&[0xd800, b'\\' as u16, b'n' as u16]));
+        let reply = encode_exact_reply(Some(Some(relative.clone())));
+        assert_eq!(decode_exact_reply(&reply).unwrap(), Some(Some(relative)));
+        assert!(decode_exact_reply(&reply[..reply.len() - 1]).is_err());
+        for invalid in [
+            Vec::new(),
+            vec![END, 0],
+            vec![PATH, b'x', 0],
+            vec![EXACT_COMPLETE, 0, 0],
+        ] {
+            assert!(decode_exact_reply(&invalid).is_err());
+        }
+        for invalid in [r"C:\x", r"a\..\x", "a:stream", r"\\server\share"] {
+            let mut frame = vec![EXACT_COMPLETE];
+            frame.extend(invalid.encode_utf16().flat_map(u16::to_le_bytes));
+            assert!(decode_exact_reply(&frame).is_err());
+            assert_eq!(
+                encode_exact_reply(Some(Some(PathBuf::from(invalid)))),
+                [END]
+            );
+        }
+        let limit = PathBuf::from("x".repeat(MAX_PATH_UNITS));
+        assert_eq!(encode_exact_reply(Some(Some(limit))).len(), MAX_REPLY_BYTES);
+        let over_limit = PathBuf::from("x".repeat(MAX_PATH_UNITS + 1));
+        assert_eq!(encode_exact_reply(Some(Some(over_limit))), [END]);
     }
 }
