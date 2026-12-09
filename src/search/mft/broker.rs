@@ -51,18 +51,22 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
-use crate::{browser::ListingOptions, search::preview_index, startup};
+use crate::{
+    browser::ListingOptions,
+    search::{INDEX_MEMORY_PRESETS_MIB, mft_resident_budget_mib, preview_index},
+    startup,
+};
 
 use super::native;
 
 const WORKER: &str = "--search-mft-worker";
-const READY: &[u8; 4] = b"MFR1";
-const QUERY: &[u8; 4] = b"MFQ1";
+const READY: &[u8; 4] = b"MFR2";
+const QUERY: &[u8; 4] = b"MFQ2";
 const END: u8 = 0;
 const PATH: u8 = 1;
 const MAX_PATH_UNITS: usize = 32_767;
 const MAX_LITERAL_BYTES: usize = 1_024;
-const REQUEST_HEADER: usize = 9;
+const REQUEST_HEADER: usize = QUERY.len() + 5 + size_of::<u32>();
 const MAX_REQUEST_BYTES: usize = REQUEST_HEADER + MAX_PATH_UNITS * 2 + MAX_LITERAL_BYTES;
 const MAX_REPLY_BYTES: usize = 1 + MAX_PATH_UNITS * 2;
 const READY_TIMEOUT_MS: u32 = 5_000;
@@ -178,7 +182,13 @@ pub(super) fn candidates(
     let Some(session) = current_session() else {
         return false;
     };
-    let Some(request) = encode_request(root, literal, ignore_case, options) else {
+    let Some(request) = encode_request(
+        root,
+        literal,
+        ignore_case,
+        options,
+        mft_resident_budget_mib(),
+    ) else {
         return true;
     };
     if session.query(&request, stop, visit).is_ok() && session.active() {
@@ -342,6 +352,7 @@ fn serve_query(
         request.options,
         request.literal,
         request.ignore_case,
+        request.resident_budget,
         stop,
         |relative, identity| {
             let matches = match Impersonation::new(token) {
@@ -567,6 +578,19 @@ struct Request<'a> {
     literal: &'a str,
     ignore_case: bool,
     options: ListingOptions,
+    resident_budget: usize,
+}
+
+pub(super) fn resident_budget_bytes(mib: u32) -> Option<usize> {
+    const MAX_MIB: u32 = INDEX_MEMORY_PRESETS_MIB[INDEX_MEMORY_PRESETS_MIB.len() - 1];
+    #[cfg(feature = "search-perf")]
+    if mib == u32::MAX && std::env::var_os("ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY").is_some() {
+        return Some(usize::MAX);
+    }
+    if mib > MAX_MIB {
+        return None;
+    }
+    usize::try_from(mib).ok()?.checked_mul(1_024 * 1_024)
 }
 
 fn encode_request(
@@ -574,7 +598,9 @@ fn encode_request(
     literal: &str,
     ignore_case: bool,
     options: ListingOptions,
+    resident_budget_mib: u32,
 ) -> Option<Vec<u8>> {
+    resident_budget_bytes(resident_budget_mib)?;
     let units = root.as_os_str().encode_wide();
     let count = units.clone().count();
     if !root.is_absolute()
@@ -592,6 +618,7 @@ fn encode_request(
     request.push(flags);
     request.extend_from_slice(&(count as u16).to_le_bytes());
     request.extend_from_slice(&(literal.len() as u16).to_le_bytes());
+    request.extend_from_slice(&resident_budget_mib.to_le_bytes());
     request.extend(units.flat_map(u16::to_le_bytes));
     request.extend_from_slice(literal.as_bytes());
     Some(request)
@@ -601,6 +628,8 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
     let payload = bytes.strip_prefix(QUERY)?;
     let ([flags, low, high, literal_low, literal_high], payload) =
         payload.split_first_chunk::<5>()?;
+    let (budget_mib, payload) = payload.split_first_chunk::<4>()?;
+    let resident_budget = resident_budget_bytes(u32::from_le_bytes(*budget_mib))?;
     let count = usize::from(u16::from_le_bytes([*low, *high]));
     let literal_bytes = usize::from(u16::from_le_bytes([*literal_low, *literal_high]));
     if *flags > 7 || count > MAX_PATH_UNITS || !(1..=MAX_LITERAL_BYTES).contains(&literal_bytes) {
@@ -623,6 +652,7 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
             show_system: *flags & 4 != 0,
             ..ListingOptions::default()
         },
+        resident_budget,
     })
 }
 
@@ -659,24 +689,67 @@ mod tests {
             show_system: true,
             ..ListingOptions::default()
         };
-        let request = encode_request(Path::new(r"C:\資料"), "検索", true, options).unwrap();
+        let request = encode_request(Path::new(r"C:\資料"), "検索", true, options, 512).unwrap();
         let decoded = decode_request(&request).unwrap();
         assert_eq!(decoded.root, Path::new(r"C:\資料"));
         assert_eq!(decoded.literal, "検索");
         assert!(decoded.ignore_case && decoded.options.show_system && !decoded.options.show_hidden);
-        assert!(decode_request(&request[..request.len() - 1]).is_none());
+        assert_eq!(decoded.resident_budget, 512 * 1_024 * 1_024);
+        for end in 0..request.len() {
+            assert!(decode_request(&request[..end]).is_none());
+        }
+        let largest_literal = "a".repeat(MAX_LITERAL_BYTES);
+        let largest =
+            encode_request(Path::new(r"C:\"), &largest_literal, false, options, 0).unwrap();
+        assert_eq!(decode_request(&largest).unwrap().literal, largest_literal);
         assert!(
             encode_request(
                 Path::new(r"C:\"),
                 &"a".repeat(MAX_LITERAL_BYTES + 1),
                 false,
-                options
+                options,
+                0,
             )
             .is_none()
         );
-        let mut request = request;
-        request[QUERY.len()] = 8;
-        assert!(decode_request(&request).is_none());
+        let mut malformed = request.clone();
+        malformed[..QUERY.len()].copy_from_slice(b"MFQ1");
+        assert!(decode_request(&malformed).is_none());
+        malformed = request.clone();
+        malformed[QUERY.len()] = 8;
+        assert!(decode_request(&malformed).is_none());
+        malformed = request;
+        malformed.push(0);
+        assert!(decode_request(&malformed).is_none());
+    }
+
+    #[test]
+    fn mft_broker_resident_budget_is_bounded_and_unlimited_requires_test_opt_in() {
+        let root = Path::new(r"C:\");
+        let options = ListingOptions::default();
+        let maximum = *INDEX_MEMORY_PRESETS_MIB.last().unwrap();
+        let disabled = encode_request(root, "name", true, options, 0).unwrap();
+        assert_eq!(decode_request(&disabled).unwrap().resident_budget, 0);
+        let mut frame = disabled;
+        let mut decode_budget = |mib: u32| {
+            frame[REQUEST_HEADER - size_of::<u32>()..REQUEST_HEADER]
+                .copy_from_slice(&mib.to_le_bytes());
+            decode_request(&frame).map(|request| request.resident_budget)
+        };
+        assert_eq!(
+            decode_budget(maximum),
+            (maximum as usize).checked_mul(1_024 * 1_024)
+        );
+        assert_eq!(decode_budget(maximum + 1), None);
+        assert!(encode_request(root, "name", true, options, maximum + 1).is_none());
+        let unlimited = (cfg!(feature = "search-perf")
+            && std::env::var_os("ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY").is_some())
+        .then_some(usize::MAX);
+        assert_eq!(decode_budget(u32::MAX), unlimited);
+        assert_eq!(
+            encode_request(root, "name", true, options, u32::MAX).is_some(),
+            unlimited.is_some()
+        );
     }
 
     #[test]

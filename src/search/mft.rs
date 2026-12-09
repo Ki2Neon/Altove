@@ -17,11 +17,13 @@ mod broker;
 mod layout;
 #[cfg(windows)]
 mod matcher;
-#[cfg(all(windows, feature = "search-perf"))]
+#[cfg(windows)]
 mod resident;
+#[cfg(windows)]
+mod warm;
 
 #[cfg(windows)]
-pub(super) use broker::{available, release_access, request_access};
+pub(super) use broker::{available, request_access};
 
 #[cfg(not(windows))]
 pub(super) fn request_access(_: isize) -> bool {
@@ -33,8 +35,18 @@ pub(super) fn available() -> bool {
     false
 }
 
-#[cfg(not(windows))]
-pub(super) fn release_access() {}
+pub(super) fn release_access() {
+    #[cfg(windows)]
+    {
+        native::clear_resident();
+        broker::release_access();
+    }
+}
+
+pub(super) fn clear_resident() {
+    #[cfg(windows)]
+    native::clear_resident();
+}
 
 pub(crate) fn run_worker(arguments: &mut Peekable<impl Iterator<Item = OsString>>) -> bool {
     #[cfg(windows)]
@@ -86,7 +98,9 @@ pub(super) fn candidates(
         return true;
     };
     let available = if native::is_elevated() {
-        native::candidates(root, options, literal, ignore_case, stop, visit);
+        let budget =
+            broker::resident_budget_bytes(crate::search::mft_resident_budget_mib()).unwrap_or(0);
+        native::candidates(root, options, literal, ignore_case, budget, stop, visit);
         true
     } else {
         // The broker has already checked any supplied identities under this
@@ -112,6 +126,7 @@ pub(super) fn candidates(
 #[cfg(windows)]
 mod native {
     use std::{
+        cell::Cell,
         ffi::OsString,
         os::windows::{
             ffi::{OsStrExt, OsStringExt},
@@ -119,6 +134,7 @@ mod native {
         },
         path::{Component, Prefix},
         sync::LazyLock,
+        time::{Duration, Instant},
     };
 
     use windows::{
@@ -142,14 +158,26 @@ mod native {
         core::PCWSTR,
     };
 
-    use super::{ListingOptions, Path, PathBuf, layout, matcher::Needle};
+    use super::{
+        ListingOptions, Path, PathBuf, layout,
+        matcher::Needle,
+        resident::{Builder, Resident},
+        warm::WarmCache,
+    };
     use crate::browser::REPARSE_POINT;
 
     const BATCH_BYTES: usize = 1024 * 1024;
     const MAX_PATH_UNITS: usize = 32_768;
     const MAX_PARENT_LOOKUPS: usize = 256;
+    const WARM_PARENT_LOOKUPS: usize = 8;
+    const WARM_PREVIEW_TIME: Duration = Duration::from_millis(30);
     const USN_V2_HEADER: usize = 60;
     const SEPARATOR: u16 = b'\\' as u16;
+    static RESIDENT: WarmCache = WarmCache::new();
+
+    pub(super) fn clear_resident() {
+        RESIDENT.clear();
+    }
 
     pub(in crate::search) fn is_elevated() -> bool {
         static ELEVATED: LazyLock<bool> = LazyLock::new(|| token_elevation().unwrap_or(false));
@@ -213,9 +241,6 @@ mod native {
         stop: impl Fn() -> bool,
         mut visit: impl FnMut(AuditName) -> bool,
     ) -> Result<AuditInventory, String> {
-        use std::time::Instant;
-
-        use super::resident::Builder;
         use crate::search::local_directory::mft_scope_identity;
 
         if !is_elevated() {
@@ -230,7 +255,7 @@ mod native {
         let (scope_volume, scope_id) = mft_scope_identity(root)
             .ok_or("MFT audit scope must be an exact listable directory")?;
         let volume = open_ntfs_volume(root, drive).ok_or("could not open a fixed NTFS volume")?;
-        let volume_handle = HANDLE(volume.as_raw_handle());
+        let volume_handle = HANDLE(volume.handle.as_raw_handle());
         let mut parent_buffer = vec![0_u16; 512];
         let mut name_buffer = Vec::new();
         let mut resolve = |file_ref, parent_ref, attributes, name: &[u8]| {
@@ -273,7 +298,7 @@ mod native {
             let build_started = Instant::now();
             let mut builder = Builder::new(limit);
             let mut exhausted = false;
-            let outcome = layout::scan(&volume, &stop, |record| {
+            let outcome = layout::scan(&volume.handle, &stop, |record| {
                 let accepted = builder.push(record);
                 exhausted |= !accepted;
                 accepted
@@ -300,7 +325,7 @@ mod native {
                 query_ms,
             });
         } else {
-            let outcome = layout::scan(&volume, &stop, |record| {
+            let outcome = layout::scan(&volume.handle, &stop, |record| {
                 inventory.visited += 1;
                 !needle.matches(record.name_bytes())
                     || resolve(
@@ -324,6 +349,7 @@ mod native {
         options: ListingOptions,
         literal: &str,
         ignore_case: bool,
+        resident_budget: usize,
         stop: impl Fn() -> bool,
         mut visit: impl FnMut(PathBuf, Option<(u64, u64)>) -> bool,
     ) {
@@ -336,27 +362,26 @@ mod native {
         let Some(volume) = open_ntfs_volume(root, drive) else {
             return;
         };
-        let volume_handle = HANDLE(volume.as_raw_handle());
+        let volume_handle = HANDLE(volume.handle.as_raw_handle());
+        let (resident, ticket) = RESIDENT.get(volume.key, resident_budget);
         let needle = Needle::new(literal, ignore_case);
         let mut parent_name = vec![0_u16; 512];
         let mut name = Vec::new();
-        let mut lookups = 0;
+        let lookups = Cell::new(0);
+        let declined = Cell::new(false);
         #[cfg(feature = "search-perf")]
-        let unresolved = std::cell::Cell::new(0_u64);
+        let unresolved = Cell::new(0_u64);
         let mut resolve = |parent_ref, bytes: &[u8], file_ref: Option<u64>| {
             let units = || wide_units(bytes);
-            if !needle.matches(bytes) {
-                return true;
-            }
-            if parent_ref == 0 || !ordinary_name(units()) {
+            if parent_ref == 0 || file_ref == Some(0) || !ordinary_name(units()) {
                 #[cfg(feature = "search-perf")]
                 unresolved.set(unresolved.get() + 1);
                 return true;
             }
-            if lookups >= MAX_PARENT_LOOKUPS || stop() {
+            if lookups.get() >= MAX_PARENT_LOOKUPS || stop() {
                 return false;
             }
-            lookups += 1;
+            lookups.set(lookups.get() + 1);
             let Some(parent) = relative_parent(
                 volume_handle,
                 parent_ref,
@@ -373,13 +398,44 @@ mod native {
             name.clear();
             name.extend(units());
             let relative = parent.join(OsString::from_wide(&name));
-            if file_ref == Some(0) {
-                #[cfg(feature = "search-perf")]
-                unresolved.set(unresolved.get() + 1);
-                return true;
+            if stop() {
+                return false;
             }
-            !stop() && visit(relative, file_ref.map(|file| (parent_ref, file)))
+            let more = visit(relative, file_ref.map(|file| (parent_ref, file)));
+            declined.set(!more);
+            more
         };
+
+        if let Some(resident) = resident {
+            let started = Instant::now();
+            let stop_resident = || {
+                stop()
+                    || lookups.get() >= WARM_PARENT_LOOKUPS
+                    || started.elapsed() >= WARM_PREVIEW_TIME
+            };
+            resident.visit(
+                &needle,
+                &stop_resident,
+                &mut |file, parent, attributes, name| {
+                    !options.is_visible_attributes(attributes) || resolve(parent, name, Some(file))
+                },
+            );
+            #[cfg(feature = "search-perf")]
+            if crate::search::search_performance_trace() {
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                eprintln!(
+                    "altove_perf search_mft_resident_query {:.3} {}",
+                    elapsed,
+                    lookups.get()
+                );
+            }
+            // The names could have changed during or after the cached walk.
+            // Only a live-confirmed hit can end the provisional search early.
+            if declined.get() || stop() {
+                return;
+            }
+            lookups.set(0);
+        }
 
         #[cfg(feature = "search-perf")]
         let started = crate::search::search_performance_trace().then(std::time::Instant::now);
@@ -387,12 +443,13 @@ mod native {
         let before = started.and_then(|_| crate::search::journal::position(root));
         #[cfg(feature = "search-perf")]
         let mut visited = 0_u64;
-        let layout = layout::scan(&volume, &stop, |name| {
+        let layout = layout::scan(&volume.handle, &stop, |name| {
             #[cfg(feature = "search-perf")]
             if started.is_some() {
                 visited += 1;
             }
             !options.is_visible_attributes(name.attributes)
+                || !needle.matches(name.name_bytes())
                 || resolve(name.parent_ref, name.name_bytes(), Some(name.file_ref))
         });
         #[cfg(feature = "search-perf")]
@@ -433,9 +490,48 @@ mod native {
         }
         if layout.is_err() && !stop() {
             usn_candidates(volume_handle, &stop, |parent, bytes| {
-                resolve(parent, bytes, None)
+                !needle.matches(bytes) || resolve(parent, bytes, None)
             });
         }
+        if let Some(ticket) = ticket {
+            let root = root.to_owned();
+            RESIDENT.prepare(ticket, move |cancelled| {
+                build_resident(&root, drive, volume.key, resident_budget, cancelled)
+            });
+        }
+    }
+
+    fn build_resident(
+        root: &Path,
+        drive: u8,
+        key: u64,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Resident> {
+        if stop() {
+            return None;
+        }
+        #[cfg(feature = "search-perf")]
+        let started = crate::search::search_performance_trace().then(Instant::now);
+        let volume = open_ntfs_volume(root, drive).filter(|volume| volume.key == key)?;
+        let mut builder = Builder::new(limit);
+        let outcome =
+            layout::scan_background(&volume.handle, stop, |record| builder.push(record)).ok()?;
+        if outcome != layout::ScanOutcome::Complete || stop() {
+            return None;
+        }
+        let resident = builder.finish();
+        #[cfg(feature = "search-perf")]
+        if let Some(started) = started {
+            let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+            eprintln!(
+                "altove_perf search_mft_resident_built {:.3} {} {}",
+                elapsed,
+                resident.len(),
+                resident.memory(),
+            );
+        }
+        (!resident.is_empty()).then_some(resident)
     }
 
     fn usn_candidates(
@@ -498,19 +594,25 @@ mod native {
         Some((drive, relative))
     }
 
-    fn open_ntfs_volume(root: &Path, drive: u8) -> Option<OwnedHandle> {
+    struct Volume {
+        handle: OwnedHandle,
+        key: u64,
+    }
+
+    fn open_ntfs_volume(root: &Path, drive: u8) -> Option<Volume> {
         if !super::super::catalogue::fixed_drive(root) {
             return None;
         }
         let drive = u16::from(drive);
         let base = [drive, b':' as u16, SEPARATOR, 0];
         let mut file_system = [0_u16; 16];
+        let mut serial = 0_u32;
         // Both buffers remain valid throughout this synchronous query.
         unsafe {
             GetVolumeInformationW(
                 PCWSTR(base.as_ptr()),
                 None,
-                None,
+                Some(&mut serial),
                 None,
                 None,
                 Some(&mut file_system),
@@ -543,7 +645,10 @@ mod native {
             )
         }
         .ok()?;
-        Some(unsafe { OwnedHandle::from_raw_handle(volume.0) })
+        Some(Volume {
+            handle: unsafe { OwnedHandle::from_raw_handle(volume.0) },
+            key: (u64::from(drive) << 32) | u64::from(serial),
+        })
     }
 
     fn read_batch(volume: HANDLE, cursor: u64, output: &mut [u64]) -> Option<&[u8]> {

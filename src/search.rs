@@ -77,8 +77,13 @@ pub(crate) enum SearchBackend {
 
 pub(crate) fn set_backend(backend: SearchBackend) {
     let enabled = backend == SearchBackend::Mft;
-    if MFT_PREVIEW.swap(enabled, Ordering::AcqRel) && !enabled {
-        mft::release_access();
+    if MFT_PREVIEW.swap(enabled, Ordering::AcqRel) != enabled {
+        if !enabled {
+            mft::release_access();
+        }
+        if INDEX_MEMORY_MIB.load(Ordering::Relaxed) >= MIN_MFT_RESIDENT_TOTAL_MIB {
+            notify_index_memory_change();
+        }
     }
 }
 
@@ -241,6 +246,7 @@ pub(crate) fn saving_disk_index() -> bool {
 }
 
 const MIB: usize = 1_024 * 1_024;
+const MIN_MFT_RESIDENT_TOTAL_MIB: u32 = 512;
 static INDEX_MEMORY_MIB: AtomicU32 = AtomicU32::new(DEFAULT_INDEX_MEMORY_MIB);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,34 +263,66 @@ pub(crate) fn normalize_index_memory_mib(mib: u32) -> u32 {
     )
 }
 
-fn split_index_memory(mib: u32) -> IndexMemoryLimits {
+fn split_index_memory(mib: u32, mft_enabled: bool, unlimited: bool) -> (IndexMemoryLimits, u32) {
+    if unlimited {
+        return (
+            IndexMemoryLimits {
+                catalogue: usize::MAX,
+                candidate_cache: usize::MAX,
+                candidate_build: usize::MAX,
+            },
+            if mft_enabled { u32::MAX } else { 0 },
+        );
+    }
     let total = (mib as usize).saturating_mul(MIB);
     let catalogue = (total / 9) * 5;
-    let candidate_cache = total - catalogue;
-    IndexMemoryLimits {
-        catalogue,
-        candidate_cache,
-        candidate_build: candidate_cache / 5 * 3,
-    }
+    let candidate_memory = total - catalogue;
+    // Leave the catalogue's budget intact. At higher budgets, share candidate
+    // memory with the MFT inventory, rounded down to whole MiB for the broker.
+    let mft_mib = if mft_enabled && mib >= MIN_MFT_RESIDENT_TOTAL_MIB {
+        (candidate_memory / (2 * MIB)) as u32
+    } else {
+        0
+    };
+    let candidate_cache = candidate_memory - mft_mib as usize * MIB;
+    (
+        IndexMemoryLimits {
+            catalogue,
+            candidate_cache,
+            candidate_build: candidate_cache / 5 * 3,
+        },
+        mft_mib,
+    )
 }
 
-fn index_memory_limits() -> IndexMemoryLimits {
+fn unlimited_index_memory() -> bool {
     #[cfg(any(test, feature = "search-perf"))]
     {
         static UNLIMITED: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY").is_some());
-        if *UNLIMITED {
-            return IndexMemoryLimits {
-                catalogue: usize::MAX,
-                candidate_cache: usize::MAX,
-                candidate_build: usize::MAX,
-            };
-        }
+        *UNLIMITED
     }
-    split_index_memory(INDEX_MEMORY_MIB.load(Ordering::Relaxed))
+    #[cfg(not(any(test, feature = "search-perf")))]
+    false
 }
 
-pub(crate) fn set_index_memory_mib(mib: u32) {
+fn current_index_memory() -> (IndexMemoryLimits, u32) {
+    split_index_memory(
+        INDEX_MEMORY_MIB.load(Ordering::Relaxed),
+        cfg!(windows) && mft_preview_enabled(),
+        unlimited_index_memory(),
+    )
+}
+
+fn index_memory_limits() -> IndexMemoryLimits {
+    current_index_memory().0
+}
+
+pub(in crate::search) fn mft_resident_budget_mib() -> u32 {
+    current_index_memory().1
+}
+
+fn notify_index_memory_change() {
     static CHANGES: LazyLock<Option<flume::Sender<()>>> = LazyLock::new(|| {
         let (sender, receiver) = flume::bounded(1);
         thread::Builder::new()
@@ -298,11 +336,19 @@ pub(crate) fn set_index_memory_mib(mib: u32) {
             .ok()?;
         Some(sender)
     });
-    let mib = normalize_index_memory_mib(mib);
-    if INDEX_MEMORY_MIB.swap(mib, Ordering::Relaxed) != mib
-        && let Some(sender) = CHANGES.as_ref()
-    {
+    if let Some(sender) = CHANGES.as_ref() {
         let _ = sender.try_send(());
+    }
+}
+
+pub(crate) fn set_index_memory_mib(mib: u32) {
+    let mib = normalize_index_memory_mib(mib);
+    let before = mft_resident_budget_mib();
+    if INDEX_MEMORY_MIB.swap(mib, Ordering::Relaxed) != mib {
+        if mft_resident_budget_mib() != before {
+            mft::clear_resident();
+        }
+        notify_index_memory_change();
     }
 }
 
@@ -2483,6 +2529,47 @@ impl<T> Top<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mft_inventory_memory_is_reserved_from_existing_candidate_budget() {
+        for mib in INDEX_MEMORY_PRESETS_MIB.iter().copied().skip(1) {
+            let (directory, no_reservation) = split_index_memory(mib, false, false);
+            let (mft, reserved_mib) = split_index_memory(mib, true, false);
+            assert_eq!(no_reservation, 0);
+            assert!(reserved_mib > 0);
+            assert_eq!(mft.catalogue, directory.catalogue);
+            assert_eq!(
+                mft.candidate_cache + reserved_mib as usize * MIB,
+                directory.candidate_cache
+            );
+            assert_eq!(
+                mft.catalogue + mft.candidate_cache + reserved_mib as usize * MIB,
+                (mib as usize).saturating_mul(MIB)
+            );
+            assert!(mft.candidate_build < directory.candidate_build);
+        }
+    }
+
+    #[test]
+    fn mft_inventory_memory_has_an_explicit_opt_in_boundary_and_perf_override() {
+        for mib in [DEFAULT_INDEX_MEMORY_MIB, MIN_MFT_RESIDENT_TOTAL_MIB - 1] {
+            assert_eq!(
+                split_index_memory(mib, true, false),
+                split_index_memory(mib, false, false)
+            );
+        }
+        assert_eq!(
+            split_index_memory(MIN_MFT_RESIDENT_TOTAL_MIB, true, false).1,
+            113
+        );
+        let (directory, no_reservation) = split_index_memory(DEFAULT_INDEX_MEMORY_MIB, false, true);
+        let (mft, unlimited) = split_index_memory(DEFAULT_INDEX_MEMORY_MIB, true, true);
+        assert_eq!(no_reservation, 0);
+        assert_eq!(unlimited, u32::MAX);
+        assert_eq!(mft, directory);
+        assert_eq!(mft.candidate_cache, usize::MAX);
+        assert_eq!(mft.candidate_build, usize::MAX);
+    }
 
     fn add(ranking: &mut Top<usize>, mode: &mut MatchMode<'_>, index: usize, name: &str) {
         let rank = mode

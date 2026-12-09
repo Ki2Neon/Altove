@@ -147,6 +147,8 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 `-MftHardLink` を併用すると、乱数名の一致対象を別名のハードリンクにする。MFT が検証した別名のパスは、フォルダー列挙と MFT の確定結果で照合する。レポートには元ファイルと別名の両方のパスを記録する。
 
+常駐索引を使える設定では、計測ログに `search_mft_resident_built`（構築時間、行数、バイト数）と `search_mft_resident_query`（候補探索時間、親ディレクトリの照合試行数）が残る。構築済みの通常索引を使える検索は MFT の候補探索を省く。`-CompareMft` は検索ごとにプロセスを起動し直す。実データの常駐索引候補は下の全件監査、検索間の再利用は `search::mft::warm::tests` で確認する。
+
 ### C:\ で MFT の検索結果を全件照合
 
 上と同じ `search-perf` ビルドを使い、すでに管理者権限で開いている PowerShell から実行する。

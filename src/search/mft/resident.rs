@@ -119,12 +119,23 @@ pub(super) struct Resident {
 }
 
 impl Resident {
+    #[cfg(test)]
+    pub(super) fn with_test_row() -> Self {
+        let mut builder = Builder::new(1_024);
+        let name: Vec<_> = "報告.txt"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(builder.push_parts(2, 3, 0x20, &name));
+        builder.finish()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.ends.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.len() == 0
     }
 
     pub(super) fn memory(&self) -> usize {
