@@ -2,9 +2,8 @@
 //! The file system is always checked using that process's regular token before
 //! a candidate path leaves the worker.
 
-#[cfg(feature = "search-perf")]
-use std::collections::HashSet;
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
     io,
     iter::Peekable,
@@ -29,7 +28,7 @@ use windows::{
             TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER, TokenImpersonation,
             TokenSessionId, TokenUser,
         },
-        Storage::FileSystem::ReadFile,
+        Storage::FileSystem::{ReadFile, WriteFile},
         System::{
             Com::{
                 COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateGuid, CoInitializeEx,
@@ -53,28 +52,23 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
-#[cfg(feature = "search-perf")]
-use crate::search::RESULT_LIMIT;
 use crate::{
     browser::ListingOptions,
-    search::{INDEX_MEMORY_PRESETS_MIB, mft_resident_budget_mib, preview_index},
+    search::{
+        INDEX_MEMORY_PRESETS_MIB, MAX_DISK_INDEX_GIB, RESULT_LIMIT, disk_index,
+        mft_resident_budget_mib, preview_index,
+    },
     startup,
 };
-#[cfg(feature = "search-perf")]
-use windows::Win32::Storage::FileSystem::WriteFile;
 
-#[cfg(feature = "search-perf")]
-use super::exact::ExactMatch;
-use super::native;
+use super::{indexed, native, verification::ExactMatch};
 
 const WORKER: &str = "--search-mft-worker";
-const READY: &[u8; 4] = b"MFR5";
-const QUERY: &[u8; 4] = b"MFQ5";
+const READY: &[u8; 4] = b"MFR6";
+const QUERY: &[u8; 4] = b"MFQ6";
 const END: u8 = 0;
 const PATH: u8 = 1;
-#[cfg(feature = "search-perf")]
 const EXACT_COMPLETE: u8 = 4;
-#[cfg(feature = "search-perf")]
 const EXACT_PREPARED: u8 = 3;
 #[cfg(any(test, feature = "search-perf"))]
 const EXACT_REQUEST: u8 = 1 << 3;
@@ -82,18 +76,22 @@ const EXACT_REQUEST: u8 = 1 << 3;
 const PREPARE_EXACT_REQUEST: u8 = 2 << 3;
 #[cfg(any(test, feature = "search-perf"))]
 const PREPARED_EXACT_REQUEST: u8 = 3 << 3;
+const INDEX_REQUEST: u8 = 4 << 3;
+const PREPARE_INDEX_REQUEST: u8 = 5 << 3;
+const INDEX_PATH_REQUEST: u8 = 6 << 3;
+const MIB: u64 = 1_024 * 1_024;
+const INDEX_BUILD_TIME: Duration = Duration::from_secs(45);
 const MAX_PATH_UNITS: usize = 32_767;
 const MAX_LITERAL_BYTES: usize = 1_024;
-const REQUEST_HEADER: usize = QUERY.len() + 5 + size_of::<u32>();
-const MAX_REQUEST_BYTES: usize = REQUEST_HEADER + MAX_PATH_UNITS * 2 + MAX_LITERAL_BYTES;
+const REQUEST_HEADER: usize = QUERY.len() + 5 + 2 * size_of::<u32>();
+const MAX_WATCH_STAMP: usize = 512;
+const MAX_REQUEST_BYTES: usize =
+    REQUEST_HEADER + MAX_PATH_UNITS * 2 + MAX_LITERAL_BYTES + MAX_WATCH_STAMP;
 const MAX_REPLY_BYTES: usize = 1 + MAX_PATH_UNITS * 2;
-#[cfg(feature = "search-perf")]
 const EXACT_REPLY_HEADER: usize = 1 + size_of::<u16>();
-#[cfg(feature = "search-perf")]
 const EXACT_MATCH_HEADER: usize = size_of::<u16>() + 2 * size_of::<u64>();
 const READY_TIMEOUT_MS: u32 = 5_000;
 const REQUEST_TIME: Duration = Duration::from_millis(1_700);
-#[cfg(feature = "search-perf")]
 const EXACT_REQUEST_TIME: Duration = Duration::from_millis(825);
 #[cfg(feature = "search-perf")]
 const PREPARE_EXACT_TIME: Duration = Duration::from_secs(30);
@@ -109,13 +107,11 @@ struct Session {
     child: OwnedHandle,
     epoch: u64,
     exchange: Mutex<()>,
-    #[cfg(feature = "search-perf")]
     usable: AtomicBool,
 }
 
 impl Session {
     fn active(&self) -> bool {
-        #[cfg(feature = "search-perf")]
         if !self.usable.load(Ordering::Acquire) {
             return false;
         }
@@ -156,7 +152,6 @@ impl Session {
         }
     }
 
-    #[cfg(feature = "search-perf")]
     fn single_reply<T>(
         &self,
         request: &[u8],
@@ -201,7 +196,6 @@ impl Session {
     }
 }
 
-#[cfg(feature = "search-perf")]
 fn remaining_timeout_ms(now: Instant, deadline: Instant) -> Option<u32> {
     const MAX_FINITE_TIMEOUT: u32 = u32::MAX - 1;
     let remaining = deadline.checked_duration_since(now)?;
@@ -285,6 +279,68 @@ pub(super) fn candidates(
     false
 }
 
+pub(super) fn prepare_indexed(
+    root: &Path,
+    options: ListingOptions,
+    stamp: &[u8],
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    let Some(session) = current_session() else {
+        return false;
+    };
+    let Some(mut request) = encode_request(
+        root,
+        "",
+        false,
+        options,
+        indexed::memory_mib(),
+        QueryKind::PrepareIndex,
+    ) else {
+        return false;
+    };
+    if stamp.len() > MAX_WATCH_STAMP {
+        return false;
+    }
+    request.extend_from_slice(stamp);
+    match session.single_reply(
+        &request,
+        &|| stop(),
+        &mut [0],
+        Instant::now() + INDEX_BUILD_TIME + Duration::from_secs(1),
+        decode_prepare_reply,
+    ) {
+        Ok(prepared) if session.active() => prepared.unwrap_or(false),
+        _ => {
+            retire_session(&session);
+            false
+        }
+    }
+}
+
+pub(super) fn indexed_candidate(
+    root: &Path,
+    options: ListingOptions,
+    query: &str,
+    match_case: bool,
+    path: bool,
+    deadline: Instant,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<ExactMatch>> {
+    request_exact(
+        root,
+        options,
+        query,
+        !match_case,
+        deadline,
+        stop,
+        if path {
+            QueryKind::IndexPath
+        } else {
+            QueryKind::Index
+        },
+    )
+}
+
 #[cfg(feature = "search-perf")]
 pub(super) fn exact_candidate(
     root: &Path,
@@ -355,7 +411,6 @@ pub(super) fn prepared_exact_candidate(
     )
 }
 
-#[cfg(feature = "search-perf")]
 fn request_exact(
     root: &Path,
     options: ListingOptions,
@@ -366,7 +421,12 @@ fn request_exact(
     kind: QueryKind,
 ) -> Option<Vec<ExactMatch>> {
     let session = current_session()?;
-    let request = encode_request(root, term, ignore_case, options, 0, kind)?;
+    let memory = if matches!(kind, QueryKind::Index | QueryKind::IndexPath) {
+        indexed::memory_mib()
+    } else {
+        0
+    };
+    let request = encode_request(root, term, ignore_case, options, memory, kind)?;
     let mut reply = vec![0; MAX_REPLY_BYTES];
     match session.single_reply(&request, &stop, &mut reply, deadline, decode_exact_reply) {
         Ok(result) if session.active() => result.flatten(),
@@ -446,7 +506,6 @@ fn connect(owner: isize, epoch: u64) -> io::Result<Session> {
         child,
         epoch,
         exchange: Mutex::new(()),
-        #[cfg(feature = "search-perf")]
         usable: AtomicBool::new(true),
     })
 }
@@ -462,7 +521,7 @@ impl Drop for Apartment {
 pub(in crate::search) fn run_worker(
     arguments: &mut Peekable<impl Iterator<Item = OsString>>,
 ) -> bool {
-    if !arguments.peek().is_some_and(|argument| argument == WORKER) {
+    if arguments.peek().is_none_or(|argument| argument != WORKER) {
         return false;
     }
     arguments.next();
@@ -528,16 +587,57 @@ fn serve_query(
     token: &OwnedHandle,
     request: Request<'_>,
 ) -> io::Result<()> {
-    let wait = REQUEST_TIME;
-    #[cfg(feature = "search-perf")]
     let wait = match request.kind {
-        QueryKind::Preview => wait,
+        QueryKind::Preview => REQUEST_TIME,
+        QueryKind::Index | QueryKind::IndexPath => EXACT_REQUEST_TIME,
+        QueryKind::PrepareIndex => INDEX_BUILD_TIME,
+        #[cfg(feature = "search-perf")]
         QueryKind::Exact | QueryKind::PreparedExact => EXACT_REQUEST_TIME,
+        #[cfg(feature = "search-perf")]
         QueryKind::PrepareExact => PREPARE_EXACT_TIME,
     };
     let deadline = Instant::now() + wait;
     let stop =
         || Instant::now() >= deadline || unsafe { WaitForSingleObject(gui, 0) } != WAIT_TIMEOUT;
+    if request.kind == QueryKind::PrepareIndex {
+        let ready = indexed::prepare(
+            &request.root,
+            indexed::Budget {
+                memory: request.resident_budget,
+                disk: request.disk_budget,
+            },
+            request.watch_stamp,
+            &stop,
+            token,
+        );
+        return startup::write(
+            pipe,
+            &[if ready && !stop() {
+                EXACT_PREPARED
+            } else {
+                END
+            }],
+        );
+    }
+    if matches!(request.kind, QueryKind::Index | QueryKind::IndexPath) {
+        let result = indexed::query(
+            &request.root,
+            request.options,
+            indexed::Query {
+                text: request.literal,
+                match_case: !request.ignore_case,
+                path: request.kind == QueryKind::IndexPath,
+            },
+            indexed::Budget {
+                memory: request.resident_budget,
+                disk: request.disk_budget,
+            },
+            &stop,
+            token,
+        );
+        let reply = encode_exact_reply(if stop() { None } else { result.as_deref() });
+        return startup::write(pipe, &reply);
+    }
     #[cfg(feature = "search-perf")]
     if request.kind == QueryKind::PrepareExact {
         let prepared = super::exact::prepare(&request.root, request.resident_budget, &stop, token);
@@ -609,7 +709,6 @@ fn serve_query(
     startup::write(pipe, &[END])
 }
 
-#[cfg(feature = "search-perf")]
 fn decode_prepare_reply(frame: &[u8]) -> io::Result<bool> {
     match frame {
         [END] => Ok(false),
@@ -618,7 +717,6 @@ fn decode_prepare_reply(frame: &[u8]) -> io::Result<bool> {
     }
 }
 
-#[cfg(feature = "search-perf")]
 fn encode_exact_reply(result: Option<&[ExactMatch]>) -> Vec<u8> {
     let Some(matches) = result.filter(|matches| matches.len() <= RESULT_LIMIT) else {
         return vec![END];
@@ -661,7 +759,6 @@ fn encode_exact_reply(result: Option<&[ExactMatch]>) -> Vec<u8> {
     frame
 }
 
-#[cfg(feature = "search-perf")]
 fn decode_exact_reply(frame: &[u8]) -> io::Result<Option<Vec<ExactMatch>>> {
     if frame == [END] {
         return Ok(None);
@@ -731,7 +828,6 @@ fn open_token(process: HANDLE, rights: TOKEN_ACCESS_MASK) -> io::Result<OwnedHan
     Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
 }
 
-#[cfg(feature = "search-perf")]
 pub(super) fn audit_token() -> io::Result<OwnedHandle> {
     use windows::Win32::Security::{
         TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TokenElevationType, TokenElevationTypeLimited,
@@ -775,7 +871,6 @@ pub(super) fn audit_token() -> io::Result<OwnedHandle> {
     impersonation_token(&linked)
 }
 
-#[cfg(feature = "search-perf")]
 pub(super) fn with_impersonation<T>(
     token: &OwnedHandle,
     work: impl FnOnce() -> T,
@@ -900,6 +995,9 @@ fn permission_error() -> io::Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueryKind {
     Preview,
+    Index,
+    IndexPath,
+    PrepareIndex,
     #[cfg(feature = "search-perf")]
     Exact,
     #[cfg(feature = "search-perf")]
@@ -912,6 +1010,9 @@ impl QueryKind {
     fn from_flags(flags: u8) -> Option<Self> {
         match flags & !7 {
             0 => Some(Self::Preview),
+            INDEX_REQUEST => Some(Self::Index),
+            INDEX_PATH_REQUEST => Some(Self::IndexPath),
+            PREPARE_INDEX_REQUEST => Some(Self::PrepareIndex),
             #[cfg(feature = "search-perf")]
             EXACT_REQUEST => Some(Self::Exact),
             #[cfg(feature = "search-perf")]
@@ -925,6 +1026,9 @@ impl QueryKind {
     fn flag(self) -> u8 {
         match self {
             Self::Preview => 0,
+            Self::Index => INDEX_REQUEST,
+            Self::IndexPath => INDEX_PATH_REQUEST,
+            Self::PrepareIndex => PREPARE_INDEX_REQUEST,
             #[cfg(feature = "search-perf")]
             Self::Exact => EXACT_REQUEST,
             #[cfg(feature = "search-perf")]
@@ -935,10 +1039,14 @@ impl QueryKind {
     }
 
     fn valid_body(self, literal: &str, resident_budget: usize, ignore_case: bool) -> bool {
-        #[cfg(not(feature = "search-perf"))]
-        let _ = (resident_budget, ignore_case);
         match self {
-            Self::Preview => !literal.is_empty(),
+            Self::Preview => !literal.is_empty() && !literal.contains('\0'),
+            Self::Index | Self::IndexPath => {
+                resident_budget > 0
+                    && literal.split_whitespace().next().is_some()
+                    && !literal.contains('\0')
+            }
+            Self::PrepareIndex => literal.is_empty() && resident_budget > 0 && !ignore_case,
             #[cfg(feature = "search-perf")]
             Self::Exact | Self::PreparedExact => resident_budget == 0 && valid_exact_term(literal),
             #[cfg(feature = "search-perf")]
@@ -953,14 +1061,17 @@ struct Request<'a> {
     ignore_case: bool,
     options: ListingOptions,
     resident_budget: usize,
-    #[cfg(feature = "search-perf")]
     kind: QueryKind,
+    disk_budget: u64,
+    watch_stamp: &'a [u8],
 }
 
 pub(super) fn resident_budget_bytes(mib: u32) -> Option<usize> {
     const MAX_MIB: u32 = INDEX_MEMORY_PRESETS_MIB[INDEX_MEMORY_PRESETS_MIB.len() - 1];
-    #[cfg(feature = "search-perf")]
-    if mib == u32::MAX && std::env::var_os("ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY").is_some() {
+    // The authenticated GUI sends this sentinel for the user's unlimited
+    // setting. Builders grow with actual rows, and I/O buffers and disk quota
+    // retain their independent bounds.
+    if mib == u32::MAX {
         return Some(usize::MAX);
     }
     if mib > MAX_MIB {
@@ -997,6 +1108,8 @@ fn encode_request(
     request.push(flags);
     request.extend_from_slice(&(count as u16).to_le_bytes());
     request.extend_from_slice(&(literal.len() as u16).to_le_bytes());
+    let disk_mib = (disk_index::budget() / MIB) as u32;
+    request.extend_from_slice(&disk_mib.to_le_bytes());
     request.extend_from_slice(&resident_budget_mib.to_le_bytes());
     request.extend(units.flat_map(u16::to_le_bytes));
     request.extend_from_slice(literal.as_bytes());
@@ -1007,6 +1120,11 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
     let payload = bytes.strip_prefix(QUERY)?;
     let ([flags, low, high, literal_low, literal_high], payload) =
         payload.split_first_chunk::<5>()?;
+    let (disk_mib, payload) = payload.split_first_chunk::<4>()?;
+    let disk_mib = u32::from_le_bytes(*disk_mib);
+    if disk_mib > MAX_DISK_INDEX_GIB * 1024 {
+        return None;
+    }
     let (budget_mib, payload) = payload.split_first_chunk::<4>()?;
     let resident_budget = resident_budget_bytes(u32::from_le_bytes(*budget_mib))?;
     let count = usize::from(u16::from_le_bytes([*low, *high]));
@@ -1016,7 +1134,10 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
         return None;
     }
     let (path, literal) = payload.split_at_checked(count * 2)?;
-    if literal.len() != literal_bytes {
+    let (literal, watch_stamp) = literal.split_at_checked(literal_bytes)?;
+    if (!watch_stamp.is_empty() && kind != QueryKind::PrepareIndex)
+        || watch_stamp.len() > MAX_WATCH_STAMP
+    {
         return None;
     }
     let root = decode_path(path)?;
@@ -1038,8 +1159,9 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
             ..ListingOptions::default()
         },
         resident_budget,
-        #[cfg(feature = "search-perf")]
         kind,
+        disk_budget: u64::from(disk_mib) * MIB,
+        watch_stamp,
     })
 }
 
@@ -1196,7 +1318,7 @@ mod tests {
         malformed[..QUERY.len()].copy_from_slice(b"MFQ4");
         assert!(decode_request(&malformed).is_none());
         malformed = request.clone();
-        malformed[QUERY.len()] = PREPARED_EXACT_REQUEST << 1;
+        malformed[QUERY.len()] |= 1 << 7;
         assert!(decode_request(&malformed).is_none());
         malformed = request;
         malformed.push(0);
@@ -1204,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn mft_broker_resident_budget_is_bounded_and_unlimited_requires_test_opt_in() {
+    fn mft_broker_memory_budget_accepts_unlimited_and_rejects_other_out_of_range_values() {
         let root = Path::new(r"C:\");
         let options = ListingOptions::default();
         let maximum = *INDEX_MEMORY_PRESETS_MIB.last().unwrap();
@@ -1221,17 +1343,26 @@ mod tests {
             (maximum as usize).checked_mul(1_024 * 1_024)
         );
         assert_eq!(decode_budget(maximum + 1), None);
+        assert_eq!(decode_budget(u32::MAX - 1), None);
         assert!(
             encode_request(root, "name", true, options, maximum + 1, QueryKind::Preview).is_none()
         );
-        let unlimited = (cfg!(feature = "search-perf")
-            && std::env::var_os("ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY").is_some())
-        .then_some(usize::MAX);
-        assert_eq!(decode_budget(u32::MAX), unlimited);
-        assert_eq!(
-            encode_request(root, "name", true, options, u32::MAX, QueryKind::Preview).is_some(),
-            unlimited.is_some()
-        );
+        assert_eq!(decode_budget(u32::MAX), Some(usize::MAX));
+        for (kind, literal) in [
+            (QueryKind::Preview, "name"),
+            (QueryKind::Index, "name"),
+            (QueryKind::IndexPath, "name"),
+            (QueryKind::PrepareIndex, ""),
+        ] {
+            let mut request =
+                encode_request(root, literal, false, options, u32::MAX, kind).unwrap();
+            let disk_field = REQUEST_HEADER - 2 * size_of::<u32>();
+            request[disk_field..disk_field + size_of::<u32>()]
+                .copy_from_slice(&17_u32.to_le_bytes());
+            let decoded = decode_request(&request).unwrap();
+            assert_eq!(decoded.resident_budget, usize::MAX);
+            assert_eq!(decoded.disk_budget, 17 * MIB);
+        }
     }
 
     #[test]
@@ -1289,12 +1420,15 @@ mod tests {
         for malformed in ["", "two words", " padded", "name\0"] {
             assert!(encode_request(root, malformed, true, options, 0, QueryKind::Exact).is_none());
         }
-        for (term, budget) in [("two words", 0), ("name", 1), ("name\0", 0)] {
+        for (term, budget) in [("two words", 0), ("name", 1)] {
             let mut frame =
                 encode_request(root, term, false, options, budget, QueryKind::Preview).unwrap();
             frame[QUERY.len()] |= EXACT_REQUEST;
             assert!(decode_request(&frame).is_none());
         }
+        let mut nul = frame;
+        *nul.last_mut().unwrap() = 0;
+        assert!(decode_request(&nul).is_none());
     }
 
     #[cfg(feature = "search-perf")]

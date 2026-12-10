@@ -11,6 +11,25 @@ pub(super) struct Position {
     offset: i64,
 }
 
+#[cfg(windows)]
+impl Position {
+    pub(super) fn from_parts(id: u64, offset: i64) -> Self {
+        Self { id, offset }
+    }
+
+    pub(super) fn parts(self) -> (u64, i64) {
+        (self.id, self.offset)
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct NameChange {
+    pub(super) file: u64,
+    pub(super) parent: u64,
+    pub(super) reasons: u32,
+    pub(super) name: Vec<u16>,
+}
+
 pub(super) struct Change {
     pub(super) file: u64,
     pub(super) parent: u64,
@@ -29,7 +48,7 @@ pub(super) enum NameStability {
 #[cfg(all(windows, feature = "search-perf"))]
 pub(super) use windows_journal::{history_covers, leaf_parent_changes, name_stability};
 #[cfg(windows)]
-pub(super) use windows_journal::{position, read};
+pub(super) use windows_journal::{index_name_changes, position, read};
 
 #[cfg(not(windows))]
 pub(super) fn position(_: &Path) -> Option<Position> {
@@ -48,7 +67,6 @@ mod windows_journal {
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     };
 
-    #[cfg(any(test, feature = "search-perf"))]
     use std::time::{Duration, Instant};
     #[cfg(any(test, feature = "search-perf"))]
     use windows::Win32::{
@@ -59,7 +77,7 @@ mod windows_journal {
     };
     use windows::{
         Win32::{
-            Foundation::HANDLE,
+            Foundation::{GENERIC_READ, HANDLE},
             Storage::FileSystem::{
                 CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
                 FILE_TRAVERSE, OPEN_EXISTING,
@@ -67,8 +85,9 @@ mod windows_journal {
             System::{
                 IO::DeviceIoControl,
                 Ioctl::{
-                    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, USN_REASON_CLOSE,
-                    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE,
+                    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
+                    FSCTL_READ_USN_JOURNAL, USN_REASON_CLOSE, USN_REASON_FILE_CREATE,
+                    USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE,
                     USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
                     USN_REASON_REPARSE_POINT_CHANGE, USN_REASON_SECURITY_CHANGE,
                 },
@@ -79,16 +98,14 @@ mod windows_journal {
 
     #[cfg(any(test, feature = "search-perf"))]
     use super::NameStability;
-    use super::{Change, Path, Position};
+    use super::{Change, NameChange, Path, Position};
 
     const MAX_RECORDS: usize = 32_768;
-    #[cfg(any(test, feature = "search-perf"))]
     const MAX_STABILITY_TIME: Duration = Duration::from_millis(100);
     const DIRECTORY: u32 = 0x10;
     #[cfg(any(test, feature = "search-perf"))]
     const DATA_REASONS: u32 =
         USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION;
-    #[cfg(any(test, feature = "search-perf"))]
     const LEAF_NAME_REASONS: u32 = USN_REASON_FILE_CREATE
         | USN_REASON_FILE_DELETE
         | USN_REASON_RENAME_OLD_NAME
@@ -103,6 +120,10 @@ mod windows_journal {
         | USN_REASON_SECURITY_CHANGE;
 
     fn volume(root: &Path) -> Option<OwnedHandle> {
+        open_volume(root, FILE_TRAVERSE.0)
+    }
+
+    fn open_volume(root: &Path, access: u32) -> Option<OwnedHandle> {
         let drive = crate::browser::drive_letter(root)?;
         let path: Vec<u16> = format!(r"\\.\{}:", char::from(drive))
             .encode_utf16()
@@ -112,7 +133,7 @@ mod windows_journal {
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(path.as_ptr()),
-                FILE_TRAVERSE.0,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 None,
                 OPEN_EXISTING,
@@ -169,7 +190,6 @@ mod windows_journal {
         input
     }
 
-    #[cfg(any(test, feature = "search-perf"))]
     fn covers_window(before: Position, after: Position, (head, oldest): (Position, i64)) -> bool {
         before.id != 0
             && before.id == after.id
@@ -204,11 +224,63 @@ mod windows_journal {
         after: Position,
         stop: impl Fn() -> bool,
     ) -> NameStability {
-        match read_name_window(root, before, after, stop, stability_page) {
+        match read_name_window(root, before, after, false, stop, stability_page) {
             Some(true) => NameStability::Stable,
             Some(false) => NameStability::Changed,
             None => NameStability::Unavailable,
         }
+    }
+
+    /// Read namespace changes with names on the elevated side only. An empty
+    /// name is useful for invalidating the slot but cannot identify a bucket.
+    pub(in crate::search) fn index_name_changes(
+        root: &Path,
+        before: Position,
+        after: Position,
+        stop: impl Fn() -> bool,
+    ) -> Option<Vec<NameChange>> {
+        let mut changes = Vec::new();
+        read_name_window(
+            root,
+            before,
+            after,
+            true,
+            stop,
+            |bytes, start, end, remaining| {
+                checked_name_page(bytes, start, end, remaining, |record, shift| {
+                    let reasons = u32::from_le_bytes(value(record, 40 + shift)?);
+                    if reasons & (LEAF_NAME_REASONS | USN_REASON_HARD_LINK_CHANGE) == 0 {
+                        return Some(true);
+                    }
+                    let file = u64::from_le_bytes(value(record, 8)?);
+                    let parent =
+                        u64::from_le_bytes(value(record, if shift == 0 { 16 } else { 24 })?);
+                    if matches!(file, 0 | u64::MAX)
+                        || matches!(parent, 0 | u64::MAX)
+                        || (shift != 0
+                            && (value::<8>(record, 16)? != [0; 8]
+                                || value::<8>(record, 32)? != [0; 8]))
+                        || changes.len() >= 512
+                    {
+                        return None;
+                    }
+                    let offset = usize::from(u16::from_le_bytes(value(record, 58 + shift)?));
+                    let len = usize::from(u16::from_le_bytes(value(record, 56 + shift)?));
+                    let name = record.get(offset..offset + len)?;
+                    changes.push(NameChange {
+                        file,
+                        parent,
+                        reasons,
+                        name: name
+                            .chunks_exact(2)
+                            .map(|part| u16::from_le_bytes([part[0], part[1]]))
+                            .collect(),
+                    });
+                    Some(true)
+                })
+            },
+        )?
+        .then_some(changes)
     }
 
     /// Additional parent references to replay alongside an independently drained
@@ -222,17 +294,24 @@ mod windows_journal {
         stop: impl Fn() -> bool,
     ) -> Option<Vec<u64>> {
         let mut parents = Vec::new();
-        read_name_window(root, before, after, stop, |bytes, start, end, remaining| {
-            leaf_parent_page(bytes, start, end, remaining, &mut parents)
-        })?
+        read_name_window(
+            root,
+            before,
+            after,
+            false,
+            stop,
+            |bytes, start, end, remaining| {
+                leaf_parent_page(bytes, start, end, remaining, &mut parents)
+            },
+        )?
         .then_some(parents)
     }
 
-    #[cfg(any(test, feature = "search-perf"))]
     fn read_name_window(
         root: &Path,
         before: Position,
         after: Position,
+        names: bool,
         stop: impl Fn() -> bool,
         mut inspect: impl FnMut(&[u8], i64, i64, &mut usize) -> Option<(i64, bool)>,
     ) -> Option<bool> {
@@ -241,7 +320,11 @@ mod windows_journal {
         if expired() || before.id != after.id || before.offset > after.offset {
             return None;
         }
-        let volume = volume(root)?;
+        let (volume, ioctl) = if names {
+            (open_volume(root, GENERIC_READ.0)?, FSCTL_READ_USN_JOURNAL)
+        } else {
+            (volume(root)?, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL)
+        };
         if expired() || !covers_window(before, after, bounds(&volume)?) || expired() {
             return None;
         }
@@ -258,13 +341,7 @@ mod windows_journal {
                 return None;
             }
             input[..8].copy_from_slice(&cursor.to_le_bytes());
-            let used = call(
-                &volume,
-                FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
-                &input,
-                &mut output,
-            )
-            .ok()?;
+            let used = call(&volume, ioctl, &input, &mut output).ok()?;
             if expired() {
                 return None;
             }
@@ -338,7 +415,6 @@ mod windows_journal {
         })
     }
 
-    #[cfg(any(test, feature = "search-perf"))]
     fn checked_name_page(
         bytes: &[u8],
         start: i64,

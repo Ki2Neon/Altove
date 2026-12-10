@@ -25,23 +25,58 @@ pub(super) mod audit;
 mod broker;
 #[cfg(all(windows, feature = "search-perf"))]
 mod exact;
-#[cfg(all(windows, feature = "search-perf"))]
+#[cfg(windows)]
 mod fence;
+#[cfg(windows)]
+mod indexed;
+#[cfg(windows)]
+mod indexed_path;
 #[cfg(windows)]
 mod layout;
 #[cfg(windows)]
 mod matcher;
 #[cfg(windows)]
 mod namespace;
+#[cfg(windows)]
+mod posting_runs;
+#[cfg(windows)]
+mod posting_store;
+#[cfg(windows)]
+mod postings;
+#[cfg(windows)]
+mod protected;
 #[cfg(all(windows, feature = "search-perf"))]
 mod ranges;
 #[cfg(windows)]
 mod resident;
 #[cfg(windows)]
+mod verification;
+#[cfg(windows)]
 mod warm;
 
 #[cfg(windows)]
 pub(super) use broker::{available, request_access};
+
+#[cfg(windows)]
+pub(super) use indexed::{indexed_exact, indexed_path, prepare_indexed};
+
+#[cfg(not(windows))]
+pub(super) fn indexed_exact(
+    _: &Path,
+    _: ListingOptions,
+    _: &str,
+    _: bool,
+    _: Instant,
+    _: &dyn Fn() -> bool,
+) -> Option<Vec<crate::browser::Entry>> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(super) use indexed_exact as indexed_path;
+
+#[cfg(not(windows))]
+pub(super) fn prepare_indexed(_: PathBuf, _: ListingOptions) {}
 
 #[cfg(not(windows))]
 pub(super) fn request_access(_: isize) -> bool {
@@ -63,7 +98,10 @@ pub(super) fn release_access() {
 
 pub(super) fn clear_resident() {
     #[cfg(windows)]
-    native::clear_resident();
+    {
+        native::clear_resident();
+        indexed::clear();
+    }
     #[cfg(all(windows, feature = "search-perf"))]
     {
         let mut current = EXPERIMENT_PREPARATION.lock().unwrap();
@@ -107,9 +145,10 @@ pub(super) fn candidates(
 pub(super) use native::is_elevated;
 
 #[cfg(all(windows, feature = "search-perf"))]
-use native::{
-    AuditInventory, AuditName, audit_names, capture_resident, query_resident, replay_paths,
-};
+use native::{AuditInventory, audit_names, capture_resident, query_resident, replay_paths};
+
+#[cfg(all(windows, feature = "search-perf"))]
+use verification::VerifiedName as AuditName;
 
 #[cfg(all(windows, feature = "search-perf"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,7 +331,7 @@ pub(super) fn prepare_experimental(root: PathBuf, options: ListingOptions) {
                 direct_experiment_token()
                     .is_some_and(|token| exact::prepare(&pending.root, budget, &stop, token))
             } else {
-                broker::prepare_exact(&pending.root, options, &stop)
+                broker::prepare_exact(&pending.root, options, stop)
             } && !stop();
             pending.finish(ready, started.elapsed());
         });
@@ -444,6 +483,8 @@ mod native {
         core::PCWSTR,
     };
 
+    #[cfg(feature = "search-perf")]
+    use super::verification::VerifiedName as AuditName;
     use super::{
         ListingOptions, Path, PathBuf, layout,
         matcher::Needle,
@@ -489,14 +530,6 @@ mod native {
         }
         .ok()?;
         Some(written as usize == size_of::<TOKEN_ELEVATION>() && elevation.TokenIsElevated != 0)
-    }
-
-    #[cfg(feature = "search-perf")]
-    pub(in crate::search) struct AuditName {
-        pub(in crate::search) relative: PathBuf,
-        pub(in crate::search) file_ref: u64,
-        pub(in crate::search) parent_ref: u64,
-        pub(in crate::search) attributes: u32,
     }
 
     #[cfg(feature = "search-perf")]
@@ -1170,6 +1203,72 @@ mod native {
     struct Volume {
         handle: OwnedHandle,
         key: u64,
+    }
+
+    pub(super) struct IndexedVolume {
+        volume: Volume,
+        scope_path: PathBuf,
+    }
+
+    impl IndexedVolume {
+        pub(super) fn open(
+            root: &Path,
+            scope: &crate::search::local_directory::MftScope,
+        ) -> Option<Self> {
+            let (drive, scope_path) = split_scope(root)?;
+            if crate::search::local_directory::mft_scope_binding(root).as_ref() != Some(scope) {
+                return None;
+            }
+            Some(Self {
+                volume: open_ntfs_volume_at(root, drive, Some(&scope.volume_device))?,
+                scope_path,
+            })
+        }
+
+        pub(super) fn scan(
+            &self,
+            ranges: &[(u64, u64)],
+            stop: &dyn Fn() -> bool,
+            visit: impl FnMut(layout::LayoutName<'_>) -> bool,
+        ) -> bool {
+            use windows::Win32::System::Ioctl::FILE_REFERENCE_RANGE;
+
+            let result = if ranges.is_empty() {
+                layout::scan(&self.volume.handle, stop, visit)
+            } else {
+                let ranges = ranges
+                    .iter()
+                    .map(|&(first, last)| FILE_REFERENCE_RANGE {
+                        StartingFileReferenceNumber: first,
+                        EndingFileReferenceNumber: last,
+                    })
+                    .collect::<Vec<_>>();
+                layout::scan_ranges(&self.volume.handle, &ranges, stop, visit)
+            };
+            matches!(result, Ok(layout::ScanOutcome::Complete))
+        }
+
+        pub(super) fn relative_name(
+            &self,
+            record: &layout::LayoutName<'_>,
+            scratch: &mut Vec<u16>,
+        ) -> Option<Option<PathBuf>> {
+            let parent = relative_parent(
+                HANDLE(self.volume.handle.as_raw_handle()),
+                record.parent_ref,
+                scratch,
+                FILE_READ_ATTRIBUTES.0,
+            )?;
+            let Ok(parent) = parent.strip_prefix(&self.scope_path) else {
+                return Some(None);
+            };
+            let units = || wide_units(record.name_bytes());
+            ordinary_name(units()).then(|| {
+                scratch.clear();
+                scratch.extend(units());
+                Some(parent.join(OsString::from_wide(scratch)))
+            })
+        }
     }
 
     fn open_ntfs_volume(root: &Path, drive: u8) -> Option<Volume> {

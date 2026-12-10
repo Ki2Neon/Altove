@@ -19,7 +19,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "search-perf")]
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_NOTIFY_EXTENDED_INFORMATION,
     ReadDirectoryChangesExW, ReadDirectoryNotifyExtendedInformation,
@@ -56,7 +55,6 @@ pub(super) struct ChangeBatch {
     pub(super) paths: Vec<PathBuf>,
 }
 
-#[cfg(feature = "search-perf")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LeafAction {
     Added,
@@ -65,7 +63,6 @@ pub(super) enum LeafAction {
     RenameNew,
 }
 
-#[cfg(feature = "search-perf")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LeafNameChange {
     pub(super) file: u64,
@@ -73,15 +70,14 @@ pub(super) struct LeafNameChange {
     pub(super) action: LeafAction,
 }
 
-#[cfg(feature = "search-perf")]
 pub(super) struct LeafPathChange {
+    #[cfg(feature = "search-perf")]
     pub(super) path: PathBuf,
     pub(super) identity: LeafNameChange,
 }
 
 pub(super) enum Notification {
     Paths(ChangeBatch),
-    #[cfg(feature = "search-perf")]
     LeafNames(Vec<LeafPathChange>),
 }
 
@@ -96,7 +92,6 @@ struct Signals {
 pub(super) struct Watch {
     signals: Arc<Signals>,
     thread: Option<JoinHandle<()>>,
-    #[cfg(any(test, feature = "search-perf"))]
     directory_identity: (u64, [u8; 16]),
 }
 
@@ -122,7 +117,6 @@ impl Watch {
         })
     }
 
-    #[cfg(feature = "search-perf")]
     pub(super) fn start_leaf_names(
         root: &Path,
         emit: impl Fn(Option<Vec<LeafNameChange>>) + Send + Sync + 'static,
@@ -197,7 +191,6 @@ impl Watch {
         let watch = Self {
             signals,
             thread: Some(thread),
-            #[cfg(any(test, feature = "search-perf"))]
             directory_identity,
         };
         ready
@@ -210,12 +203,10 @@ impl Watch {
             .then_some(watch)
     }
 
-    #[cfg(any(test, feature = "search-perf"))]
     pub(super) fn watches_directory(&self, identity: (u64, [u8; 16])) -> bool {
         self.directory_identity == identity
     }
 
-    #[cfg(feature = "search-perf")]
     pub(super) fn watches_ntfs_directory(&self, (volume, file): (u64, u64)) -> bool {
         let mut identifier = [0; 16];
         identifier[..8].copy_from_slice(&file.to_le_bytes());
@@ -294,7 +285,6 @@ struct Subscription {
     completion: OwnedHandle,
     filter: FILE_NOTIFY_CHANGE,
     subtree: bool,
-    #[cfg(feature = "search-perf")]
     extended: bool,
     #[cfg(feature = "search-perf")]
     classified: bool,
@@ -309,14 +299,12 @@ impl Subscription {
         )
     }
 
-    #[cfg(feature = "search-perf")]
     fn leaf_names(root: &Path) -> Option<Self> {
         let mut names = Self::open(root, FILE_NOTIFY_CHANGE_FILE_NAME, true)?;
         names.extended = true;
         Some(names)
     }
 
-    #[cfg(feature = "search-perf")]
     fn structure(root: &Path) -> Option<Self> {
         Self::open(
             root,
@@ -346,7 +334,6 @@ impl Subscription {
             completion: event(true)?,
             filter,
             subtree,
-            #[cfg(feature = "search-perf")]
             extended: false,
             #[cfg(feature = "search-perf")]
             classified: false,
@@ -396,7 +383,6 @@ impl Pending {
         let filter = self.subscription.filter;
         let state = Some(self.request.as_mut() as *mut OVERLAPPED);
         // Both allocations remain in place until completion or drained cancellation.
-        #[cfg(feature = "search-perf")]
         if self.subscription.extended {
             return unsafe {
                 ReadDirectoryChangesExW(
@@ -434,7 +420,6 @@ impl Pending {
         }
         // All words are initialized, and completion bounded the valid bytes.
         let bytes = unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast(), size) };
-        #[cfg(feature = "search-perf")]
         if self.subscription.extended {
             return decode_leaf_names(bytes).map(Notification::LeafNames);
         }
@@ -557,7 +542,6 @@ fn relative_name(bytes: &[u8]) -> Option<PathBuf> {
     Some(OsString::from_wide(&wide).into())
 }
 
-#[cfg(feature = "search-perf")]
 fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafPathChange>> {
     use std::mem::offset_of;
 
@@ -602,8 +586,10 @@ fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafPathChange>> {
             return None;
         }
         // NTFS may report an 8.3 alias. The parent ID selects the live listing.
+        let _name = relative_name(tail.get(..name_len)?)?;
         changes.push(LeafPathChange {
-            path: relative_name(tail.get(..name_len)?)?,
+            #[cfg(feature = "search-perf")]
+            path: _name,
             identity: LeafNameChange {
                 file,
                 parent,
@@ -660,7 +646,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "search-perf")]
     #[test]
     fn extended_leaf_notifications_keep_ids_and_reject_invalid_records() {
         use std::mem::offset_of;
@@ -698,8 +683,11 @@ mod tests {
         );
         old.extend_from_slice(&new);
         let decoded = decode_leaf_names(&old).unwrap();
-        assert_eq!(decoded[0].path, Path::new(r"long\FILEAB~1.TXT"));
-        assert_eq!(decoded[1].path, Path::new(r"別\長い名前.txt"));
+        #[cfg(feature = "search-perf")]
+        {
+            assert_eq!(decoded[0].path, Path::new(r"long\FILEAB~1.TXT"));
+            assert_eq!(decoded[1].path, Path::new(r"別\長い名前.txt"));
+        }
         assert_eq!(
             decoded
                 .into_iter()
@@ -735,6 +723,42 @@ mod tests {
         for name in [r"C:\absolute", r"a\..\escape", r"\rooted", "a:stream"] {
             assert!(decode_leaf_names(&record(name, FILE_ACTION_ADDED.0, 20, 9, 0)).is_none());
         }
+    }
+
+    #[test]
+    fn extended_leaf_watch_delivers_ntfs_file_identity() {
+        let root = std::env::temp_dir().join(format!("altove-leaf-watch-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("new.txt");
+        let (send, receive) = flume::bounded(8);
+        let watch = Watch::start_leaf_names(&root, move |batch| {
+            let _ = send.try_send(batch);
+        })
+        .unwrap();
+        let (_, parent) = super::super::local_directory::mft_scope_identity(&root).unwrap();
+        fs::write(&file, []).unwrap();
+        let identity = super::super::local_directory::file_id(&file).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut observed = false;
+        while let Ok(batch) = receive.recv_deadline(deadline) {
+            if batch.is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.file == identity
+                        && item.parent == parent
+                        && item.action == LeafAction::Added
+                })
+            }) {
+                observed = true;
+                break;
+            }
+        }
+        drop(watch);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
+        assert!(
+            observed,
+            "the NTFS leaf notification must report stable file and parent IDs"
+        );
     }
 
     #[test]

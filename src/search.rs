@@ -31,6 +31,7 @@ mod disk_index;
 #[cfg(windows)]
 mod filtered_watch;
 mod journal;
+mod live_tree;
 mod local_directory;
 mod merged_rows;
 mod mft;
@@ -57,9 +58,19 @@ pub(crate) fn run_mft_audit(
     let _ = mft::audit::run_worker(arguments);
 }
 
-pub(crate) const DEFAULT_INDEX_MEMORY_MIB: u32 = 180;
-pub(crate) const INDEX_MEMORY_PRESETS_MIB: &[u32] =
-    &[180, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768];
+pub(crate) const DEFAULT_INDEX_MEMORY_MIB: u32 = 0;
+const MIN_BOUNDED_INDEX_MEMORY_MIB: u32 = 180;
+pub(crate) const INDEX_MEMORY_PRESETS_MIB: &[u32] = &[
+    0,
+    MIN_BOUNDED_INDEX_MEMORY_MIB,
+    512,
+    1_024,
+    2_048,
+    4_096,
+    8_192,
+    16_384,
+    32_768,
+];
 pub(crate) const DEFAULT_DISK_INDEX_GIB: u32 = 4;
 pub(crate) const MAX_DISK_INDEX_GIB: u32 = 32;
 static RESIDENT_WATCH_PREFERENCE: AtomicBool = AtomicBool::new(false);
@@ -80,9 +91,7 @@ pub(crate) fn set_backend(backend: SearchBackend) {
         if !enabled {
             mft::release_access();
         }
-        if INDEX_MEMORY_MIB.load(Ordering::Relaxed) >= MIN_MFT_RESIDENT_TOTAL_MIB {
-            notify_index_memory_change();
-        }
+        notify_index_memory_change();
     }
 }
 
@@ -181,6 +190,11 @@ fn search_performance_trace() -> bool {
     *ENABLED
 }
 
+#[cfg(all(windows, not(feature = "search-perf")))]
+fn search_performance_trace() -> bool {
+    false
+}
+
 #[cfg(feature = "search-perf")]
 pub(crate) fn perf_requested_query(query: &str) -> bool {
     static EXPECTED: LazyLock<Option<std::ffi::OsString>> =
@@ -253,6 +267,7 @@ pub(crate) fn saving_disk_index() -> bool {
 
 const MIB: usize = 1_024 * 1_024;
 const MIN_MFT_RESIDENT_TOTAL_MIB: u32 = 512;
+const MFT_POSTING_MIN_MIB: u32 = 16;
 static INDEX_MEMORY_MIB: AtomicU32 = AtomicU32::new(DEFAULT_INDEX_MEMORY_MIB);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,14 +278,18 @@ struct IndexMemoryLimits {
 }
 
 pub(crate) fn normalize_index_memory_mib(mib: u32) -> u32 {
-    mib.clamp(
-        DEFAULT_INDEX_MEMORY_MIB,
-        INDEX_MEMORY_PRESETS_MIB[INDEX_MEMORY_PRESETS_MIB.len() - 1],
-    )
+    if mib == 0 {
+        0
+    } else {
+        mib.clamp(
+            MIN_BOUNDED_INDEX_MEMORY_MIB,
+            INDEX_MEMORY_PRESETS_MIB[INDEX_MEMORY_PRESETS_MIB.len() - 1],
+        )
+    }
 }
 
 fn split_index_memory(mib: u32, mft_enabled: bool, unlimited: bool) -> (IndexMemoryLimits, u32) {
-    if unlimited {
+    if unlimited || mib == 0 {
         return (
             IndexMemoryLimits {
                 catalogue: usize::MAX,
@@ -285,8 +304,12 @@ fn split_index_memory(mib: u32, mft_enabled: bool, unlimited: bool) -> (IndexMem
     let candidate_memory = total - catalogue;
     // Leave the catalogue's budget intact. At higher budgets, share candidate
     // memory with the MFT inventory, rounded down to whole MiB for the broker.
-    let mft_mib = if mft_enabled && mib >= MIN_MFT_RESIDENT_TOTAL_MIB {
-        (candidate_memory / (2 * MIB)) as u32
+    let mft_mib = if mft_enabled {
+        if mib >= MIN_MFT_RESIDENT_TOTAL_MIB {
+            (candidate_memory / (2 * MIB)) as u32
+        } else {
+            MFT_POSTING_MIN_MIB
+        }
     } else {
         0
     };
@@ -325,6 +348,14 @@ fn index_memory_limits() -> IndexMemoryLimits {
 }
 
 pub(in crate::search) fn mft_resident_budget_mib() -> u32 {
+    let mib = INDEX_MEMORY_MIB.load(Ordering::Relaxed);
+    if mib == 0 || mib >= MIN_MFT_RESIDENT_TOTAL_MIB || unlimited_index_memory() {
+        return mft_posting_budget_mib();
+    }
+    0
+}
+
+pub(in crate::search) fn mft_posting_budget_mib() -> u32 {
     current_index_memory().1
 }
 
@@ -349,9 +380,9 @@ fn notify_index_memory_change() {
 
 pub(crate) fn set_index_memory_mib(mib: u32) {
     let mib = normalize_index_memory_mib(mib);
-    let before = mft_resident_budget_mib();
+    let before = mft_posting_budget_mib();
     if INDEX_MEMORY_MIB.swap(mib, Ordering::Relaxed) != mib {
-        if mft_resident_budget_mib() != before {
+        if mft_posting_budget_mib() != before {
             mft::clear_resident();
         }
         notify_index_memory_change();
@@ -579,7 +610,23 @@ pub(crate) fn prepare_nested(root: PathBuf, options: ListingOptions) {
             return;
         }
     }
+    if mft_preview_enabled() && mft_access_available() {
+        mft::prepare_indexed(root, options);
+        return;
+    }
+    if stream_volume_scope(&root) {
+        return;
+    }
     catalogue::prewarm(root, options);
+}
+
+fn stream_volume_scope(root: &Path) -> bool {
+    root.is_absolute()
+        && root.parent().is_none()
+        && index_memory_limits().catalogue
+            <= split_index_memory(MIN_BOUNDED_INDEX_MEMORY_MIB, false, false)
+                .0
+                .catalogue
 }
 
 pub(crate) fn prepare_saved_volume(root: &Path, options: ListingOptions) {
@@ -863,7 +910,8 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
                 let saved = disk_index::preview_available(root, *options);
                 let mft = request.spec.target == Target::Name
                     && mft_preview_enabled()
-                    && mft_access_available();
+                    && mft_access_available()
+                    && !wants_posting_index(&request);
                 let preview = (saved != disk_index::SavedPreview::None
                     || (mft && !suppress_mft_preview))
                     .then(|| {
@@ -875,7 +923,8 @@ fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
                         )
                     })
                     .flatten();
-                (preview, saved != disk_index::SavedPreview::Index || mft)
+                let live = saved != disk_index::SavedPreview::Index || mft || preview.is_none();
+                (preview, live)
             }
             _ => (None, false),
         };
@@ -982,6 +1031,21 @@ impl Reporter<'_> {
     }
 }
 
+fn wants_posting_index(request: &Request) -> bool {
+    if !mft_preview_enabled() || !mft_access_available() {
+        return false;
+    }
+    #[cfg(all(windows, feature = "search-perf"))]
+    if mft_experiment_mode().is_some() {
+        return false;
+    }
+    matches!(request.spec.target, Target::Name | Target::Path)
+        && request.spec.filter.is_empty()
+        && !request.options.regex
+        && !request.options.whole_word
+        && matches!(request.source, Source::Tree { .. })
+}
+
 fn execute(
     request: &Request,
     remote: bool,
@@ -1035,6 +1099,42 @@ fn execute(
             });
         }
     };
+    if !remote
+        && wants_posting_index(request)
+        && let Source::Tree { root, options } = &request.source
+        && matches!(&prepared, Prepared::Name(MatchPlan::Terms { .. }))
+    {
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(750);
+        let cancelled = || request.cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline;
+        let exact = if request.spec.target == Target::Path {
+            mft::indexed_path
+        } else {
+            mft::indexed_exact
+        };
+        if let Some(entries) = exact(
+            root,
+            *options,
+            &query,
+            request.options.match_case,
+            deadline,
+            &cancelled,
+        )
+        .filter(|_| !cancelled())
+        {
+            #[cfg(feature = "search-perf")]
+            if search_performance_trace() && perf_requested_query(&request.query) {
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                let count = entries.len();
+                eprintln!("altove_perf search_mft_posting_final {elapsed:.3} {count}");
+                eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {count}");
+            }
+            return Some(Outcome {
+                entries,
+                ..Outcome::default()
+            });
+        }
+    }
     #[cfg(all(windows, feature = "search-perf"))]
     if !remote
         && checkpoint_projection_enabled()
@@ -1093,7 +1193,7 @@ fn execute(
         && let Prepared::Name(plan) = &prepared
         && let Some(path) = path_query::AnchoredPath::parse(&query, !request.options.match_case)
     {
-        let result = rank_tree(request, plan, Some(&path), false, report)?;
+        let result = rank_tree(request, plan, Some(&path), false, false, report)?;
         return (!request.cancelled.load(Ordering::Relaxed)).then_some(result);
     }
     #[cfg(feature = "search-perf")]
@@ -1106,7 +1206,14 @@ fn execute(
             delta: None,
             restored: false,
         }),
-        Source::Tree { root, options } if !remote => {
+        Source::Tree { root, options }
+            if !remote
+                && (!matches!(&prepared, Prepared::Name(_))
+                    || !stream_volume_scope(root)
+                    || catalogue::ready_entries(root, *options).is_some()
+                    || (resident_watch::enabled()
+                        && disk_index::has_catalogue_checkpoint(root, *options))) =>
+        {
             #[cfg(all(windows, feature = "search-perf"))]
             let started_preview = mft_head_start
                 .as_ref()
@@ -1160,7 +1267,9 @@ fn execute(
         (prepared, Some(cached)) => {
             search_cached(request, prepared, &query, cached, remote, report)?
         }
-        (Prepared::Name(plan), None) => rank_tree(request, &plan, None, !remote, report)?,
+        (Prepared::Name(plan), None) => {
+            rank_tree(request, &plan, None, !remote, allow_live_preview, report)?
+        }
         (Prepared::Content(query), None) => {
             let mut search = ContentSearch::new(request, *query, remote);
             search.tree(report)?
@@ -1199,7 +1308,7 @@ fn execute(
         if !verified {
             catalogue::invalidate(root);
             let plan = MatchPlan::new(&query, request.options).ok()?;
-            result = rank_tree(request, &plan, None, true, report)?;
+            result = rank_tree(request, &plan, None, true, allow_live_preview, report)?;
             #[cfg(feature = "search-perf")]
             {
                 fallback_ms = perf_lap(&mut phase);
@@ -1667,157 +1776,6 @@ fn tree_folder(entry: &Entry) -> bool {
     entry.kind == EntryKind::Directory && !entry.metadata.is_reparse_point()
 }
 
-const LOCAL_DIRECTORY_PAGE: usize = 128;
-
-struct LocalDirectory {
-    stream: Option<local_directory::LocalDirectory>,
-    entries: VecDeque<io::Result<Entry>>,
-    scheduled: bool,
-}
-
-impl LocalDirectory {
-    fn open(path: &Path) -> io::Result<Self> {
-        Ok(Self {
-            stream: Some(local_directory::read(path)?),
-            entries: VecDeque::new(),
-            scheduled: false,
-        })
-    }
-
-    fn fill(&mut self, options: ListingOptions, cancelled: &AtomicBool, count: usize) {
-        self.scheduled = false;
-        for _ in 0..count {
-            if cancelled.load(Ordering::Relaxed) {
-                break;
-            }
-            match self.stream.as_mut().and_then(Iterator::next) {
-                Some(Ok(entry)) if visible_tree_entry(&entry, options) => {
-                    self.entries.push_back(Ok(entry));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    self.entries.push_back(Err(error));
-                    self.stream = None;
-                    break;
-                }
-                None => {
-                    self.stream = None;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-fn walk_local_tree(
-    root: &Path,
-    options: ListingOptions,
-    cancelled: &AtomicBool,
-    pool: &rayon::ThreadPool,
-    mut visit: impl FnMut(usize, Entry),
-) -> Option<Coverage> {
-    let first = match LocalDirectory::open(root) {
-        Ok(directory) => directory,
-        Err(error) => return Some(Coverage::unavailable(root, &error)),
-    };
-    let slots = pool.current_num_threads().saturating_mul(2);
-    let mut stack = vec![first];
-    let mut prefetched = HashMap::new();
-    let mut order = 0;
-    let mut issues = TreeReadIssues::default();
-
-    while !stack.is_empty() {
-        if cancelled.load(Ordering::Relaxed) {
-            return None;
-        }
-        // Each live page owns at most LOCAL_DIRECTORY_PAGE entries. Keep the
-        // combined read-ahead bounded even if the tree has many nested branches.
-        let last = stack.last().unwrap();
-        let empty = last.entries.is_empty();
-        let available = if empty || !last.scheduled {
-            let buffered = stack
-                .iter()
-                .filter(|folder| !folder.entries.is_empty())
-                .count();
-            slots.saturating_sub(prefetched.len() + buffered + usize::from(empty))
-        } else {
-            0
-        };
-        let folder = stack.last_mut().unwrap();
-        if folder.entries.is_empty() {
-            if folder.stream.is_none() {
-                stack.pop();
-                continue;
-            }
-            let count = if available == 0 {
-                1
-            } else {
-                LOCAL_DIRECTORY_PAGE
-            };
-            folder.fill(options, cancelled, count);
-            if folder.entries.is_empty() {
-                continue;
-            }
-        }
-        if !folder.scheduled {
-            // The current page takes a slot. Keep later sibling pages bounded
-            // while the coordinator visits children in filesystem order.
-            let count = available.min(pool.current_num_threads());
-            let paths: Vec<_> = folder
-                .entries
-                .iter()
-                .filter_map(|entry| entry.as_ref().ok())
-                .filter(|entry| tree_folder(entry) && !prefetched.contains_key(&entry.path))
-                .map(|entry| entry.path.clone())
-                .take(count)
-                .collect();
-            if paths.len() >= 2 {
-                let pages: Vec<_> = pool.install(|| {
-                    paths
-                        .into_par_iter()
-                        .map(|path| {
-                            let page = LocalDirectory::open(&path).map(|mut directory| {
-                                directory.fill(options, cancelled, LOCAL_DIRECTORY_PAGE);
-                                directory
-                            });
-                            (path, page)
-                        })
-                        .collect()
-                });
-                prefetched.extend(pages);
-            }
-            folder.scheduled = true;
-        }
-        let result = folder.entries.pop_front().unwrap();
-        if folder.entries.is_empty() {
-            folder.entries = VecDeque::new();
-        }
-        let entry = match result {
-            Ok(entry) => entry,
-            Err(error) => {
-                if stack.len() == 1 {
-                    issues.record_failure(&error);
-                } else {
-                    issues.record(&error);
-                }
-                continue;
-            }
-        };
-        if tree_folder(&entry) {
-            let child = prefetched
-                .remove(&entry.path)
-                .unwrap_or_else(|| LocalDirectory::open(&entry.path));
-            match child {
-                Ok(directory) => stack.push(directory),
-                Err(error) => issues.record(&error),
-            }
-        }
-        visit(order, entry);
-        order += 1;
-    }
-    Some(issues.finish())
-}
-
 #[derive(Default)]
 struct TreeReadIssues {
     denied: usize,
@@ -1826,6 +1784,14 @@ struct TreeReadIssues {
 }
 
 impl TreeReadIssues {
+    fn merge(&mut self, other: Self) {
+        self.denied += other.denied;
+        self.failures += other.failures;
+        if self.first_failure.is_none() {
+            self.first_failure = other.first_failure;
+        }
+    }
+
     fn record(&mut self, error: &io::Error) {
         if error.kind() == io::ErrorKind::PermissionDenied {
             self.denied += 1;
@@ -1863,11 +1829,19 @@ fn rank_tree(
     plan: &MatchPlan,
     path: Option<&path_query::AnchoredPath>,
     local: bool,
+    allow_preview: bool,
     report: &mut Reporter<'_>,
 ) -> Option<Outcome> {
     let Source::Tree { root, options } = &request.source else {
         return None;
     };
+    if local
+        && path.is_none()
+        && catalogue::fixed_drive(root)
+        && let Some(pool) = catalogue::directory_pool()
+    {
+        return live_tree::rank(request, plan, root, *options, pool, allow_preview, report);
+    }
     let mut wave = Vec::new();
     let mut start = 0;
     let mut wave_size = RANK_CHUNK;
@@ -1891,24 +1865,7 @@ fn rank_tree(
         }
         Some(())
     };
-    let local_scope = local && path.is_none() && catalogue::fixed_drive(root);
-    let local_pool = local_scope.then(catalogue::directory_pool).flatten();
-    let mut disk = local_scope
-        .then(|| catalogue::DiskStream::start(root, *options))
-        .flatten();
-    let rank_wave = local_pool
-        .and_then(|_| search_pool(PARALLEL_THRESHOLD))
-        .map_or(PARALLEL_THRESHOLD, |pool| {
-            pool.current_num_threads()
-                .saturating_mul(RANK_CHUNK)
-                .max(PARALLEL_THRESHOLD)
-        });
     let visit = |index, entry| {
-        if let Some(stream) = disk.as_mut()
-            && !stream.record(&entry)
-        {
-            disk = None;
-        }
         if wave.is_empty() {
             start = index;
         }
@@ -1916,7 +1873,7 @@ fn rank_tree(
         if wave.len() == wave_size {
             let _ = flush(&wave, start, &mut top);
             wave.clear();
-            wave_size = rank_wave;
+            wave_size = PARALLEL_THRESHOLD;
             if !top.is_empty() {
                 report.batch(|| Outcome {
                     entries: top.ordered().into_iter().cloned().collect(),
@@ -1926,18 +1883,9 @@ fn rank_tree(
         }
         (report.progress)(index + 1);
     };
-    let coverage = if let Some(pool) = local_pool {
-        walk_local_tree(root, *options, &request.cancelled, pool, visit)
-    } else {
-        walk_tree(root, *options, &request.cancelled, path, visit)
-    }?;
+    let coverage = walk_tree(root, *options, &request.cancelled, path, visit)?;
     if !wave.is_empty() {
         flush(&wave, start, &mut top)?;
-    }
-    if !request.cancelled.load(Ordering::Relaxed)
-        && let Some(disk) = disk
-    {
-        disk.finish(coverage.is_partial());
     }
     Some(Outcome {
         entries: top.finish().collect(),
@@ -2480,26 +2428,26 @@ impl RowOrder {
     }
 }
 
-struct Ranked<T> {
-    rank: Rank,
+struct Ranked<T, Priority = Rank> {
+    rank: Priority,
     value: T,
 }
 
-impl<T> PartialEq for Ranked<T> {
+impl<T, Priority: Ord> PartialEq for Ranked<T, Priority> {
     fn eq(&self, other: &Self) -> bool {
         self.rank == other.rank
     }
 }
 
-impl<T> Eq for Ranked<T> {}
+impl<T, Priority: Ord> Eq for Ranked<T, Priority> {}
 
-impl<T> PartialOrd for Ranked<T> {
+impl<T, Priority: Ord> PartialOrd for Ranked<T, Priority> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<T> Ord for Ranked<T> {
+impl<T, Priority: Ord> Ord for Ranked<T, Priority> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.rank.cmp(&other.rank)
     }
@@ -2720,11 +2668,11 @@ fn is_whole_word(name: &str, start: usize, end: usize) -> bool {
         && !name[end..].chars().next().is_some_and(word_char)
 }
 
-struct Top<T> {
-    best: BinaryHeap<Reverse<Ranked<T>>>,
+struct Top<T, Priority = Rank> {
+    best: BinaryHeap<Reverse<Ranked<T, Priority>>>,
 }
 
-impl<T> Top<T> {
+impl<T, Priority: Ord> Top<T, Priority> {
     fn new() -> Self {
         Self {
             best: BinaryHeap::with_capacity(RESULT_LIMIT + 1),
@@ -2739,7 +2687,7 @@ impl<T> Top<T> {
         self.best.is_empty()
     }
 
-    fn insert(&mut self, rank: Rank, value: T) {
+    fn insert(&mut self, rank: Priority, value: T) {
         if self.best.len() < RESULT_LIMIT {
             self.best.push(Reverse(Ranked { rank, value }));
         } else if self.best.peek().is_some_and(|worst| worst.0.rank < rank) {
@@ -2756,7 +2704,7 @@ impl<T> Top<T> {
 
     fn ordered(&self) -> Vec<&T> {
         let mut ranked: Vec<_> = self.best.iter().map(|Reverse(item)| item).collect();
-        ranked.sort_unstable_by_key(|item| Reverse(item.rank));
+        ranked.sort_unstable_by(|left, right| right.rank.cmp(&left.rank));
         ranked.into_iter().map(|item| &item.value).collect()
     }
 }
@@ -2786,24 +2734,26 @@ mod tests {
     }
 
     #[test]
-    fn mft_inventory_memory_has_an_explicit_opt_in_boundary_and_perf_override() {
-        for mib in [DEFAULT_INDEX_MEMORY_MIB, MIN_MFT_RESIDENT_TOTAL_MIB - 1] {
-            assert_eq!(
-                split_index_memory(mib, true, false),
-                split_index_memory(mib, false, false)
-            );
+    fn mft_posting_memory_has_a_minimum_and_perf_override() {
+        for mib in [MIN_BOUNDED_INDEX_MEMORY_MIB, MIN_MFT_RESIDENT_TOTAL_MIB - 1] {
+            assert_eq!(split_index_memory(mib, true, false).1, MFT_POSTING_MIN_MIB);
         }
         assert_eq!(
             split_index_memory(MIN_MFT_RESIDENT_TOTAL_MIB, true, false).1,
             113
         );
-        let (directory, no_reservation) = split_index_memory(DEFAULT_INDEX_MEMORY_MIB, false, true);
-        let (mft, unlimited) = split_index_memory(DEFAULT_INDEX_MEMORY_MIB, true, true);
+        let (directory, no_reservation) =
+            split_index_memory(DEFAULT_INDEX_MEMORY_MIB, false, false);
+        let (mft, unlimited) = split_index_memory(DEFAULT_INDEX_MEMORY_MIB, true, false);
         assert_eq!(no_reservation, 0);
         assert_eq!(unlimited, u32::MAX);
         assert_eq!(mft, directory);
         assert_eq!(mft.candidate_cache, usize::MAX);
         assert_eq!(mft.candidate_build, usize::MAX);
+        assert_eq!(
+            split_index_memory(MIN_BOUNDED_INDEX_MEMORY_MIB, true, true),
+            (mft, unlimited)
+        );
     }
 
     fn add(ranking: &mut Top<usize>, mode: &mut MatchMode<'_>, index: usize, name: &str) {
@@ -3079,47 +3029,68 @@ mod tests {
 
     #[test]
     fn local_direct_search_preserves_streaming_dfs_order_and_cancels() {
-        let root =
-            std::env::temp_dir().join(format!("altove-local-direct-search-{}", std::process::id()));
-        for name in ["first", "second", "third", "fourth"] {
-            let folder = root.join(name).join("nested");
+        let root = std::env::temp_dir().join(format!("altove-local-tree-{}", std::process::id()));
+        for branch in ["first", "second", "third", "fourth"] {
+            let folder = root.join(branch).join("nested");
             fs::create_dir_all(&folder).unwrap();
             fs::write(folder.join("equal.txt"), b"fixture").unwrap();
         }
-        let wide = root.join("first");
-        for row in 0..=LOCAL_DIRECTORY_PAGE {
-            fs::write(wide.join(format!("entry-{row:03}.txt")), b"fixture").unwrap();
+        for row in 0..=128 {
+            fs::write(
+                root.join("first").join(format!("equal-{row:03}.txt")),
+                b"fixture",
+            )
+            .unwrap();
         }
-        let requested = AtomicBool::new(false);
         let options = ListingOptions::default();
+        let mut request = Request {
+            key: RequestKey {
+                view: 0,
+                generation: 0,
+            },
+            query_generation: 0,
+            query: "equal".into(),
+            options: Options::default(),
+            spec: Spec::default(),
+            listing_root: None,
+            source: Source::Tree {
+                root: root.clone(),
+                options,
+            },
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()
             .unwrap();
-        let mut serial = Vec::new();
-        let mut parallel = Vec::new();
-        let stable_row = |order, row: Entry| (order, row.path, row.kind, row.metadata.size);
-        let expected_coverage = scan_tree(&root, options, &requested, |order, row| {
-            serial.push(stable_row(order, row))
-        });
-        let actual_coverage = walk_local_tree(&root, options, &requested, &pool, |order, row| {
-            parallel.push(stable_row(order, row))
-        });
-        assert_eq!(actual_coverage, expected_coverage);
-        assert_eq!(parallel.len(), serial.len());
-        for (actual, expected) in parallel.iter().zip(&serial) {
-            assert_eq!(actual, expected);
+        let mut report = Reporter {
+            progress: &mut |_| {},
+            batch: &mut |_| {},
+            last_batch: None,
+        };
+        for (target, query) in [(Target::Name, "equal"), (Target::Path, "nested equal")] {
+            request.spec.target = target;
+            request.query = query.into();
+            let plan = MatchPlan::new(query, request.options).unwrap();
+            let expected = rank_tree(&request, &plan, None, false, false, &mut report).unwrap();
+            let actual =
+                live_tree::rank(&request, &plan, &root, options, &pool, true, &mut report).unwrap();
+            assert_eq!(actual.coverage, expected.coverage);
+            assert_eq!(actual.entries, expected.entries);
         }
 
-        let result = walk_local_tree(&root, options, &requested, &pool, |order, _| {
-            assert_eq!(order, 0);
-            requested.store(true, Ordering::Relaxed);
-        });
-        assert!(result.is_none());
+        let plan = MatchPlan::new("equal", request.options).unwrap();
+        let mut report = Reporter {
+            progress: &mut |_| request.cancelled.store(true, Ordering::Relaxed),
+            batch: &mut |_| {},
+            last_batch: None,
+        };
+        assert!(
+            live_tree::rank(&request, &plan, &root, options, &pool, true, &mut report).is_none()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(windows)]
     #[test]
     fn anchored_path_search_matches_full_walk_with_visibility_and_filter() {
         use std::os::windows::ffi::OsStrExt;
@@ -3178,7 +3149,7 @@ mod tests {
                 batch: &mut |_| {},
                 last_batch: None,
             };
-            let scan = rank_tree(&request, &plan, None, false, &mut reporter).unwrap();
+            let scan = rank_tree(&request, &plan, None, false, false, &mut reporter).unwrap();
             let pruned = perform(&request, |_| {}).unwrap();
             assert!(!pruned.coverage.is_partial());
             assert_eq!(pruned.entries.len(), 1);

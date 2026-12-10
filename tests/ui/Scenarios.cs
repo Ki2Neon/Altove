@@ -1690,8 +1690,9 @@ namespace Altove.UiTests
             const string folderName = "search-index-memory";
             string root = Directory.CreateDirectory(Path.Combine(artifacts, folderName)).FullName;
 
-            void CheckMemorySetting(PrivateDesktop desktop, string output, string query, bool change)
+            string CheckMemorySetting(string output, string settings, string query, int expected, int? change)
             {
+                using var desktop = new PrivateDesktop(executable, root, output, settings);
                 IntPtr window = desktop.WaitForWindow(folderName);
                 WaitForWatchedListing(desktop);
                 var client = desktop.Client(window);
@@ -1701,15 +1702,15 @@ namespace Altove.UiTests
                     (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
                 var header = new Region(left + scale.Pixels(12), top + scale.Pixels(8),
                     scale.Pixels(62), scale.Pixels(32));
-                var defaultPreset = new Region(left + scale.Pixels(162), top + scale.Pixels(110),
+                var unlimitedPreset = new Region(left + scale.Pixels(162), top + scale.Pixels(110),
                     scale.Pixels(42), scale.Pixels(100));
-                var largerPreset = new Region(left + scale.Pixels(236), top + scale.Pixels(110),
+                var finitePreset = new Region(left + scale.Pixels(236), top + scale.Pixels(110),
                     scale.Pixels(36), scale.Pixels(100));
 
-                VisualFrame VerifyPreset(string capture, bool larger)
+                VisualFrame VerifyPreset(string capture, int mib)
                 {
-                    Region selected = larger ? largerPreset : defaultPreset;
-                    Region unselected = larger ? defaultPreset : largerPreset;
+                    Region selected = mib == 0 ? unlimitedPreset : finitePreset;
+                    Region unselected = mib == 0 ? finitePreset : unlimitedPreset;
                     return WaitForFrame(window, output, capture, frame =>
                         selected.FindFirstRow(frame, DraculaSelected) >= 0
                         && unselected.FindFirstRow(frame, DraculaSelected) < 0
@@ -1720,33 +1721,32 @@ namespace Altove.UiTests
                 WaitForFrame(window, output, "memory-settings-open", frame =>
                     header.Count(frame, DraculaInk, 25) > scale.Pixels(10) ? null : "Settings did not open.");
                 desktop.TypeText(window, query);
-                VisualFrame filtered = VerifyPreset("memory-setting-filtered", larger: !change);
-                if (change)
+                VisualFrame filtered = VerifyPreset("memory-setting-filtered", expected);
+                if (change is int mib)
                 {
-                    int row = defaultPreset.FindFirstRow(filtered, DraculaSelected);
-                    desktop.Click(window, left + scale.Pixels(253), row + scale.Pixels(8));
+                    Region current = expected == 0 ? unlimitedPreset : finitePreset;
+                    int row = current.FindFirstRow(filtered, DraculaSelected);
+                    int targetX = left + scale.Pixels(mib == 0 ? 180 : 253);
+                    desktop.Click(window, targetX, row + scale.Pixels(8));
                     desktop.MovePointer(window, left + scale.Pixels(350), top + scale.Pixels(250));
-                    VerifyPreset("memory-setting-changed", larger: true);
+                    VerifyPreset("memory-setting-changed", mib);
                 }
+                int savedMib = change ?? expected;
                 WaitForState(() =>
                 {
                     using var prefs = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
                     return prefs.RootElement.TryGetProperty("search_index_memory_mib", out var memory)
-                        && memory.GetInt32() == 512;
-                }, "The 512 MiB search-index memory limit was not persisted.");
+                        && memory.GetInt32() == savedMib;
+                }, $"The search-index memory preference did not persist {savedMib} MiB.");
                 RequireCleanExit(desktop);
+                return ReadShared(desktop.PreferencesPath);
             }
 
-            string persisted;
-            using (var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings))
-            {
-                CheckMemorySetting(desktop, artifacts, "メモリ", change: true);
-                persisted = ReadShared(desktop.PreferencesPath);
-            }
-
-            string reopened = Directory.CreateDirectory(Path.Combine(artifacts, "reopened")).FullName;
-            using var restarted = new PrivateDesktop(executable, root, reopened, persisted);
-            CheckMemorySetting(restarted, reopened, "memory budget", change: false);
+            string finite = CheckMemorySetting(artifacts, DraculaSettings, "メモリ", expected: 0, change: 180);
+            string finiteProfile = Directory.CreateDirectory(Path.Combine(artifacts, "reopened-finite")).FullName;
+            string unlimited = CheckMemorySetting(finiteProfile, finite, "memory budget", expected: 180, change: 0);
+            string unlimitedProfile = Directory.CreateDirectory(Path.Combine(artifacts, "reopened-unlimited")).FullName;
+            CheckMemorySetting(unlimitedProfile, unlimited, "unlimited", expected: 0, change: null);
         }
 
         private static void SearchBackend(string executable, string artifacts)

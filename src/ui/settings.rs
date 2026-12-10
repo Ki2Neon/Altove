@@ -345,7 +345,9 @@ fn toggle_value(on: bool) -> &'static str {
 
 fn index_memory_label(mib: u32) -> String {
     const MIB_PER_GIB: u32 = 1024;
-    if mib >= MIB_PER_GIB && mib.is_multiple_of(MIB_PER_GIB) {
+    if mib == 0 {
+        "制限なし".into()
+    } else if mib >= MIB_PER_GIB && mib.is_multiple_of(MIB_PER_GIB) {
         format!("{} GiB", mib / MIB_PER_GIB)
     } else {
         format!("{mib} MiB")
@@ -1019,7 +1021,7 @@ impl Explorer {
                 let memory_title = "検索索引のメモリ上限";
                 if includes(&[
                     memory_title,
-                    "メモリー 容量 memory budget limit ram mib gib",
+                    "メモリー 容量 制限なし 無制限 memory budget limit unlimited ram mib gib",
                 ]) {
                     let current = prefs.search_index_memory_mib;
                     rows.push(
@@ -1033,27 +1035,29 @@ impl Explorer {
                                     .text_color(color(Role::Muted))
                                     .child(format!("現在 {}", index_memory_label(current))),
                             ))
-                            .child(choices(INDEX_MEMORY_PRESETS_MIB.iter().copied().enumerate().map(
-                                |(index, mib)| {
-                                    button_frame(
-                                        ("search-index-memory", index),
-                                        ButtonState::toggle(current == mib),
-                                        false,
-                                    )
-                                    .tab_index(0)
-                                    .child(index_memory_label(mib))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.change_preferences(
-                                            |prefs| prefs.search_index_memory_mib = mib,
-                                            cx,
-                                        );
-                                    }))
-                                    .into_any_element()
-                                },
-                            )))
+                            .child(choices(
+                                INDEX_MEMORY_PRESETS_MIB.iter().copied().enumerate().map(
+                                    |(index, mib)| {
+                                        button_frame(
+                                            ("search-index-memory", index),
+                                            ButtonState::toggle(current == mib),
+                                            false,
+                                        )
+                                        .tab_index(0)
+                                        .child(index_memory_label(mib))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.change_preferences(
+                                                |prefs| prefs.search_index_memory_mib = mib,
+                                                cx,
+                                            );
+                                        }))
+                                        .into_any_element()
+                                    },
+                                ),
+                            ))
                             .child(
                                 div().text_color(color(Role::Muted)).text_xs().child(
-                                    "索引をメモリに保持するための目安です。実際の使用量は検索範囲や構築状況によって変動します。",
+                                    "容量を選ぶと、検索索引をメモリに保持する目安になります。",
                                 ),
                             )
                             .into_any_element(),
@@ -2396,7 +2400,17 @@ impl Explorer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Category, ContextMenuStyle, Filter, ItemModeKey, ItemModeRow, Theme, ThemeKind};
+    use super::{
+        Category, ContextMenuStyle, Filter, ItemModeKey, ItemModeRow, Theme, ThemeKind,
+        index_memory_label,
+    };
+
+    #[test]
+    fn search_index_memory_labels_unlimited_and_finite_presets() {
+        assert_eq!(index_memory_label(0), "制限なし");
+        assert_eq!(index_memory_label(180), "180 MiB");
+        assert_eq!(index_memory_label(1024), "1 GiB");
+    }
 
     #[test]
     fn item_mode_ranges_include_both_ends_and_use_the_visible_order() {

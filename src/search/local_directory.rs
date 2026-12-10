@@ -44,13 +44,13 @@ pub(super) fn read_mft_candidate(path: &Path) -> io::Result<LocalDirectory> {
         .map(|directory| LocalDirectory(Directory::Native(directory)))
 }
 
-#[cfg(all(windows, feature = "search-perf"))]
+#[cfg(windows)]
 pub(super) fn read_mft_candidate_identified(path: &Path) -> io::Result<LocalDirectory> {
     windows_directory::NativeDirectory::open_exact(path, true)
         .map(|directory| LocalDirectory(Directory::Native(directory)))
 }
 
-#[cfg(all(windows, feature = "search-perf"))]
+#[cfg(windows)]
 pub(super) use windows_directory::{MftScope, mft_scope_binding};
 #[cfg(windows)]
 pub(super) use windows_directory::{file_id, find_mft_candidate, link_parents, mft_scope_identity};
@@ -106,7 +106,7 @@ impl Iterator for LocalDirectory {
 }
 
 impl LocalDirectory {
-    #[cfg(all(windows, feature = "search-perf"))]
+    #[cfg(windows)]
     pub(super) fn mft_candidate_directory_identity(&self) -> Option<(u64, u64)> {
         let Directory::Native(directory) = &self.0 else {
             return None;
@@ -871,14 +871,12 @@ mod windows_directory {
         file_identity(&file)
     }
 
-    #[cfg(feature = "search-perf")]
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(in crate::search) struct MftScope {
         pub(in crate::search) identity: (u64, u64),
         pub(in crate::search) volume_device: [u16; 49],
     }
 
-    #[cfg(feature = "search-perf")]
     pub(in crate::search) fn mft_scope_binding(path: &Path) -> Option<MftScope> {
         use windows::Win32::Storage::FileSystem::VOLUME_NAME_GUID;
 

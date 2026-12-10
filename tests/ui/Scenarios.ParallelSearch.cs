@@ -23,12 +23,17 @@ public static partial class Scenarios
         @"(?m)^altove_perf search_checkpoint_restored ([0-9.]+) ([0-9]+)\r?$");
     private static readonly Regex MftPrepare = new(
         @"(?m)^altove_perf search_mft_prepare (ready|unavailable) [0-9]+(?:\.[0-9]+)?\r?$");
+    private static readonly Regex PostingPrepare = new(
+        @"(?m)^altove_perf search_mft_postings_prepare (ready|unavailable) ([0-9.]+)\r?$");
+    private static readonly Regex PostingFinal = new(
+        @"(?m)^altove_perf search_mft_posting_final ([0-9.]+) ([0-9]+)\r?$");
 
     private sealed record ParallelRenderCase(string Id, string Query, bool Regex, int Rows);
     private sealed record ParallelMftReplay(string MissReplacement);
     private sealed record ParallelRenderFixture(
         string Id, string Query, bool Regex, int Rows, string Mode, string[] Phases, bool Seeded,
-        ParallelRenderCase[]? Queries = null, string? SearchBackend = null, ParallelMftReplay? Replay = null);
+        ParallelRenderCase[]? Queries = null, string? SearchBackend = null, ParallelMftReplay? Replay = null,
+        int MemoryMiB = 0, bool MftPostings = false);
 
     private static void ApplyMftReplay(string profile, ParallelRenderCase query, ParallelMftReplay replay)
     {
@@ -73,7 +78,6 @@ public static partial class Scenarios
 
     private static void ParallelSearchRender(string executable, string artifacts, string? profile, int diskIndexGiB)
     {
-        const int memoryMiB = 32_768;
         const int closeTimeout = 40_000;
         const string scope = @"C:\";
         string workloadPath = Environment.GetEnvironmentVariable("ALTOVE_PARALLEL_RENDER_FIXTURE")
@@ -85,13 +89,14 @@ public static partial class Scenarios
         ParallelRenderCase[] cases = workload.Queries ?? new[] { single };
         bool grouped = workload.Queries != null;
         bool restart = workload.Phases.Contains("restart");
-        if (string.IsNullOrWhiteSpace(profile) || cases.Length == 0
+        if (string.IsNullOrWhiteSpace(profile) || cases.Length == 0 || workload.MemoryMiB is not (0 or 180 or 32768)
             || cases.Any(query => query.Rows is < 0 or > 100 || string.IsNullOrEmpty(query.Query)
                 || !Regex.IsMatch(query.Id, "^[a-z]+$"))
             || cases.Select(query => query.Id).Distinct().Count() != cases.Length
             || workload.Phases.Length == 0 || workload.Phases.Any(phase => phase is not ("clean" or "restart" or "warm"))
             || ((grouped || workload.Seeded) && workload.Phases.Contains("clean")) || (grouped && !restart)
             || workload.SearchBackend is not (null or "directory" or "mft")
+            || (workload.MftPostings && (workload.SearchBackend == null || mftExperiment != null || diskIndexGiB == 0))
             || (workload.Replay != null && (grouped || workload.Seeded || diskIndexGiB != 0
                 || !workload.Phases.SequenceEqual(new[] { "clean" }) || workload.SearchBackend == null
                 || (workload.SearchBackend == "mft" && mftExperiment != "prepared")))
@@ -99,7 +104,7 @@ public static partial class Scenarios
             throw new InvalidOperationException("Invalid parallel render workload or profile.");
         string backend = workload.SearchBackend == null ? "" : $",\"search_backend\":\"{workload.SearchBackend}\"";
         string settings = DraculaSettings[..^1]
-            + $",\"search_index_memory_mib\":{memoryMiB},\"search_index_disk_gib\":{diskIndexGiB},\"watch_search_after_exit\":{(restart ? "true" : "false")}{backend}}}";
+            + $",\"search_index_memory_mib\":{workload.MemoryMiB},\"search_index_disk_gib\":{diskIndexGiB},\"watch_search_after_exit\":{(restart ? "true" : "false")}{backend}}}";
         using var desktop = new PrivateDesktop(executable, scope, artifacts, settings,
             isolatedProfile: profile, searchBenchmark: true,
             useLinkedLimitedToken: workload.SearchBackend == "directory");
@@ -133,16 +138,17 @@ public static partial class Scenarios
             string modeMarker = $"altove_perf search_parallel_mode {workload.Mode}";
             if (!desktop.ReadStandardError().Split('\n').Any(line => line.TrimEnd('\r') == modeMarker))
                 throw new InvalidOperationException($"Missing benchmark mode marker '{modeMarker}'. Build with --features search-perf.");
-            if (workload.SearchBackend == "mft" && mftExperiment == "prepared")
+            if (workload.SearchBackend == "mft" && (mftExperiment == "prepared" || workload.MftPostings))
             {
+                var marker = workload.MftPostings ? PostingPrepare : MftPrepare;
                 long started = Stopwatch.GetTimestamp();
-                Match preparation = MftPrepare.Match(desktop.ReadStandardError());
+                Match preparation = marker.Match(desktop.ReadStandardError());
                 while (!preparation.Success)
                 {
-                    if (Stopwatch.GetElapsedTime(started) >= TimeSpan.FromSeconds(40))
+                    if (Stopwatch.GetElapsedTime(started) >= TimeSpan.FromSeconds(workload.MftPostings ? 55 : 40))
                         throw new TimeoutException("The MFT preparation did not report its outcome before input.");
                     Thread.Sleep(20);
-                    preparation = MftPrepare.Match(desktop.ReadStandardError());
+                    preparation = marker.Match(desktop.ReadStandardError());
                 }
                 if (workload.Replay != null && preparation.Groups[1].Value != "ready")
                     throw new InvalidOperationException("The MFT snapshot was unavailable before the replay.");
@@ -226,6 +232,9 @@ public static partial class Scenarios
                         Match? pipeline = SearchPipeline.Matches(confirmedLog, initialOffset).Cast<Match>()
                             .FirstOrDefault(match => HasCount(match.Groups[5].Value));
                         Match restored = SearchRestore.Match(confirmedLog, initialOffset);
+                        Match? posting = PostingFinal.Matches(confirmedLog, initialOffset).Cast<Match>()
+                            .FirstOrDefault(match => HasCount(match.Groups[2].Value));
+                        Match postingPreparation = PostingPrepare.Match(confirmedLog);
                         if (query.Rows > 0)
                             (firstPicture ?? picture).Save(Path.Combine(directory, phase + "-first.png"));
                         picture.Save(Path.Combine(directory, phase + "-final.png"));
@@ -240,6 +249,9 @@ public static partial class Scenarios
                             viewport_rows = Math.Min(query.Rows, capacity),
                             gui_pid = desktop.ProcessId,
                             ordered_digest = digest.Groups[2].Value,
+                            posting_ms = posting == null ? (double?)null : Duration(posting, 1),
+                            posting_prepare_ms = postingPreparation.Success ? (double?)Duration(postingPreparation, 2) : null,
+                            posting_reopened = confirmedLog.Contains("altove_perf search_mft_postings_reopen"),
                             checkpoint_restore_ms = restored.Success ? (double?)Duration(restored, 1) : null,
                             checkpoint_relisted_directories = restored.Success
                                 ? (int?)int.Parse(restored.Groups[2].Value, CultureInfo.InvariantCulture) : null,
@@ -355,7 +367,7 @@ public static partial class Scenarios
                 throw new InvalidOperationException("The original watcher did not survive the restart.");
         }
         if (workload.Phases.Contains("warm")) samples.Add(MeasureWarm(single, artifacts));
-        if (workload.SearchBackend == "mft" && mftExperiment is not ("1" or "prepared"))
+        if (workload.SearchBackend == "mft" && !workload.MftPostings && mftExperiment is not ("1" or "prepared"))
             WaitForState(() => desktop.ReadStandardError().Contains("altove_perf search_mft_layout "),
                 "The MFT layout did not report before the private Altove process closed.");
         RequireCleanExit(desktop, closeTimeout);

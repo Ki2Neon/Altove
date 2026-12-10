@@ -23,26 +23,20 @@ use crate::search::{
 use crate::startup;
 
 use super::{
-    AuditInventory, AuditMode, AuditName, PREPARED_LIFETIME,
-    audit::{RankedVerification, proven_denied, verify_ranked_name},
-    audit_names,
+    AuditInventory, AuditMode, AuditName, PREPARED_LIFETIME, audit_names,
     broker::with_audit_token,
     capture_resident,
     fence::{Fence, LeafFence, MAX_DIRTY_PARENTS},
     matcher::Needle,
     query_resident, replay_paths,
     resident::Resident,
+    verification::{RankedVerification, proven_denied, verify_ranked_name},
 };
 
 static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ExactMatch {
-    pub(super) relative: PathBuf,
-    pub(super) parent_ref: u64,
-    pub(super) file_ref: u64,
-}
+pub(super) use super::verification::ExactMatch;
 
 /// An empty vector is a proved miss. The ordinary traversal handles queries
 /// for which the candidate set or its order could not be confirmed.

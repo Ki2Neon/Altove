@@ -981,9 +981,13 @@ mod tests {
     #[test]
     fn search_index_budget_defaults_clamps_and_survives_restart() {
         for (json, mib) in [
-            ("{}", 180),
-            (r#"{"search_index_memory_mib":0}"#, 180),
-            (r#"{"search_index_memory_mib":-1}"#, 180),
+            ("{}", 0),
+            (r#"{"search_index_memory_mib":0}"#, 0),
+            (r#"{"search_index_memory_mib":-1}"#, 0),
+            (r#"{"search_index_memory_mib":null}"#, 0),
+            (r#"{"search_index_memory_mib":"180"}"#, 0),
+            (r#"{"search_index_memory_mib":180.5}"#, 0),
+            (r#"{"search_index_memory_mib":1}"#, 180),
             (r#"{"search_index_memory_mib":180}"#, 180),
             (r#"{"search_index_memory_mib":4096}"#, 4096),
             (r#"{"search_index_memory_mib":32768}"#, 32768),
@@ -991,8 +995,9 @@ mod tests {
         ] {
             let prefs: Preferences = serde_json::from_str(json).unwrap();
             assert_eq!(prefs.search_index_memory_mib, mib);
-            let restored: Preferences =
-                serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+            let saved = serde_json::to_value(&prefs).unwrap();
+            assert_eq!(saved["search_index_memory_mib"], mib);
+            let restored: Preferences = serde_json::from_value(saved).unwrap();
             assert_eq!(restored.search_index_memory_mib, mib);
         }
     }

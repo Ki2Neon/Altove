@@ -15,14 +15,21 @@ param(
     [switch] $CompareMft,
     [switch] $CompareMftFinal,
     [switch] $CompareMftPrepared,
+    [switch] $CompareMftPostings,
     [switch] $MftHardLink,
     [switch] $MftMultiple,
     [switch] $MftReplay,
-    [switch] $DirectoryIoProfile
+    [switch] $DirectoryIoProfile,
+    [Alias('UseDefaultIndexMemoryLimit')][switch] $Use180MiBIndexMemoryLimit
 )
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The private desktop benchmark needs Windows.' }
+if ($CompareMftPostings) {
+    if ($CompareMftPrepared -or $MftReplay) { throw 'Choose either the production postings or the experimental prepared MFT path.' }
+    $CompareMft = $true
+    $CompareMftFinal = $true
+}
 if ($CompareMftPrepared -and (!$CompareMft -or !$CompareMftFinal)) {
     throw 'Use -CompareMftPrepared together with -CompareMft and -CompareMftFinal.'
 }
@@ -41,14 +48,15 @@ if ($CompareMft) {
     if (!$elevated) { throw 'Use -CompareMft from an already elevated PowerShell. The benchmark does not request elevation.' }
     if ($Fixture -or $SeedDatabase -or $GroupedRestart -or $PSBoundParameters.ContainsKey('Modes') -or
         $PSBoundParameters.ContainsKey('Cases') -or $PSBoundParameters.ContainsKey('Phases')) {
-        throw '-CompareMft creates its own exact and miss cases and runs both modes with a new index-free profile per trial.'
+        throw 'MFT comparisons create their own exact and miss cases, phases, and isolated profiles.'
     }
     $Modes = @('baseline', 'mft')
     $Cases = @('exact', 'miss')
-    $Phases = @('clean')
+    $Phases = if ($CompareMftPostings) { @('restart', 'warm') } else { @('clean') }
     if (!$PSBoundParameters.ContainsKey('Pairs')) { $Pairs = 2 }
     if (!$PSBoundParameters.ContainsKey('OutputRoot')) {
-        $OutputRoot = if ($MftReplay) { 'target/mft-replay-search' }
+        $OutputRoot = if ($CompareMftPostings) { 'target/mft-postings-search' }
+        elseif ($MftReplay) { 'target/mft-replay-search' }
         elseif ($CompareMftPrepared) { 'target/mft-prepared-search' }
         elseif ($CompareMftFinal) { 'target/mft-final-search' }
         else { 'target/mft-layout-search' }
@@ -192,6 +200,8 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
         Id = $caseSpecifications[0].Id; Mode = $Mode; Query = $caseSpecifications[0].Query
         Regex = $caseSpecifications[0].Regex; Rows = $caseSpecifications[0].Rows
         Phases = $Phases; Seeded = [bool]$seed
+        MemoryMiB = if ($Use180MiBIndexMemoryLimit) { 180 } else { 0 }
+        MftPostings = [bool]$CompareMftPostings
     }
     if ($GroupedRestart) { $settings.Queries = $caseSpecifications }
     if ($CompareMft) {
@@ -216,7 +226,8 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
     $start.RedirectStandardError = $true
     $start.WorkingDirectory = $repo
     $start.Environment['ALTOVE_PARALLEL_RENDER_FIXTURE'] = $workload
-    $start.Environment['ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY'] = '1'
+    if ($Use180MiBIndexMemoryLimit) { $null = $start.Environment.Remove('ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY') }
+    else { $start.Environment['ALTOVE_TEST_UNLIMITED_SEARCH_MEMORY'] = '1' }
     if ($DirectoryIoProfile) { $start.Environment['ALTOVE_TEST_DIRECTORY_IO_PROFILE'] = '1' }
     else { $null = $start.Environment.Remove('ALTOVE_TEST_DIRECTORY_IO_PROFILE') }
     $null = $start.Environment.Remove('ALTOVE_CHECKPOINT_PROFILE_BRANCHES')
@@ -224,7 +235,7 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
     $null = $start.Environment.Remove('ALTOVE_TEST_RENDER_EXPECT_QUERY')
     if ($CompareMftFinal) {
         $start.Environment['ALTOVE_TEST_RENDER_EXPECT_QUERY'] = $settings.Query
-        if ($Mode -eq 'mft') {
+        if ($Mode -eq 'mft' -and !$CompareMftPostings) {
             $start.Environment['ALTOVE_TEST_MFT_FINAL'] = if ($CompareMftPrepared) { 'prepared' } else { '1' }
         }
     }
@@ -276,9 +287,9 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
         if ($CompareMft) {
             $stored = Get-Content -LiteralPath (Join-Path $profile.FullName 'Altove/settings.json') -Raw |
                 ConvertFrom-Json -AsHashtable
-            if ($stored.search_backend -cne $settings.SearchBackend -or $stored.search_index_disk_gib -ne 0 -or
-                (Test-Path -LiteralPath (Join-Path $cache.FullName 'names-v2.redb'))) {
-                $problems.Add("The configured backend or empty disk index was not verified; see $timingPath.")
+            if ($stored.search_backend -cne $settings.SearchBackend -or $stored.search_index_disk_gib -ne $diskIndexGiB -or
+                ($diskIndexGiB -eq 0 -and (Test-Path -LiteralPath (Join-Path $cache.FullName 'names-v2.redb')))) {
+                $problems.Add("The configured backend or disk index setting was not verified; see $timingPath.")
                 continue
             }
             $trace = Get-Content -LiteralPath (Join-Path $directory 'stderr.log') -Raw
@@ -293,7 +304,7 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
             })
             $layoutVerified = @($layouts.Where({ $_.status -in 'eof', 'stopped' -and $_.names_delivered -gt 0 })).Count -gt 0
             $directoryEnumerated = $trace -cmatch '(?m)^altove_perf search_catalogue_enumeration '
-            if ($CompareMftFinal) {
+            if ($CompareMftFinal -and !$CompareMftPostings) {
                 $signals = [regex]::Matches($trace,
                     '(?m)^altove_perf search_mft_final (?:(complete|prepared) ([0-9]+)|fallback(?: [^\r\n]+)?)\r?$')
                 $prepares = [regex]::Matches($trace,
@@ -353,7 +364,7 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
             }
             if ($Mode -eq 'mft' -and !$CompareMftFinal -and !$layoutVerified) {
                 $problems.Add("MFT did not enumerate valid layout names; see $directory\stderr.log.")
-            } elseif ($Mode -eq 'baseline' -and ($layouts.Count -gt 0 -or !$directoryEnumerated)) {
+            } elseif ($Mode -eq 'baseline' -and ($layouts.Count -gt 0 -or (!$CompareMftPostings -and !$directoryEnumerated))) {
                 $problems.Add("Directory enumeration was not isolated from MFT; see $directory\stderr.log.")
             }
         }
@@ -390,7 +401,11 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
                 $sample.mft_layout_scans = $layouts
             }
             if ($CompareMftFinal -and $Mode -eq 'mft') {
-                $sample.mft_final_route = $mftFinalRoute
+                $sample.mft_final_route = if ($CompareMftPostings) {
+                    if ($null -eq $sample.posting_ms) { 'directory_fallback' }
+                    elseif ($sample.phase -eq 'restart' -and !$sample.posting_reopened) { 'mft_rebuilt' }
+                    else { 'mft_postings' }
+                } else { $mftFinalRoute }
                 $sample.mft_final_signal = if ($null -ne $finalSignal) { $finalSignal.Value.TrimEnd("`r") }
                 if ($MftReplay) { $sample.mft_replay_parents = $replayParents }
                 if ($CompareMftPrepared -and $null -ne $prepareSignal) {
@@ -461,7 +476,8 @@ $summary = @(
                     if ($reference.Count -and $row.ordered_digest -cne $reference[0].ordered_digest) { $row.pair }
                 })
                 $compareFinal = $CompareMftFinal -and $mode -eq 'mft'
-                $selectedRoute = if ($CompareMftPrepared) { 'mft_prepared' } else { 'mft' }
+                $selectedRoute = if ($CompareMftPostings) { 'mft_postings' }
+                elseif ($CompareMftPrepared) { 'mft_prepared' } else { 'mft' }
                 $timed = if ($compareFinal) { $rows.Where({ $_.mft_final_route -ceq $selectedRoute }) } else { $rows }
                 $final = @(foreach ($row in $timed) { $row.final_ms })
                 $final50 = Percentile $final 0.5
@@ -527,6 +543,9 @@ $summary = @(
                     if ($fallback.Count) {
                         $failures.Add([ordered]@{ case = $case; mode = $mode; fallback_pairs = @($fallback.pair)
                             reason = 'The search fell back to directory enumeration without verified MFT completion.' })
+                    } elseif ($CompareMftPostings -and !$comparable) {
+                        $failures.Add([ordered]@{ case = $case; phase = $phase; mode = $mode
+                            reason = 'The measured result did not come from the required reopened or resident posting index.' })
                     } elseif ($comparable -and !$result.mft_final_at_most_1s) {
                         $failures.Add([ordered]@{ case = $case; mode = $mode; final_max_ms = $result.mft_final_max_ms
                             reason = 'At least one verified MFT result took more than one second to render.' })
@@ -544,7 +563,7 @@ $summary = @(
 )
 $report = Join-Path $run.FullName 'report.json'
 $result = [ordered]@{
-    scope = $scope; standard_user_token = !$elevated; unlimited_search_memory = $true; search_disk_index_gib = $diskIndexGiB
+    scope = $scope; standard_user_token = !$elevated; unlimited_search_memory = !$Use180MiBIndexMemoryLimit; search_disk_index_gib = $diskIndexGiB
     binary = $original; pinned_binary = $pinned; fixture = $manifest; seed = $seed; pairs = $Pairs; start_pair = $StartPair
     modes = $Modes; cases = $Cases; phases = $Phases; grouped_restart = [bool]$GroupedRestart; queries = $queries
     summary = $summary; failures = $failures; samples = $samples
@@ -552,6 +571,7 @@ $result = [ordered]@{
 if ($CompareMft) { $result.compare_mft = $true }
 if ($CompareMftFinal) { $result.compare_mft_final = $true }
 if ($CompareMftPrepared) { $result.compare_mft_prepared = $true }
+if ($CompareMftPostings) { $result.compare_mft_postings = $true }
 if ($MftHardLink) { $result.mft_hardlink = $true }
 if ($MftMultiple) { $result.mft_multiple = $true }
 if ($MftReplay) { $result.mft_replay = $true }

@@ -466,7 +466,8 @@ enum Persist {
     },
     Stream {
         key: Key,
-        pages: flume::Receiver<DiskPage>,
+        pages: flume::Receiver<PackedPages>,
+        tail: PackedStreamTail,
         revision: u64,
         _pending: PendingSave,
     },
@@ -501,65 +502,81 @@ pub(super) fn saving() -> bool {
     PENDING_SAVES.load(Ordering::Relaxed) != 0
 }
 
-enum DiskPage {
-    Rows(Vec<Entry>),
-    Complete { partial: bool },
-}
-
 const DISK_BATCH_ROWS: usize = 1_024;
-const DISK_QUEUE_WAIT: Duration = Duration::from_millis(100);
+const DISK_BATCH_BYTES: usize = 2 * 1024 * 1024;
+type PackedPages = Vec<Arc<DirectoryListing>>;
+type PackedStreamTail = Arc<Mutex<Option<(PackedPages, bool)>>>;
 
-pub(super) struct DiskStream {
-    send: flume::Sender<DiskPage>,
-    batch: Vec<Entry>,
+#[derive(Default)]
+struct PackedBatch {
+    pages: PackedPages,
+    rows: usize,
+    bytes: usize,
 }
 
-impl DiskStream {
+pub(super) struct PackedDiskStream {
+    tail: PackedStreamTail,
+    pending: Mutex<Option<(flume::Sender<PackedPages>, PackedBatch)>>,
+    stopped: AtomicBool,
+}
+
+impl PackedDiskStream {
     pub(super) fn start(root: &Path, options: ListingOptions) -> Option<Self> {
-        if !super::disk_index::enabled() || super::disk_index::has_scope(root, options) {
+        if is_cache_path(root) || !super::disk_index::enabled() {
             return None;
         }
         let (send, pages) = flume::bounded(8);
+        let tail = Arc::new(Mutex::new(None));
         let revision = super::disk_index::revision();
         catalogue()
             .writes
             .try_send(Persist::Stream {
                 key: Key::new(root.to_path_buf(), options),
                 pages,
+                tail: tail.clone(),
                 revision,
                 _pending: PendingSave::new(),
             })
             .ok()?;
         Some(Self {
-            send,
-            batch: Vec::with_capacity(DISK_BATCH_ROWS),
+            tail,
+            pending: Mutex::new(Some((send, PackedBatch::default()))),
+            stopped: AtomicBool::new(false),
         })
     }
 
-    pub(super) fn record(&mut self, entry: &Entry) -> bool {
-        self.batch.push(entry.clone());
-        self.batch.len() < DISK_BATCH_ROWS || self.send_page()
+    pub(super) fn record(&self, page: &Arc<DirectoryListing>) {
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        let Some((send, batch)) = pending.as_mut() else {
+            return;
+        };
+        let bytes = page.memory();
+        if bytes > DISK_BATCH_BYTES {
+            self.stopped.store(true, Ordering::Relaxed);
+            *pending = None;
+            return;
+        }
+        if !batch.pages.is_empty()
+            && (batch.rows + page.len() > DISK_BATCH_ROWS || batch.bytes + bytes > DISK_BATCH_BYTES)
+        {
+            let prepared = std::mem::take(batch);
+            if send.try_send(prepared.pages).is_err() {
+                self.stopped.store(true, Ordering::Relaxed);
+                *pending = None;
+                return;
+            }
+        }
+        batch.pages.push(page.clone());
+        batch.rows += page.len();
+        batch.bytes += bytes;
     }
 
-    fn send_page(&mut self) -> bool {
-        self.batch.is_empty()
-            || self
-                .send
-                .send_timeout(
-                    DiskPage::Rows(std::mem::replace(
-                        &mut self.batch,
-                        Vec::with_capacity(DISK_BATCH_ROWS),
-                    )),
-                    DISK_QUEUE_WAIT,
-                )
-                .is_ok()
-    }
-
-    pub(super) fn finish(mut self, partial: bool) {
-        if self.send_page() {
-            let _ = self
-                .send
-                .send_timeout(DiskPage::Complete { partial }, DISK_QUEUE_WAIT);
+    pub(super) fn finish(self, partial: bool) {
+        if let Some((_send, batch)) = self.pending.into_inner().unwrap() {
+            *self.tail.lock().unwrap() = Some((batch.pages, partial));
         }
     }
 }
@@ -1298,17 +1315,26 @@ fn persist(write: Persist) -> Result<(), String> {
         Persist::Stream {
             key,
             pages,
+            tail,
             revision,
             _pending,
         } => {
+            if super::disk_index::has_scope(&key.root, key.options()) {
+                return Ok(());
+            }
             if let Some(mut build) =
                 super::disk_index::Build::begin_at(&key.root, key.options(), revision)?
             {
-                while let Ok(page) = pages.recv() {
-                    match page {
-                        DiskPage::Rows(rows) => build.push(&rows)?,
-                        DiskPage::Complete { partial } => return build.finish(partial),
+                for batch in pages {
+                    for page in batch {
+                        build.push_rows(page.iter())?;
                     }
+                }
+                if let Some((pages, partial)) = tail.lock().unwrap().take() {
+                    for page in pages {
+                        build.push_rows(page.iter())?;
+                    }
+                    build.finish(partial)?;
                 }
             }
         }
@@ -4476,7 +4502,7 @@ fn identity_memory(count: usize) -> usize {
     size_of::<(DirectoryKey, Arc<[u64]>)>() + count * size_of::<u64>()
 }
 
-fn listing_can_contain_cache(path: &Path, cache: &Path) -> bool {
+pub(super) fn listing_can_contain_cache(path: &Path, cache: &Path) -> bool {
     // A listing contains immediate children. Windows verbatim path joins can
     // also normalize the parent, so keep the per-entry check for those paths.
     matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim())
@@ -4535,6 +4561,43 @@ pub(super) fn fixed_drive(_: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_disk_stream_closes_a_full_queue_without_publishing_a_partial_snapshot() {
+        let make_stream = || {
+            let (send, receive) = flume::bounded(0);
+            let tail = Arc::new(Mutex::new(None));
+            let stream = PackedDiskStream {
+                tail: tail.clone(),
+                pending: Mutex::new(Some((send, PackedBatch::default()))),
+                stopped: AtomicBool::new(false),
+            };
+            (stream, receive, tail)
+        };
+        let page = DirectoryListing::dense(Arc::from([Entry::new(
+            "test.txt".into(),
+            "test.txt".into(),
+            EntryKind::File,
+        )]));
+        let (stream, receive, tail) = make_stream();
+        for _ in 0..DISK_BATCH_ROWS {
+            stream.record(&page);
+        }
+        assert!(!receive.is_disconnected());
+        stream.record(&page);
+        assert!(receive.is_disconnected());
+        stream.finish(false);
+        assert!(tail.lock().unwrap().is_none());
+
+        let (stream, receive, tail) = make_stream();
+        stream.record(&page);
+        stream.finish(false);
+        assert!(receive.is_disconnected());
+        let (saved, partial) = tail.lock().unwrap().take().unwrap();
+        assert!(!partial);
+        assert_eq!(saved.len(), 1);
+        assert!(Arc::ptr_eq(&saved[0], &page));
+    }
 
     #[cfg(all(windows, feature = "search-perf"))]
     #[test]

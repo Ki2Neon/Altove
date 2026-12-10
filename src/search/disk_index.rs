@@ -22,7 +22,9 @@ use redb::{
 use roaring::RoaringBitmap;
 
 use super::{Target, catalogue, name_index, rows::RowRef};
-use crate::browser::{Entry, ListingOptions};
+#[cfg(test)]
+use crate::browser::Entry;
+use crate::browser::ListingOptions;
 
 const DEFAULT_MIB: u32 = 4_096;
 const CACHE_MIB: usize = 32;
@@ -76,7 +78,7 @@ pub(super) fn revision() -> u64 {
     EPOCH.load(Ordering::Acquire)
 }
 
-fn budget() -> u64 {
+pub(super) fn budget() -> u64 {
     u64::from(BUDGET_MIB.load(Ordering::Acquire)) * MIB
 }
 
@@ -847,6 +849,7 @@ impl Build {
         }))
     }
 
+    #[cfg(test)]
     pub(super) fn push(&mut self, entries: &[Entry]) -> Result<()> {
         self.push_rows(entries.iter().map(RowRef::from))
     }

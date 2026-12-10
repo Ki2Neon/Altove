@@ -9,16 +9,21 @@ use std::{
 };
 
 use crate::search::{
-    filtered_watch::{ChangeBatch, LeafAction, LeafNameChange, Watch},
+    filtered_watch::{LeafAction, LeafNameChange, Watch},
     local_directory::mft_scope_identity,
 };
 
+#[cfg(any(test, feature = "search-perf"))]
+use crate::search::filtered_watch::ChangeBatch;
+
+#[cfg(any(test, feature = "search-perf"))]
 pub(super) struct Fence {
     watch: Watch,
     scope_identity: (u64, u64),
     invalidated: Arc<AtomicBool>,
 }
 
+#[cfg(any(test, feature = "search-perf"))]
 impl Fence {
     /// Open the subscriptions using the caller's ordinary token.
     pub(super) fn start(root: &Path) -> Option<Self> {
@@ -59,6 +64,7 @@ impl Fence {
     }
 }
 
+#[cfg(any(test, feature = "search-perf"))]
 fn record(invalidated: &AtomicBool, batch: Option<&ChangeBatch>) {
     // Do not filter on path spelling: short names, ancestors and hard-link
     // changes can affect a candidate whose name is absent from the notification.
@@ -71,7 +77,9 @@ pub(super) const MAX_DIRTY_PARENTS: usize = 64;
 
 pub(super) struct DirtyParents {
     pub(super) generation: u64,
+    #[cfg(any(test, feature = "search-perf"))]
     pub(super) ids: Vec<u64>,
+    pub(super) files: Vec<u64>,
 }
 
 pub(super) struct LeafFence {
@@ -82,10 +90,23 @@ pub(super) struct LeafFence {
 
 impl LeafFence {
     /// The caller opens this fence under the ordinary token before capturing its base cursor.
+    #[cfg(any(test, feature = "search-perf"))]
     pub(super) fn start(root: &Path) -> Option<Self> {
+        Self::start_ignoring(root, None)
+    }
+
+    pub(super) fn start_ignoring(root: &Path, ignored_parent: Option<u64>) -> Option<Self> {
         let state = Arc::new(LeafState::default());
         let callback = Arc::clone(&state);
-        let watch = Watch::start_leaf_names(root, move |batch| callback.record(batch))?;
+        let watch = Watch::start_leaf_names(root, move |mut batch| {
+            if let Some(items) = &mut batch {
+                items.retain(|item| Some(item.parent) != ignored_parent);
+                if items.is_empty() {
+                    return;
+                }
+            }
+            callback.record(batch)
+        })?;
         let scope_identity = mft_scope_identity(root)?;
         watch
             .watches_ntfs_directory(scope_identity)
@@ -105,6 +126,7 @@ impl LeafFence {
         self.state.invalidated.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "search-perf")]
     pub(super) fn observed_leaf_change(&self) -> bool {
         self.state.changed.load(Ordering::Acquire)
     }
@@ -118,7 +140,9 @@ impl LeafFence {
         let state = self.state.parents.lock().ok()?;
         (!self.observed_change() && state.renaming.is_empty()).then(|| DirtyParents {
             generation: state.generation,
+            #[cfg(any(test, feature = "search-perf"))]
             ids: state.ids.clone(),
+            files: state.files.clone(),
         })
     }
 }
@@ -151,6 +175,7 @@ impl LeafState {
 struct ParentChanges {
     generation: u64,
     ids: Vec<u64>,
+    files: Vec<u64>,
     renaming: Vec<u64>,
 }
 
@@ -165,6 +190,12 @@ impl ParentChanges {
                     return false;
                 }
                 self.ids.insert(index, change.parent);
+            }
+            if let Err(index) = self.files.binary_search(&change.file) {
+                if self.files.len() == 512 {
+                    return false;
+                }
+                self.files.insert(index, change.file);
             }
             match change.action {
                 LeafAction::RenameOld => {

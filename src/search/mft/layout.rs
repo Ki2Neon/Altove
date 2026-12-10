@@ -29,10 +29,8 @@ use windows::{
 
 #[cfg(feature = "search-perf")]
 use rayon::{ThreadPool, prelude::*};
-#[cfg(feature = "search-perf")]
 use windows::Win32::System::Ioctl::{
-    FILE_REFERENCE_RANGE, QUERY_FILE_LAYOUT_FILTER_TYPE_FILEID, QUERY_FILE_LAYOUT_INPUT_0,
-    QUERY_FILE_LAYOUT_INPUT_1,
+    FILE_REFERENCE_RANGE, QUERY_FILE_LAYOUT_FILTER_TYPE, QUERY_FILE_LAYOUT_FILTER_TYPE_FILEID,
 };
 
 const BATCH_BYTES: usize = 1024 * 1024;
@@ -43,6 +41,9 @@ const OUTPUT_BYTES: usize = size_of::<QUERY_FILE_LAYOUT_OUTPUT>();
 const FILE_BYTES: usize = size_of::<FILE_LAYOUT_ENTRY>();
 const NAME_BYTES: usize = offset_of!(FILE_LAYOUT_NAME_ENTRY, FileName);
 const FILE_VERSION: u32 = 1;
+pub(super) const LAYOUT_RANGES: usize = 64;
+pub(super) const RANGE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const INITIAL_RANGE_BUFFER_BYTES: usize = 128 * 1024;
 
 pub(super) struct LayoutName<'a> {
     pub(super) file_ref: u64,
@@ -105,25 +106,72 @@ pub(super) fn scan_range(
     stop: impl Fn() -> bool,
     visit: impl FnMut(LayoutName<'_>) -> bool,
 ) -> Result<ScanOutcome, LayoutError> {
-    scan_with(
-        |restart, output| {
-            let input = QUERY_FILE_LAYOUT_INPUT {
-                Anonymous: QUERY_FILE_LAYOUT_INPUT_0 {
-                    FilterEntryCount: 1,
-                },
-                Flags: QUERY_FILE_LAYOUT_INCLUDE_NAMES
-                    | (u32::from(restart) * QUERY_FILE_LAYOUT_RESTART),
-                FilterType: QUERY_FILE_LAYOUT_FILTER_TYPE_FILEID,
-                Reserved: 0,
-                Filter: QUERY_FILE_LAYOUT_INPUT_1 {
-                    FileReferenceRanges: [range],
-                },
-            };
-            read_layout_input(volume, &input, output)
-        },
-        stop,
-        visit,
-    )
+    scan_ranges(volume, &[range], stop, visit)
+}
+
+/// Open a single filtered layout cursor over a set of disjoint slot ranges.
+pub(super) fn scan_ranges(
+    volume: &OwnedHandle,
+    ranges: &[FILE_REFERENCE_RANGE],
+    stop: impl Fn() -> bool,
+    mut visit: impl FnMut(LayoutName<'_>) -> bool,
+) -> Result<ScanOutcome, LayoutError> {
+    #[repr(C)]
+    struct Input {
+        count: u32,
+        flags: u32,
+        filter: QUERY_FILE_LAYOUT_FILTER_TYPE,
+        reserved: u32,
+        ranges: [FILE_REFERENCE_RANGE; LAYOUT_RANGES],
+    }
+    const RANGE_OFFSET: usize = offset_of!(Input, ranges);
+    const _: () = assert!(RANGE_OFFSET == offset_of!(QUERY_FILE_LAYOUT_INPUT, Filter));
+    if ranges.is_empty() || ranges.len() > LAYOUT_RANGES {
+        return Err(LayoutError::InvalidData);
+    }
+    let mut input = Input {
+        count: ranges.len() as u32,
+        flags: QUERY_FILE_LAYOUT_INCLUDE_NAMES,
+        filter: QUERY_FILE_LAYOUT_FILTER_TYPE_FILEID,
+        reserved: 0,
+        ranges: [FILE_REFERENCE_RANGE::default(); LAYOUT_RANGES],
+    };
+    input.ranges[..ranges.len()].copy_from_slice(ranges);
+    let bytes = RANGE_OFFSET + size_of_val(ranges);
+    // Restricted queries already run on a search worker. Reuse one aligned
+    // buffer without creating a producer thread for every sparse batch.
+    let mut batch = Batch {
+        output: Vec::new(),
+        written: 0,
+    };
+    reserve_batch(&mut batch.output, INITIAL_RANGE_BUFFER_BYTES)?;
+    let mut restart = true;
+    while !stop() {
+        input.flags =
+            QUERY_FILE_LAYOUT_INCLUDE_NAMES | (u32::from(restart) * QUERY_FILE_LAYOUT_RESTART);
+        let capacity = size_of_val(batch.output.as_slice());
+        match read_layout_input(
+            volume,
+            std::ptr::from_ref(&input).cast(),
+            bytes,
+            &mut batch.output,
+        )? {
+            ReadBatch::Data(written) if written <= capacity => {
+                batch.written = written;
+                if !decode_batch(batch.bytes(), &stop, &mut visit)? {
+                    return Ok(ScanOutcome::Stopped);
+                }
+                restart = false;
+            }
+            ReadBatch::Data(_) => return Err(LayoutError::InvalidData),
+            ReadBatch::Grow if capacity < RANGE_BUFFER_BYTES => {
+                reserve_batch(&mut batch.output, capacity * 2)?;
+            }
+            ReadBatch::Grow => return Err(LayoutError::BufferLimit),
+            ReadBatch::Eof => return Ok(ScanOutcome::Complete),
+        }
+    }
+    Ok(ScanOutcome::Stopped)
 }
 
 /// Called only on the dedicated cache builder. Its I/O producer also lowers
@@ -416,12 +464,18 @@ fn read_layout(
         FilterType: QUERY_FILE_LAYOUT_FILTER_TYPE_NONE,
         ..Default::default()
     };
-    read_layout_input(volume, &input, output)
+    read_layout_input(
+        volume,
+        std::ptr::from_ref(&input).cast(),
+        size_of::<QUERY_FILE_LAYOUT_INPUT>(),
+        output,
+    )
 }
 
 fn read_layout_input(
     volume: &OwnedHandle,
-    input: &QUERY_FILE_LAYOUT_INPUT,
+    input: *const std::ffi::c_void,
+    bytes: usize,
     output: &mut [u64],
 ) -> Result<ReadBatch, LayoutError> {
     let mut written = 0;
@@ -430,8 +484,8 @@ fn read_layout_input(
         DeviceIoControl(
             HANDLE(volume.as_raw_handle()),
             FSCTL_QUERY_FILE_LAYOUT,
-            Some(std::ptr::from_ref(input).cast()),
-            size_of::<QUERY_FILE_LAYOUT_INPUT>() as u32,
+            Some(input),
+            bytes as u32,
             Some(output.as_mut_ptr().cast()),
             size_of_val(output) as u32,
             Some(&mut written),

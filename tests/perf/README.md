@@ -173,6 +173,18 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 `-CompareMftPrepared` も指定すると、MFT の準備が完了または利用不可と判定された後に入力を開始する。準備時間は `mft_prepare_ms` として記録し、入力から確定描画までの時間と分けて集計する。`ready` と件数の合う `search_mft_final prepared` を順に確認できた試行だけを、準備済み MFT の1秒判定に含める。ライブ MFT に戻った試行は `mft_live_fallback`、フォルダー列挙に戻った試行は `directory_fallback` として、順位の照合と時間を記録する。
 
+低メモリ時の通常検索は `Compare-ParallelSearch.ps1` の `-Use180MiBIndexMemoryLimit -Modes baseline -Phases clean` で切り分ける。180 MiB の設定で各試行を空のプロファイルから開始し、初回描画と確定描画を別々に記録する。アプリと性能比較の既定は「制限なし」。
+
+製品の8bit転置経路は、昇格済みの PowerShell から `Compare-ParallelSearch.ps1 -Binary <Releaseのexe> -CompareMftPostings` で検証する。非表示デスクトップで名前入力から確定描画までを比較する。再起動の試行には保存世代の復元マーカーを求め、通常検索への切替や再構築は1秒の合格対象から外す。
+
+```powershell
+cargo test --locked --release --features search-perf search::mft::postings::tests::compare_block_sizes_on_real_ntfs_records -- --exact --ignored --nocapture
+```
+
+この計測は読み取り可能な C ドライブの名前と実ファイル ID のサンプルから、128・256・512・1024件のブロックを比較する。ブロックの管理情報を含む容量、構築、展開、候補照合を記録する。ボリューム全域の MFT 取得や画面描画は専用の実機測定で確認する。
+
+2026-12-10の通常権限の試行では、Cドライブ直下のランダム名2条件で確定結果と順位が旧版と一致した。180 MiB、索引なしの確定描画は一致ありが66.44秒から4.83秒、該当なしが69.52秒から5.55秒。制限なしで保存索引を照合して再利用した試行は再起動後0.33〜0.40秒、同一プロセスの再検索0.12〜0.14秒だった。読み取り可能なNTFSの98,282件では512件ブロックの容量が比較した4サイズで最小の0.616 B/登録だった。昇格MFT経路の描画時間は未測定。
+
 ```powershell
 & ./tests/perf/Compare-ParallelSearch.ps1 -CompareMft -CompareMftFinal -CompareMftPrepared -Binary ./target/search-perf-build/release/altove.exe
 ```
