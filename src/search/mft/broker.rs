@@ -72,6 +72,7 @@ const QUERY: &[u8; 4] = b"MFQ7";
 const CLEAR: &[u8; 4] = b"MFC7";
 const CANCEL: &[u8; 4] = b"MFX7";
 const QUERY_POLL: Duration = Duration::from_millis(2);
+const PREPARE_POLL: Duration = Duration::from_millis(25);
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
 const END: u8 = 0;
 const EXACT_COMPLETE: u8 = 4;
@@ -86,7 +87,7 @@ const INDEX_REQUEST: u8 = 4 << 3;
 const PREPARE_INDEX_REQUEST: u8 = 5 << 3;
 const INDEX_PATH_REQUEST: u8 = 6 << 3;
 const MIB: u64 = 1_024 * 1_024;
-const INDEX_BUILD_TIME: Duration = Duration::from_secs(45);
+pub(super) const INDEX_BUILD_TIME: Duration = Duration::from_secs(10 * 60);
 const MAX_PATH_UNITS: usize = 32_767;
 const MAX_LITERAL_BYTES: usize = 16 * 1_024;
 const INDEX_QUERY_TIME: Duration = Duration::from_secs(60);
@@ -169,13 +170,15 @@ impl Session {
         Ok(Some(result))
     }
 
-    fn index_reply(
+    fn cancellable_reply<T>(
         &self,
         request: &[u8],
         stop: &dyn Fn() -> bool,
         reply: &mut [u8],
         deadline: Instant,
-    ) -> io::Result<Option<Vec<ExactMatch>>> {
+        poll: Duration,
+        decode: impl Fn(&[u8]) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
         let Ok(_exchange) = self.exchange.try_lock() else {
             return Ok(None);
         };
@@ -188,11 +191,11 @@ impl Session {
             loop {
                 if pipe_ready(pipe)? {
                     let size = startup::read(pipe, reply)?;
-                    let rows = decode_exact_reply(reply.get(..size).ok_or_else(protocol_error)?)?;
+                    let reply = decode(reply.get(..size).ok_or_else(protocol_error)?)?;
                     return Ok(if stop() || Instant::now() >= deadline {
                         None
                     } else {
-                        rows
+                        Some(reply)
                     });
                 }
                 if stop() || Instant::now() >= deadline {
@@ -201,14 +204,14 @@ impl Session {
                     while Instant::now() < drain_by {
                         if pipe_ready(pipe)? {
                             let size = startup::read(pipe, reply)?;
-                            decode_exact_reply(reply.get(..size).ok_or_else(protocol_error)?)?;
+                            decode(reply.get(..size).ok_or_else(protocol_error)?)?;
                             return Ok(None);
                         }
                         std::thread::sleep(QUERY_POLL);
                     }
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                std::thread::sleep(QUERY_POLL);
+                std::thread::sleep(poll);
             }
         })();
         if result.is_err() {
@@ -315,11 +318,12 @@ pub(super) fn prepare_indexed(
         return false;
     }
     request.extend_from_slice(stamp);
-    match session.single_reply(
+    match session.cancellable_reply(
         &request,
-        &|| stop(),
+        stop,
         &mut [0],
         Instant::now() + INDEX_BUILD_TIME + Duration::from_secs(1),
+        PREPARE_POLL,
         decode_prepare_reply,
     ) {
         Ok(prepared) if session.active() => prepared.unwrap_or(false),
@@ -359,8 +363,15 @@ pub(super) fn indexed_candidate(
     let session = current_session()?;
     let request = encode_index_request(root, listing, spec, indexed::memory_mib())?;
     let mut reply = vec![0; MAX_REPLY_BYTES];
-    match session.index_reply(&request, stop, &mut reply, deadline) {
-        Ok(result) if session.active() => result,
+    match session.cancellable_reply(
+        &request,
+        stop,
+        &mut reply,
+        deadline,
+        QUERY_POLL,
+        decode_exact_reply,
+    ) {
+        Ok(result) if session.active() => result.flatten(),
         _ => {
             retire_session(&session);
             None
@@ -605,7 +616,12 @@ fn serve_query(
         QueryKind::PrepareExact => PREPARE_EXACT_TIME,
     };
     let deadline = Instant::now() + wait;
-    let interactive = matches!(request.kind, QueryKind::Index | QueryKind::IndexPath);
+    let cancel_poll = match request.kind {
+        QueryKind::Index | QueryKind::IndexPath => Some(QUERY_POLL),
+        QueryKind::PrepareIndex => Some(PREPARE_POLL),
+        #[cfg(any(test, feature = "search-perf"))]
+        _ => None,
+    };
     let next_poll = Cell::new(Instant::now());
     let cancelled = Cell::new(false);
     let stop = || {
@@ -616,8 +632,10 @@ fn serve_query(
         {
             return true;
         }
-        if interactive && now >= next_poll.get() {
-            next_poll.set(now + QUERY_POLL);
+        if let Some(interval) = cancel_poll
+            && now >= next_poll.get()
+        {
+            next_poll.set(now + interval);
             cancelled.set(pipe_ready(pipe).unwrap_or(true));
         }
         cancelled.get()
@@ -1205,9 +1223,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "search-perf")]
-    #[test]
-    fn mft_broker_reply_timeout_blocks_reusing_the_pipe_with_a_late_frame() {
+    fn connected_session() -> (Session, OwnedHandle) {
         let gui = unsafe { GetCurrentProcess() };
         let identity = Identity::of(&open_token(gui, TOKEN_QUERY).unwrap()).unwrap();
         let nonce = format!("{:032x}", unsafe { CoCreateGuid().unwrap() }.to_u128());
@@ -1229,6 +1245,54 @@ mod tests {
             usable: AtomicBool::new(true),
         };
         assert!(session.active());
+        (session, client)
+    }
+
+    #[test]
+    fn mft_broker_cancelled_prepare_drains_its_reply_and_keeps_the_session() {
+        let (session, client) = connected_session();
+        let received = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let client = startup::raw(&client);
+                let mut request = [0; 7];
+                assert_eq!(startup::read(client, &mut request).unwrap(), request.len());
+                assert_eq!(&request, b"prepare");
+                received.store(true, Ordering::Release);
+                let mut cancel = [0; CANCEL.len()];
+                assert_eq!(startup::read(client, &mut cancel).unwrap(), cancel.len());
+                assert_eq!(&cancel, CANCEL);
+                startup::write(client, &[END]).unwrap();
+                assert_eq!(startup::read(client, &mut request).unwrap(), request.len());
+                assert_eq!(&request, b"another");
+                startup::write(client, &[EXACT_PREPARED]).unwrap();
+            });
+            let reply = session.cancellable_reply(
+                b"prepare",
+                &|| received.load(Ordering::Acquire),
+                &mut [0],
+                Instant::now() + Duration::from_secs(2),
+                PREPARE_POLL,
+                decode_prepare_reply,
+            );
+            assert_eq!(reply.unwrap(), None);
+            assert!(session.active());
+            let next = session.cancellable_reply(
+                b"another",
+                &|| false,
+                &mut [0],
+                Instant::now() + Duration::from_secs(2),
+                PREPARE_POLL,
+                decode_prepare_reply,
+            );
+            assert_eq!(next.unwrap(), Some(true));
+        });
+    }
+
+    #[cfg(feature = "search-perf")]
+    #[test]
+    fn mft_broker_reply_timeout_blocks_reusing_the_pipe_with_a_late_frame() {
+        let (session, client) = connected_session();
         let pending = session.single_reply(
             b"first",
             &|| false,

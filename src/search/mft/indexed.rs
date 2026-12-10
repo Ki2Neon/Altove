@@ -1,4 +1,4 @@
-//! The optional local NTFS posting service. A complete result requires an
+//! The local NTFS posting service. A complete result requires an
 //! ordinary-token namespace watch and a continuous volume journal.
 
 use std::{
@@ -14,8 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use windows::Win32::System::Ioctl::{USN_REASON_FILE_DELETE, USN_REASON_RENAME_OLD_NAME};
-
 use crate::search::{
     Entry, Filter, ListingOptions, MatchPlan, Options, Rank, RowOrder, Target, Top, disk_index,
     journal,
@@ -24,8 +22,8 @@ use crate::search::{
 };
 
 use super::{
-    SearchRequest, broker,
-    fence::LeafFence,
+    SearchFailure, SearchRequest, broker,
+    fence::{LeafFence, MAX_INDEX_DIRTY_FILES},
     indexed_path::{Branches, MAX_BRANCHES},
     indexed_query,
     layout::{LAYOUT_RANGES, LayoutName, RANGE_BUFFER_BYTES},
@@ -42,7 +40,8 @@ use super::{
 
 const MIB: usize = 1 << 20;
 const RECHECK_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_EDITS: usize = 512;
+const BUILD_POLL: Duration = Duration::from_millis(50);
+const SEARCH_TIME: Duration = Duration::from_secs(60);
 const NEARBY_RECORDS: u64 = 32;
 const MAX_RANGE_WIDTH: u64 = 4095;
 const MIN_PARALLEL_CANDIDATES: usize = 128;
@@ -50,11 +49,39 @@ const MAX_VERIFY_WORKERS: usize = 4;
 const VERIFY_WORKER_BYTES: usize = RANGE_BUFFER_BYTES + 2 * MIB;
 const VERIFY_CANCEL_POLL: Duration = Duration::from_millis(2);
 
-static PREPARING: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-static LAST_PREPARE: Mutex<Option<(PathBuf, Instant)>> = Mutex::new(None);
+static PREPARATION: Mutex<Preparation> = Mutex::new(Preparation {
+    running: false,
+    last: None,
+});
 static STATE: Mutex<Option<Snapshot>> = Mutex::new(None);
 static USER_TOKEN: LazyLock<Option<OwnedHandle>> = LazyLock::new(|| broker::audit_token().ok());
+
+struct Preparation {
+    running: bool,
+    last: Option<(PathBuf, Instant, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareStatus {
+    Pending,
+    Ready,
+    Failed,
+}
+
+impl Preparation {
+    fn status(&self, root: &Path) -> Option<PrepareStatus> {
+        if self.running {
+            return Some(PrepareStatus::Pending);
+        }
+        let (volume, finished, ready) = self.last.as_ref()?;
+        (volume == root && finished.elapsed() < RECHECK_INTERVAL).then_some(if *ready {
+            PrepareStatus::Ready
+        } else {
+            PrepareStatus::Failed
+        })
+    }
+}
 
 pub(super) fn memory_mib() -> u32 {
     crate::search::mft_posting_budget_mib()
@@ -65,8 +92,8 @@ pub(super) fn clear() {
     if let Ok(mut state) = STATE.try_lock() {
         *state = None;
     }
-    if let Ok(mut prior) = LAST_PREPARE.try_lock() {
-        *prior = None;
+    if let Ok(mut preparation) = PREPARATION.lock() {
+        preparation.last = None;
     }
 }
 
@@ -98,49 +125,59 @@ pub(super) fn clear_storage() -> io::Result<()> {
 }
 
 pub(in crate::search) fn prepare_indexed(root: PathBuf, options: ListingOptions) {
-    let Some(root) = volume_root(&root) else {
-        return;
-    };
-    if !super::available() {
-        return;
+    if let Some(root) = volume_root(&root) {
+        start_prepare(&root, options);
     }
-    let Ok(mut prior) = LAST_PREPARE.try_lock() else {
-        return;
+}
+
+fn start_prepare(root: &Path, options: ListingOptions) -> PrepareStatus {
+    let Ok(mut preparation) = PREPARATION.lock() else {
+        return PrepareStatus::Failed;
     };
-    if prior
-        .as_ref()
-        .is_some_and(|(path, created)| path == &root && created.elapsed() < RECHECK_INTERVAL)
-        || PREPARING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-    {
-        return;
+    if let Some(status) = preparation.status(root) {
+        return status;
     }
-    *prior = Some((root.clone(), Instant::now()));
+    if !super::available() || !native::supports_scope(root) {
+        return PrepareStatus::Failed;
+    }
+    preparation.running = true;
+    let epoch = EPOCH.load(Ordering::Acquire);
+    let root = root.to_owned();
     let spawn = std::thread::Builder::new()
         .name("altove-mft-posting-build".into())
         .spawn(move || {
-            struct Running;
+            struct Running {
+                root: PathBuf,
+                epoch: u64,
+                ready: bool,
+            }
             impl Drop for Running {
                 fn drop(&mut self) {
-                    PREPARING.store(false, Ordering::Release);
+                    if let Ok(mut preparation) = PREPARATION.lock() {
+                        preparation.running = false;
+                        if EPOCH.load(Ordering::Acquire) == self.epoch {
+                            preparation.last =
+                                Some((std::mem::take(&mut self.root), Instant::now(), self.ready));
+                        }
+                    }
                 }
             }
-            let _running = Running;
-            if !native::supports_scope(&root) {
-                return;
-            }
+            let mut running = Running {
+                root,
+                epoch,
+                ready: false,
+            };
+            let root = &running.root;
             let started = Instant::now();
-            let epoch = EPOCH.load(Ordering::Acquire);
             let stop = || {
-                started.elapsed() >= Duration::from_secs(45)
+                started.elapsed() >= broker::INDEX_BUILD_TIME
                     || EPOCH.load(Ordering::Acquire) != epoch
             };
-            let ready = if native::is_elevated() {
+            running.ready = if native::is_elevated() {
                 USER_TOKEN.as_ref().is_some_and(|token| {
                     let memory = broker::resident_budget_bytes(memory_mib()).unwrap_or(0);
                     prepare(
-                        &root,
+                        root,
                         Budget {
                             memory,
                             disk: disk_index::budget(),
@@ -151,35 +188,47 @@ pub(in crate::search) fn prepare_indexed(root: PathBuf, options: ListingOptions)
                     )
                 })
             } else {
-                let stamp = resident_watch::register(&root)
+                let stamp = resident_watch::register(root)
                     .and_then(|checkpoint| serde_json::to_vec(&checkpoint).ok())
                     .unwrap_or_default();
-                broker::prepare_indexed(&root, options, &stamp, &stop)
+                broker::prepare_indexed(root, options, &stamp, &stop)
             };
             if crate::search::search_performance_trace() {
                 eprintln!(
                     "altove_perf search_mft_postings_prepare {} {:.3}",
-                    if ready { "ready" } else { "unavailable" },
+                    if running.ready {
+                        "ready"
+                    } else {
+                        "unavailable"
+                    },
                     started.elapsed().as_secs_f64() * 1_000.0
                 );
             }
         });
     if spawn.is_err() {
-        PREPARING.store(false, Ordering::Release);
+        preparation.running = false;
+        PrepareStatus::Failed
+    } else {
+        PrepareStatus::Pending
     }
-}
-
-fn is_preparing() -> bool {
-    PREPARING.load(Ordering::Acquire)
 }
 
 pub(in crate::search) fn indexed_search(
     root: &Path,
     listing: ListingOptions,
     request: SearchRequest<'_>,
-    deadline: Instant,
     stop: &dyn Fn() -> bool,
-) -> Option<Vec<Entry>> {
+) -> Result<Vec<Entry>, SearchFailure> {
+    let root = if native::is_elevated() {
+        let token = USER_TOKEN.as_ref().ok_or(SearchFailure::Scope)?;
+        broker::with_impersonation(token, || local_directory::mft_search_scope_path(root))
+            .ok()
+            .flatten()
+    } else {
+        local_directory::mft_search_scope_path(root)
+    }
+    .ok_or(SearchFailure::Scope)?;
+    let volume = volume_root(&root).ok_or(SearchFailure::Scope)?;
     let query = Query {
         text: request.text,
         options: request.options,
@@ -187,17 +236,24 @@ pub(in crate::search) fn indexed_search(
         path: request.spec.target == Target::Path,
         nested: request.nested,
     };
-    if let Some(entries) = indexed(root, listing, query, deadline, stop) {
-        return Some(entries);
+    let attempt = || indexed(&root, listing, query, Instant::now() + SEARCH_TIME, stop);
+    if let Some(entries) = attempt() {
+        return Ok(entries);
     }
-    if stop() || Instant::now() >= deadline {
-        return None;
+    // Constructing a cold volume has a separate budget. A newer keystroke
+    // cancels this wait but leaves the reusable build running.
+    let build_wait = Instant::now() + 2 * broker::INDEX_BUILD_TIME;
+    loop {
+        if stop() || Instant::now() >= build_wait {
+            return Err(SearchFailure::Prepare);
+        }
+        match start_prepare(&volume, listing) {
+            PrepareStatus::Ready => break,
+            PrepareStatus::Failed => return Err(SearchFailure::Prepare),
+            PrepareStatus::Pending => std::thread::sleep(BUILD_POLL),
+        }
     }
-    prepare_indexed(root.to_owned(), listing);
-    while is_preparing() && !stop() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    indexed(root, listing, query, deadline, stop)
+    attempt().ok_or(SearchFailure::Query)
 }
 
 #[derive(Clone, Copy)]
@@ -394,36 +450,16 @@ impl Snapshot {
         let at = journal::position(&self.root)?;
         let observed = self.watch.parents()?;
         let changes = index_changes(&self.root, self.cursor, at, self.ignored_parent, stop)?;
-        let mut affected = BTreeMap::<_, Hashes>::new();
-        let mut notified = changes.iter().map(|change| change.file).collect::<Vec<_>>();
-        notified.sort_unstable();
-        if !observed
-            .files
-            .iter()
-            .all(|file| notified.binary_search(file).is_ok())
-        {
-            return None;
-        }
-        // Old spellings identify affected buckets. Keep a slot-wide mask for
-        // every changed ID, including unknown old names and reused slots.
-        for change in changes {
-            let old = affected.entry(change.file & MAX_RECORD).or_default();
-            if change.reasons & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0 {
-                old.extend(Hashes::from_units(change.name));
-            }
-        }
-        if let BaseIndex::Disk(index) = &self.base
-            && let Some(delta) = &index.delta
-        {
-            for &slot in delta.masked_records() {
-                affected.entry(slot).or_default();
-            }
-        }
-        if affected.len() > MAX_EDITS {
-            return None;
-        }
+        let masked = match &self.base {
+            BaseIndex::Disk(index) => index.delta.as_ref().map(|delta| delta.masked_records()),
+            BaseIndex::Memory(_) => None,
+        };
+        let slots = dirty_slots(
+            changes.iter().map(|change| change.file),
+            &observed.files,
+            masked.unwrap_or_default(),
+        )?;
         let volume = IndexedVolume::open(&self.root, &self.scope)?;
-        let slots = affected.keys().copied().collect::<Vec<_>>();
         let refreshed = current_hashes(&volume, &slots, stop)?;
         let at = quiet_cursor(&self.root, &replacement, at, self.ignored_parent, stop)?;
         match &mut self.base {
@@ -444,6 +480,39 @@ impl Snapshot {
         self.watch = replacement;
         Some(())
     }
+
+    fn refresh(&mut self, stamp: &[u8], stop: &dyn Fn() -> bool, token: &OwnedHandle) -> bool {
+        for _ in 0..3 {
+            if let Some(cursor) = self.stable(stop) {
+                self.cursor = cursor;
+                return true;
+            }
+            if stop() || self.watch.observed_change() {
+                break;
+            }
+            if self.replay(stamp, stop, token).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn dirty_slots(
+    journal_files: impl Iterator<Item = u64>,
+    watched_files: &[u64],
+    existing_masks: &[u64],
+) -> Option<Vec<u64>> {
+    // NTFS can combine journal reasons for an open file. The independently
+    // observed IDs still need to be refreshed when a journal reason is absent.
+    let mut slots = journal_files
+        .chain(watched_files.iter().copied())
+        .map(|file| file & MAX_RECORD)
+        .chain(existing_masks.iter().copied())
+        .collect::<Vec<_>>();
+    slots.sort_unstable();
+    slots.dedup();
+    (slots.len() <= MAX_INDEX_DIRTY_FILES).then_some(slots)
 }
 
 impl DiskIndex {
@@ -523,11 +592,7 @@ pub(super) fn prepare(
         && active.disk_quota == disk_quota
         && active.memory == memory
     {
-        if let Some(cursor) = active.stable(stop) {
-            active.cursor = cursor;
-            return true;
-        }
-        if active.replay(stamp, stop, token).is_some() {
+        if active.refresh(stamp, stop, token) {
             return true;
         }
     }
@@ -663,12 +728,7 @@ fn build(
         memory,
         disk_quota,
     };
-    if let Some(cursor) = prepared.stable(stop) {
-        prepared.cursor = cursor;
-    } else {
-        prepared.replay(stamp, stop, token)?;
-    }
-    Some(prepared)
+    prepared.refresh(stamp, stop, token).then_some(prepared)
 }
 
 fn restore(
@@ -1025,6 +1085,7 @@ impl<'a> Ranking<'a> {
             relative,
             file_ref: row.file_ref,
             parent_ref: row.parent_ref,
+            #[cfg(any(test, feature = "search-perf"))]
             attributes: row.attributes,
         };
         let verified = broker::with_impersonation(self.token, || {
@@ -1039,9 +1100,6 @@ impl<'a> Ranking<'a> {
         .ok()?;
         match verified {
             RankedVerification::Listed(entry, order) => {
-                if candidate.attributes != entry.metadata.attributes {
-                    return None;
-                }
                 if self.mode.path_seed.is_some() && crate::search::tree_folder(&entry) {
                     self.branches
                         .add(&entry, candidate.file_ref, order.clone())?;
@@ -1211,6 +1269,38 @@ fn volume_root(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_waits_for_the_requested_volume_and_expires_recent_failures() {
+        let c = PathBuf::from(r"C:\");
+        let d = Path::new(r"D:\");
+        let mut state = Preparation {
+            running: true,
+            last: None,
+        };
+        assert_eq!(state.status(&c), Some(PrepareStatus::Pending));
+        assert_eq!(state.status(d), Some(PrepareStatus::Pending));
+
+        state.running = false;
+        state.last = Some((c.clone(), Instant::now(), true));
+        assert_eq!(state.status(&c), Some(PrepareStatus::Ready));
+        assert_eq!(state.status(d), None);
+
+        state.last = Some((c.clone(), Instant::now(), false));
+        assert_eq!(state.status(&c), Some(PrepareStatus::Failed));
+        state.last = Some((c.clone(), Instant::now() - RECHECK_INTERVAL, false));
+        assert_eq!(state.status(&c), None);
+    }
+
+    #[test]
+    fn indexed_replay_keeps_watch_only_slots_and_deduplicates_reused_ids() {
+        let sequence = 1_u64 << 48;
+        let slots = dirty_slots([1, sequence | 3].into_iter(), &[sequence | 1, 2], &[4]);
+        assert_eq!(slots.as_deref(), Some([1, 2, 3, 4].as_slice()));
+        let limit = MAX_INDEX_DIRTY_FILES as u64;
+        assert!(dirty_slots(1..=limit, &[1], &[]).is_some());
+        assert!(dirty_slots(1..=limit, &[limit + 1], &[]).is_none());
+    }
 
     #[test]
     fn indexed_verifiers_respect_candidate_memory_and_worker_boundaries() {

@@ -47,6 +47,7 @@ const INITIAL_RANGE_BUFFER_BYTES: usize = 128 * 1024;
 pub(super) struct LayoutName<'a> {
     pub(super) file_ref: u64,
     pub(super) parent_ref: u64,
+    #[cfg(any(test, feature = "search-perf"))]
     pub(super) attributes: u32,
     name: &'a [u8],
 }
@@ -544,6 +545,7 @@ fn decode_names<'a>(
         file,
         offset_of!(FILE_LAYOUT_ENTRY, FileReferenceNumber),
     )?);
+    #[cfg(any(test, feature = "search-perf"))]
     let attributes = number(file, offset_of!(FILE_LAYOUT_ENTRY, FileAttributes))?;
     let mut names = file.get(first..).ok_or(LayoutError::InvalidData)?;
     let mut index = 0_usize;
@@ -579,6 +581,7 @@ fn decode_names<'a>(
             if !visit(LayoutName {
                 file_ref,
                 parent_ref,
+                #[cfg(any(test, feature = "search-perf"))]
                 attributes,
                 name,
             }) {

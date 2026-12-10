@@ -26,8 +26,6 @@ impl Position {
 pub(super) struct NameChange {
     pub(super) file: u64,
     pub(super) parent: u64,
-    pub(super) reasons: u32,
-    pub(super) name: Vec<u16>,
 }
 
 #[cfg(test)]
@@ -114,6 +112,8 @@ mod windows_journal {
 
     const MAX_RECORDS: usize = 32_768;
     const MAX_STABILITY_TIME: Duration = Duration::from_millis(100);
+    const INDEX_REPLAY_TIME: Duration = Duration::from_secs(2);
+    const MAX_INDEX_CHANGES: usize = 16_384;
     #[cfg(any(test, feature = "search-perf"))]
     const DIRECTORY: u32 = 0x10;
     #[cfg(any(test, feature = "search-perf"))]
@@ -245,8 +245,7 @@ mod windows_journal {
         }
     }
 
-    /// Read namespace changes with names on the elevated side only. An empty
-    /// name is useful for invalidating the slot but cannot identify a bucket.
+    /// Read the identities changed in the journal window, on the elevated side.
     pub(in crate::search) fn index_name_changes(
         root: &Path,
         before: Position,
@@ -261,7 +260,7 @@ mod windows_journal {
             true,
             stop,
             |bytes, start, end, remaining| {
-                checked_name_page(bytes, start, end, remaining, |record, shift| {
+                checked_name_page(bytes, start, end, remaining, true, |record, shift| {
                     let reasons = u32::from_le_bytes(value(record, 40 + shift)?);
                     if reasons & (LEAF_NAME_REASONS | USN_REASON_HARD_LINK_CHANGE) == 0 {
                         return Some(true);
@@ -274,22 +273,11 @@ mod windows_journal {
                         || (shift != 0
                             && (value::<8>(record, 16)? != [0; 8]
                                 || value::<8>(record, 32)? != [0; 8]))
-                        || changes.len() >= 512
+                        || changes.len() >= MAX_INDEX_CHANGES
                     {
                         return None;
                     }
-                    let offset = usize::from(u16::from_le_bytes(value(record, 58 + shift)?));
-                    let len = usize::from(u16::from_le_bytes(value(record, 56 + shift)?));
-                    let name = record.get(offset..offset + len)?;
-                    changes.push(NameChange {
-                        file,
-                        parent,
-                        reasons,
-                        name: name
-                            .chunks_exact(2)
-                            .map(|part| u16::from_le_bytes([part[0], part[1]]))
-                            .collect(),
-                    });
+                    changes.push(NameChange { file, parent });
                     Some(true)
                 })
             },
@@ -330,7 +318,12 @@ mod windows_journal {
         mut inspect: impl FnMut(&[u8], i64, i64, &mut usize) -> Option<(i64, bool)>,
     ) -> Option<bool> {
         let started = Instant::now();
-        let expired = || stop() || started.elapsed() >= MAX_STABILITY_TIME;
+        let budget = if names {
+            INDEX_REPLAY_TIME
+        } else {
+            MAX_STABILITY_TIME
+        };
+        let expired = || stop() || started.elapsed() >= budget;
         if expired() || before.id != after.id || before.offset > after.offset {
             return None;
         }
@@ -348,6 +341,10 @@ mod windows_journal {
 
         let mut cursor = before.offset;
         let mut input = journal_input(before.id);
+        if names {
+            input[8..12]
+                .copy_from_slice(&(LEAF_NAME_REASONS | USN_REASON_HARD_LINK_CHANGE).to_le_bytes());
+        }
         let mut output = vec![0_u8; 64 * 1024];
         let mut remaining = MAX_RECORDS;
         while cursor < after.offset {
@@ -377,7 +374,7 @@ mod windows_journal {
         end: i64,
         remaining: &mut usize,
     ) -> Option<(i64, bool)> {
-        checked_name_page(bytes, start, end, remaining, |record, shift| {
+        checked_name_page(bytes, start, end, remaining, false, |record, shift| {
             let reason = u32::from_le_bytes(value(record, 40 + shift)?);
             let attributes = u32::from_le_bytes(value(record, 52 + shift)?);
             Some(
@@ -396,7 +393,7 @@ mod windows_journal {
         remaining: &mut usize,
         parents: &mut Vec<u64>,
     ) -> Option<(i64, bool)> {
-        checked_name_page(bytes, start, end, remaining, |record, shift| {
+        checked_name_page(bytes, start, end, remaining, false, |record, shift| {
             let reason = u32::from_le_bytes(value(record, 40 + shift)?);
             let attributes = u32::from_le_bytes(value(record, 52 + shift)?);
             // V3 widens both references to 128 bits. NTFS uses the low 64 bits.
@@ -434,11 +431,14 @@ mod windows_journal {
         start: i64,
         end: i64,
         remaining: &mut usize,
+        filtered: bool,
         mut inspect: impl FnMut(&[u8], usize) -> Option<bool>,
     ) -> Option<(i64, bool)> {
         let (next, mut records) = bytes.split_first_chunk::<8>()?;
         let next = i64::from_le_bytes(*next);
-        if next <= start || records.is_empty() {
+        // The kernel can advance through a page without returning a record
+        // when none match the selected reasons. A stationary cursor proves nothing.
+        if next <= start || (records.is_empty() && !filtered) {
             return None;
         }
         let mut previous = start.checked_sub(1)?;
@@ -562,6 +562,50 @@ mod windows_journal {
         use windows::Win32::System::Ioctl::USN_REASON_BASIC_INFO_CHANGE;
 
         use super::*;
+
+        #[test]
+        fn filtered_index_page_requires_an_advancing_cursor_even_without_matching_records() {
+            let start = 100_i64;
+            let next = 200_i64;
+            let mut remaining = 1;
+            fn no_records(_: &[u8], _: usize) -> Option<bool> {
+                panic!("unexpected record in cursor-only response");
+            }
+            assert_eq!(
+                checked_name_page(
+                    &next.to_le_bytes(),
+                    start,
+                    next,
+                    &mut remaining,
+                    true,
+                    no_records
+                ),
+                Some((next, true))
+            );
+            assert_eq!(remaining, 1);
+            assert!(
+                checked_name_page(
+                    &start.to_le_bytes(),
+                    start,
+                    next,
+                    &mut remaining,
+                    true,
+                    no_records
+                )
+                .is_none()
+            );
+            assert!(
+                checked_name_page(
+                    &next.to_le_bytes(),
+                    start,
+                    next,
+                    &mut remaining,
+                    false,
+                    no_records
+                )
+                .is_none()
+            );
+        }
 
         fn record(version: u16, offset: i64, reason: u32, attributes: u32) -> Vec<u8> {
             let shift = if version == 3 { 16 } else { 0 };

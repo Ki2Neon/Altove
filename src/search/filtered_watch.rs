@@ -128,13 +128,18 @@ impl Watch {
         let names = Subscription::leaf_names(root)?;
         let structure = Subscription::structure(root)?;
         Self::start_subscriptions([names, structure], move |batch| {
-            emit(match batch {
-                Some(Notification::LeafNames(names)) => {
-                    Some(names.into_iter().map(|change| change.identity).collect())
-                }
-                Some(Notification::Paths(_structure)) => None,
-                None => None,
-            });
+            emit(batch.and_then(name_identities));
+        })
+    }
+
+    pub(super) fn start_namespace_names(
+        root: &Path,
+        emit: impl Fn(Option<Vec<LeafNameChange>>) + Send + Sync + 'static,
+    ) -> Option<Self> {
+        let mut names = Subscription::leaf_names(root)?;
+        names.filter |= FILE_NOTIFY_CHANGE_DIR_NAME;
+        Self::start_subscriptions([names], move |batch| {
+            emit(batch.and_then(name_identities));
         })
     }
 
@@ -237,6 +242,15 @@ impl Watch {
             let _ = unsafe { SetEvent(raw(&self.signals.stop)) };
         }
         ready
+    }
+}
+
+fn name_identities(batch: Notification) -> Option<Vec<LeafNameChange>> {
+    match batch {
+        Notification::LeafNames(names) => {
+            Some(names.into_iter().map(|change| change.identity).collect())
+        }
+        Notification::Paths(_structure) => None,
     }
 }
 
@@ -427,7 +441,8 @@ impl Pending {
         // All words are initialized, and completion bounded the valid bytes.
         let bytes = unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast(), size) };
         if self.subscription.extended {
-            return decode_leaf_names(bytes).map(Notification::LeafNames);
+            let namespace = self.subscription.filter.0 & FILE_NOTIFY_CHANGE_DIR_NAME.0 != 0;
+            return decode_leaf_names(bytes, namespace).map(Notification::LeafNames);
         }
         #[cfg(feature = "search-perf")]
         if self.subscription.classified {
@@ -548,7 +563,7 @@ fn relative_name(bytes: &[u8]) -> Option<PathBuf> {
     Some(OsString::from_wide(&wide).into())
 }
 
-fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafPathChange>> {
+fn decode_leaf_names(mut bytes: &[u8], namespace: bool) -> Option<Vec<LeafPathChange>> {
     use std::mem::offset_of;
 
     type Record = FILE_NOTIFY_EXTENDED_INFORMATION;
@@ -559,10 +574,11 @@ fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafPathChange>> {
         let next = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
         let action = u32::from_le_bytes(header[4..8].try_into().ok()?);
         let action = match action {
-            action if action == FILE_ACTION_ADDED.0 => LeafAction::Added,
-            action if action == FILE_ACTION_REMOVED.0 => LeafAction::Removed,
-            action if action == FILE_ACTION_RENAMED_OLD_NAME.0 => LeafAction::RenameOld,
-            action if action == FILE_ACTION_RENAMED_NEW_NAME.0 => LeafAction::RenameNew,
+            action if action == FILE_ACTION_ADDED.0 => Some(LeafAction::Added),
+            action if action == FILE_ACTION_REMOVED.0 => Some(LeafAction::Removed),
+            action if action == FILE_ACTION_RENAMED_OLD_NAME.0 => Some(LeafAction::RenameOld),
+            action if action == FILE_ACTION_RENAMED_NEW_NAME.0 => Some(LeafAction::RenameNew),
+            action if action == FILE_ACTION_MODIFIED.0 && namespace => None,
             _ => return None,
         };
         let name_len = u32::from_le_bytes(
@@ -584,7 +600,8 @@ fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafPathChange>> {
         if name_len == 0
             || !name_len.is_multiple_of(2)
             || name_len > tail.len()
-            || attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT).0 != 0
+            || (!namespace
+                && attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT).0 != 0)
             || matches!(file, 0 | u64::MAX)
             || matches!(parent, 0 | u64::MAX)
             || file == parent
@@ -593,15 +610,17 @@ fn decode_leaf_names(mut bytes: &[u8]) -> Option<Vec<LeafPathChange>> {
         }
         // NTFS may report an 8.3 alias. The parent ID selects the live listing.
         let _name = relative_name(tail.get(..name_len)?)?;
-        changes.push(LeafPathChange {
-            #[cfg(feature = "search-perf")]
-            path: _name,
-            identity: LeafNameChange {
-                file,
-                parent,
-                action,
-            },
-        });
+        if let Some(action) = action {
+            changes.push(LeafPathChange {
+                #[cfg(feature = "search-perf")]
+                path: _name,
+                identity: LeafNameChange {
+                    file,
+                    parent,
+                    action,
+                },
+            });
+        }
         if next == 0 {
             return (tail.len() - name_len < 8).then_some(changes);
         }
@@ -688,7 +707,7 @@ mod tests {
             0,
         );
         old.extend_from_slice(&new);
-        let decoded = decode_leaf_names(&old).unwrap();
+        let decoded = decode_leaf_names(&old, false).unwrap();
         #[cfg(feature = "search-perf")]
         {
             assert_eq!(decoded[0].path, Path::new(r"long\FILEAB~1.TXT"));
@@ -712,10 +731,10 @@ mod tests {
                 },
             ]
         );
-        assert!(decode_leaf_names(&old[..old.len() - 1]).is_none());
+        assert!(decode_leaf_names(&old[..old.len() - 1], false).is_none());
         old[..4].copy_from_slice(&4_u32.to_le_bytes());
-        assert!(decode_leaf_names(&old).is_none());
-        assert!(decode_leaf_names(&[]).is_none());
+        assert!(decode_leaf_names(&old, false).is_none());
+        assert!(decode_leaf_names(&[], false).is_none());
         for (action, parent, attrs) in [
             (FILE_ACTION_MODIFIED.0, 9, 0),
             (FILE_ACTION_ADDED.0, 0, 0),
@@ -724,11 +743,38 @@ mod tests {
             (FILE_ACTION_ADDED.0, 9, FILE_ATTRIBUTE_DIRECTORY.0),
             (FILE_ACTION_REMOVED.0, 9, FILE_ATTRIBUTE_REPARSE_POINT.0),
         ] {
-            assert!(decode_leaf_names(&record("file", action, 20, parent, attrs)).is_none());
+            assert!(decode_leaf_names(&record("file", action, 20, parent, attrs), false).is_none());
         }
         for name in [r"C:\absolute", r"a\..\escape", r"\rooted", "a:stream"] {
-            assert!(decode_leaf_names(&record(name, FILE_ACTION_ADDED.0, 20, 9, 0)).is_none());
+            assert!(
+                decode_leaf_names(&record(name, FILE_ACTION_ADDED.0, 20, 9, 0), false).is_none()
+            );
         }
+
+        let folder = record(
+            "folder",
+            FILE_ACTION_ADDED.0,
+            42,
+            9,
+            FILE_ATTRIBUTE_DIRECTORY.0,
+        );
+        let metadata = record(
+            "folder",
+            FILE_ACTION_MODIFIED.0,
+            42,
+            9,
+            FILE_ATTRIBUTE_DIRECTORY.0,
+        );
+        assert_eq!(
+            decode_leaf_names(&folder, true).unwrap()[0].identity,
+            LeafNameChange {
+                file: 42,
+                parent: 9,
+                action: LeafAction::Added
+            }
+        );
+        assert!(decode_leaf_names(&metadata, true).unwrap().is_empty());
+        assert!(decode_leaf_names(&metadata[..metadata.len() - 1], true).is_none());
     }
 
     #[test]

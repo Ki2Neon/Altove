@@ -74,6 +74,7 @@ fn record(invalidated: &AtomicBool, batch: Option<&ChangeBatch>) {
 }
 
 pub(super) const MAX_DIRTY_PARENTS: usize = 64;
+pub(super) const MAX_INDEX_DIRTY_FILES: usize = 8192;
 
 pub(super) struct DirtyParents {
     pub(super) generation: u64,
@@ -92,13 +93,20 @@ impl LeafFence {
     /// The caller opens this fence under the ordinary token before capturing its base cursor.
     #[cfg(any(test, feature = "search-perf"))]
     pub(super) fn start(root: &Path) -> Option<Self> {
-        Self::start_ignoring(root, None)
+        Self::start_watch(root, None, false)
     }
 
     pub(super) fn start_ignoring(root: &Path, ignored_parent: Option<u64>) -> Option<Self> {
-        let state = Arc::new(LeafState::default());
+        Self::start_watch(root, ignored_parent, true)
+    }
+
+    fn start_watch(root: &Path, ignored_parent: Option<u64>, namespace: bool) -> Option<Self> {
+        let state = Arc::new(LeafState {
+            namespace,
+            ..LeafState::default()
+        });
         let callback = Arc::clone(&state);
-        let watch = Watch::start_leaf_names(root, move |mut batch| {
+        let notify = move |mut batch: Option<Vec<LeafNameChange>>| {
             if let Some(items) = &mut batch {
                 items.retain(|item| Some(item.parent) != ignored_parent);
                 if items.is_empty() {
@@ -106,7 +114,12 @@ impl LeafFence {
                 }
             }
             callback.record(batch)
-        })?;
+        };
+        let watch = if namespace {
+            Watch::start_namespace_names(root, notify)?
+        } else {
+            Watch::start_leaf_names(root, notify)?
+        };
         let scope_identity = mft_scope_identity(root)?;
         watch
             .watches_ntfs_directory(scope_identity)
@@ -121,7 +134,7 @@ impl LeafFence {
         self.scope_identity
     }
 
-    /// True after a structural change, notification failure, or budget exhaustion.
+    /// True after notification loss, budget exhaustion, or a legacy proof failure.
     pub(super) fn observed_change(&self) -> bool {
         self.state.invalidated.load(Ordering::Acquire)
     }
@@ -149,6 +162,7 @@ impl LeafFence {
 
 #[derive(Default)]
 struct LeafState {
+    namespace: bool,
     invalidated: AtomicBool,
     changed: AtomicBool,
     parents: Mutex<ParentChanges>,
@@ -163,7 +177,7 @@ impl LeafState {
             self.invalidated.store(true, Ordering::Release);
             return;
         };
-        if batch.is_none_or(|batch| !changes.apply(batch)) {
+        if batch.is_none_or(|batch| !changes.apply(batch, self.namespace)) {
             self.invalidated.store(true, Ordering::Release);
         } else {
             self.changed.store(true, Ordering::Release);
@@ -180,22 +194,32 @@ struct ParentChanges {
 }
 
 impl ParentChanges {
-    fn apply(&mut self, batch: Vec<LeafNameChange>) -> bool {
+    fn apply(&mut self, batch: Vec<LeafNameChange>, namespace: bool) -> bool {
         let Some(generation) = self.generation.checked_add(1).filter(|_| !batch.is_empty()) else {
             return false;
         };
+        let file_limit = if namespace {
+            MAX_INDEX_DIRTY_FILES
+        } else {
+            512
+        };
         for change in batch {
+            if let Err(index) = self.files.binary_search(&change.file) {
+                if self.files.len() == file_limit {
+                    return false;
+                }
+                self.files.insert(index, change.file);
+            }
+            // A posting repair refreshes the record's names from NTFS. A
+            // rename half still identifies the record, even at a scope edge.
+            if namespace {
+                continue;
+            }
             if let Err(index) = self.ids.binary_search(&change.parent) {
                 if self.ids.len() == MAX_DIRTY_PARENTS {
                     return false;
                 }
                 self.ids.insert(index, change.parent);
-            }
-            if let Err(index) = self.files.binary_search(&change.file) {
-                if self.files.len() == 512 {
-                    return false;
-                }
-                self.files.insert(index, change.file);
             }
             match change.action {
                 LeafAction::RenameOld => {
@@ -296,15 +320,15 @@ mod tests {
             action,
         };
         let mut changes = ParentChanges::default();
-        assert!(changes.apply(vec![leaf(20, 8, LeafAction::RenameOld)]));
+        assert!(changes.apply(vec![leaf(20, 8, LeafAction::RenameOld)], false));
         assert_eq!(changes.renaming, [20]);
-        assert!(changes.apply(vec![leaf(20, 7, LeafAction::RenameNew)]));
+        assert!(changes.apply(vec![leaf(20, 7, LeafAction::RenameNew)], false));
         assert!(changes.renaming.is_empty());
         assert_eq!(changes.ids, [7, 8]);
-        assert!(changes.apply(vec![leaf(21, 8, LeafAction::Added)]));
+        assert!(changes.apply(vec![leaf(21, 8, LeafAction::Added)], false));
         assert_eq!(changes.ids, [7, 8]);
         assert_eq!(changes.generation, 3);
-        assert!(!changes.apply(vec![leaf(22, 8, LeafAction::RenameNew)]));
+        assert!(!changes.apply(vec![leaf(22, 8, LeafAction::RenameNew)], false));
 
         let state = LeafState::default();
         let budget = MAX_DIRTY_PARENTS as u64;
@@ -319,6 +343,88 @@ mod tests {
         assert!(!state.invalidated.load(Ordering::Acquire));
         state.record(Some(vec![leaf(200, budget + 1, LeafAction::Added)]));
         assert!(state.invalidated.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn posting_namespace_fence_tracks_ids_at_the_limit_and_latches_loss() {
+        let state = LeafState {
+            namespace: true,
+            ..LeafState::default()
+        };
+        let rename = |file, action| LeafNameChange {
+            file,
+            parent: file + MAX_INDEX_DIRTY_FILES as u64,
+            action,
+        };
+        let limit = MAX_INDEX_DIRTY_FILES as u64;
+        state.record(Some(
+            (1..=limit)
+                .map(|file| rename(file, LeafAction::RenameNew))
+                .collect(),
+        ));
+        {
+            let changes = state.parents.lock().unwrap();
+            assert_eq!(changes.files.len(), MAX_INDEX_DIRTY_FILES);
+            assert!(changes.renaming.is_empty());
+        }
+        state.record(Some(vec![rename(limit, LeafAction::RenameOld)]));
+        assert!(!state.invalidated.load(Ordering::Acquire));
+        state.record(Some(vec![rename(limit + 1, LeafAction::Added)]));
+        assert!(state.invalidated.load(Ordering::Acquire));
+
+        let loss = LeafState {
+            namespace: true,
+            ..LeafState::default()
+        };
+        loss.record(None);
+        assert!(loss.invalidated.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn posting_namespace_fence_ignores_attributes_and_tracks_folder_renames() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let file = self.0.join("file.txt");
+                if let Ok(metadata) = fs::metadata(&file) {
+                    let mut permissions = metadata.permissions();
+                    permissions.set_readonly(false);
+                    let _ = fs::set_permissions(&file, permissions);
+                }
+                let _ = fs::remove_file(file);
+                let _ = fs::remove_dir(self.0.join("before"));
+                let _ = fs::remove_dir(self.0.join("after"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("altove-posting-watch-{}", std::process::id())),
+        );
+        fs::create_dir(&fixture.0).unwrap();
+        let root = fs::canonicalize(&fixture.0).unwrap();
+        let file = root.join("file.txt");
+        let before = root.join("before");
+        fs::create_dir(&before).unwrap();
+        fs::write(&file, b"contents").unwrap();
+        let folder = mft_scope_identity(&before).unwrap().1;
+        let fence = LeafFence::start_ignoring(&root, None).unwrap();
+
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        assert!(fence.parents().unwrap().files.is_empty());
+
+        fs::rename(before, root.join("after")).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            let changes = fence.parents().unwrap();
+            if changes.generation > 0 {
+                assert_eq!(changes.files, [folder]);
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the directory rename did not reach the posting fence");
     }
 
     #[test]

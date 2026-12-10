@@ -323,6 +323,9 @@ mod tests {
         assert!(verify_mft_identified(&scope, relative, options, &|| false, None).is_none());
         assert!(super::super::local_directory::mft_scope_identity(&branch).is_none());
         assert!(super::super::local_directory::read_mft_candidate(&branch.join("nested")).is_err());
+        let resolve_scope = super::super::local_directory::mft_search_scope_path;
+        assert!(resolve_scope(&branch.join("nested")).is_none());
+        assert!(resolve_scope(&scope.join("BRANCH").join("Nested")).is_none());
         assert!(
             verify(&scope, Path::new("branch"), options, &|| false)
                 .unwrap()

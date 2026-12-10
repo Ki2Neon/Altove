@@ -12,9 +12,6 @@ use crate::browser::ListingOptions;
 
 #[cfg(all(windows, feature = "search-perf"))]
 use std::time::Duration;
-#[cfg(not(windows))]
-use std::time::Instant;
-
 #[cfg(all(windows, feature = "search-perf"))]
 pub(super) mod audit;
 #[cfg(windows)]
@@ -66,15 +63,21 @@ pub(super) struct SearchRequest<'a> {
     pub(super) nested: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SearchFailure {
+    Scope,
+    Prepare,
+    Query,
+}
+
 #[cfg(not(windows))]
 pub(super) fn indexed_search(
     _: &Path,
     _: ListingOptions,
     _: SearchRequest<'_>,
-    _: Instant,
     _: &dyn Fn() -> bool,
-) -> Option<Vec<crate::browser::Entry>> {
-    None
+) -> Result<Vec<crate::browser::Entry>, SearchFailure> {
+    Err(SearchFailure::Scope)
 }
 
 #[cfg(not(windows))]
@@ -660,6 +663,7 @@ mod native {
     pub(super) struct IndexedVolume {
         volume: Volume,
         scope_path: PathBuf,
+        scope_reference: u64,
     }
 
     impl IndexedVolume {
@@ -674,6 +678,7 @@ mod native {
             Some(Self {
                 volume: open_ntfs_volume_at(drive, Some(&scope.volume_device))?,
                 scope_path,
+                scope_reference: scope.identity.1,
             })
         }
 
@@ -705,21 +710,30 @@ mod native {
             record: &layout::LayoutName<'_>,
             scratch: &mut Vec<u16>,
         ) -> Option<Option<PathBuf>> {
-            let parent = relative_parent(
-                HANDLE(self.volume.handle.as_raw_handle()),
-                record.parent_ref,
-                scratch,
-                FILE_READ_ATTRIBUTES.0,
-            )?;
-            let Ok(parent) = parent.strip_prefix(&self.scope_path) else {
-                return Some(None);
-            };
             let units = || wide_units(record.name_bytes());
-            ordinary_name(units()).then(|| {
-                scratch.clear();
-                scratch.extend(units());
-                Some(parent.join(OsString::from_wide(scratch)))
-            })
+            if !ordinary_name(units()) {
+                return Some(None);
+            }
+            let mut path = PathBuf::new();
+            if record.parent_ref != self.scope_reference {
+                let Some(parent) = checked_relative_parent(
+                    HANDLE(self.volume.handle.as_raw_handle()),
+                    record.parent_ref,
+                    scratch,
+                    FILE_READ_ATTRIBUTES.0,
+                )?
+                else {
+                    return Some(None);
+                };
+                let Ok(parent) = parent.strip_prefix(&self.scope_path) else {
+                    return Some(None);
+                };
+                path.push(parent);
+            }
+            scratch.clear();
+            scratch.extend(units());
+            path.push(OsString::from_wide(scratch));
+            Some(Some(path))
         }
     }
 
@@ -764,8 +778,8 @@ mod native {
             0,
         ];
         let path = device.unwrap_or(&path);
-        // This volume handle requests read access only. Access denial leaves
-        // the regular search worker responsible for the entire result.
+        // This volume handle requests read access only. Enumeration runs
+        // under the elevated helper; path verification uses the GUI token.
         let volume = unsafe {
             CreateFileW(
                 PCWSTR(path.as_ptr()),
@@ -783,12 +797,23 @@ mod native {
         })
     }
 
+    #[cfg(feature = "search-perf")]
     fn relative_parent(
         volume: HANDLE,
         parent: u64,
         buffer: &mut Vec<u16>,
         access: u32,
     ) -> Option<PathBuf> {
+        checked_relative_parent(volume, parent, buffer, access).flatten()
+    }
+
+    /// None is an I/O failure. Some(None) is a confirmed non-traversable name.
+    fn checked_relative_parent(
+        volume: HANDLE,
+        parent: u64,
+        buffer: &mut Vec<u16>,
+        access: u32,
+    ) -> Option<Option<PathBuf>> {
         let mut id = FILE_ID_DESCRIPTOR {
             dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: FileIdType,
@@ -823,7 +848,7 @@ mod native {
         if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
             || tag.FileAttributes & REPARSE_POINT != 0
         {
-            return None;
+            return Some(None);
         }
         for _ in 0..2 {
             let length =
@@ -832,7 +857,7 @@ mod native {
                 return None;
             }
             if length < buffer.len() {
-                return volume_relative_path(&buffer[..length]);
+                return Some(volume_relative_path(&buffer[..length]));
             }
             let needed = length.max(buffer.len() + 1);
             if needed > MAX_PATH_UNITS {

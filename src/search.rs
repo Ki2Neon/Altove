@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[cfg(all(windows, any(test, feature = "search-perf")))]
@@ -20,6 +20,8 @@ use regex::{Regex, RegexBuilder};
 use roaring::RoaringBitmap;
 #[cfg(all(windows, any(test, feature = "search-perf")))]
 use std::os::windows::fs::MetadataExt;
+#[cfg(any(test, feature = "search-perf"))]
+use std::time::Instant;
 #[cfg(any(test, feature = "search-perf", not(windows)))]
 use std::{fs, io};
 
@@ -243,11 +245,15 @@ pub(crate) fn clear_disk_index() -> Result<(), String> {
     mft::clear_index()
 }
 
+#[cfg(test)]
 const MIB: usize = 1_024 * 1_024;
+#[cfg(test)]
 const MIN_MFT_RESIDENT_TOTAL_MIB: u32 = 512;
+#[cfg(test)]
 const MFT_POSTING_MIN_MIB: u32 = 16;
 static INDEX_MEMORY_MIB: AtomicU32 = AtomicU32::new(DEFAULT_INDEX_MEMORY_MIB);
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IndexMemoryLimits {
     catalogue: usize,
@@ -266,6 +272,7 @@ pub(crate) fn normalize_index_memory_mib(mib: u32) -> u32 {
     }
 }
 
+#[cfg(test)]
 fn split_index_memory(mib: u32, mft_enabled: bool, unlimited: bool) -> (IndexMemoryLimits, u32) {
     if unlimited || mib == 0 {
         return (
@@ -313,6 +320,7 @@ fn unlimited_index_memory() -> bool {
     false
 }
 
+#[cfg(test)]
 fn current_index_memory() -> (IndexMemoryLimits, u32) {
     split_index_memory(
         INDEX_MEMORY_MIB.load(Ordering::Relaxed),
@@ -327,7 +335,12 @@ fn index_memory_limits() -> IndexMemoryLimits {
 }
 
 pub(in crate::search) fn mft_posting_budget_mib() -> u32 {
-    current_index_memory().1
+    let mib = INDEX_MEMORY_MIB.load(Ordering::Relaxed);
+    if mib == 0 || unlimited_index_memory() {
+        u32::MAX
+    } else {
+        mib
+    }
 }
 
 #[cfg(test)]
@@ -963,6 +976,7 @@ fn execute_indexed(request: &Request) -> Option<Outcome> {
         ));
     }
 
+    #[cfg(feature = "search-perf")]
     let started = Instant::now();
     let outcome = mft::indexed_search(
         root,
@@ -973,16 +987,14 @@ fn execute_indexed(request: &Request) -> Option<Outcome> {
             spec: &request.spec,
             nested: *nested,
         },
-        started + Duration::from_secs(60),
         &cancelled,
     );
     if cancelled() {
         return None;
     }
-    let Some(entries) = outcome else {
-        return Some(blocked_search(
-            "MFT 索引を準備または照合できませんでした。検索範囲と権限を確認してください。",
-        ));
+    let entries = match outcome {
+        Ok(entries) => entries,
+        Err(error) => return Some(blocked_search(mft_failure_message(error))),
     };
     #[cfg(feature = "search-perf")]
     if search_performance_trace() && perf_requested_query(&request.query) {
@@ -995,6 +1007,23 @@ fn execute_indexed(request: &Request) -> Option<Outcome> {
         entries,
         ..Outcome::default()
     })
+}
+
+fn mft_failure_message(error: mft::SearchFailure) -> &'static str {
+    if !mft_access_available() {
+        return "MFT 検索との接続が切れました。検索設定で管理者権限を許可し直してください。";
+    }
+    match error {
+        mft::SearchFailure::Scope => {
+            "検索フォルダーへのアクセス、または実際の場所を確認できませんでした。"
+        }
+        mft::SearchFailure::Prepare => {
+            "MFT 索引の構築または更新に失敗しました。時間をおいてもう一度検索してください。"
+        }
+        mft::SearchFailure::Query => {
+            "MFT 索引で検索しましたが、ファイルの変更などにより結果を照合できませんでした。時間をおいてもう一度検索してください。"
+        }
+    }
 }
 
 // Keep the previous directory matcher as an oracle for rank comparisons.

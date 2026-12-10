@@ -59,7 +59,7 @@ pub(super) fn read_mft_candidate_identified(path: &Path) -> io::Result<LocalDire
 }
 
 #[cfg(windows)]
-pub(super) use windows_directory::{MftScope, mft_scope_binding};
+pub(super) use windows_directory::{MftScope, mft_scope_binding, mft_search_scope_path};
 #[cfg(all(windows, test))]
 pub(super) use windows_directory::{file_id, link_parents};
 #[cfg(windows)]
@@ -246,6 +246,7 @@ impl ChildPaths {
 #[cfg(windows)]
 mod windows_directory {
     use std::{
+        borrow::Cow,
         cell::RefCell,
         ffi::{OsStr, OsString},
         fs::{File, OpenOptions},
@@ -256,7 +257,7 @@ mod windows_directory {
             fs::OpenOptionsExt,
             io::AsRawHandle,
         },
-        path::Path,
+        path::{Component, Path, PathBuf, Prefix},
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -282,10 +283,7 @@ mod windows_directory {
     };
 
     #[cfg(test)]
-    use std::{
-        collections::HashSet,
-        path::{Component, PathBuf, Prefix},
-    };
+    use std::collections::HashSet;
     #[cfg(test)]
     use windows::{
         Win32::{
@@ -312,6 +310,7 @@ mod windows_directory {
     const MAX_LINKS: usize = 1_024;
     const PATH_BUFFER_UNITS: usize = 32_768;
     const BACKSLASH: u16 = b'\\' as u16;
+    const VERBATIM_DOS: [u16; 4] = [92, 92, 63, 92];
 
     #[cfg(test)]
     pub(in crate::search) fn file_id(path: &Path) -> Option<u64> {
@@ -917,6 +916,58 @@ mod windows_directory {
         file_identity(&file)
     }
 
+    pub(in crate::search) fn mft_search_scope_path(path: &Path) -> Option<Cow<'_, Path>> {
+        let mut components = path.components();
+        let Component::Prefix(prefix) = components.next()? else {
+            return None;
+        };
+        let drive = match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                char::from(drive.to_ascii_uppercase())
+            }
+            _ => return None,
+        };
+        if components.next() != Some(Component::RootDir)
+            || components
+                .clone()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return None;
+        }
+        let (_, flags) = enumeration_options();
+        if open_listable(path, flags, true).is_ok() {
+            return Some(Cow::Borrowed(path));
+        }
+
+        let mut resolved = if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+            PathBuf::from(format!(r"\\?\{drive}:\"))
+        } else {
+            PathBuf::from(format!(r"{drive}:\"))
+        };
+        for part in components {
+            resolved.push(part.as_os_str());
+            // Resolve spelling one directory at a time. Opening every component
+            // without following reparse points also rejects case-only junctions.
+            let file = open_directory(&resolved, flags, FILE_READ_ATTRIBUTES.0).ok()?;
+            let name = final_dos_path(HANDLE(file.as_raw_handle()))?;
+            let actual = PathBuf::from(OsString::from_wide(name.strip_prefix(&VERBATIM_DOS)?));
+            resolved.pop();
+            let parent: Vec<_> = resolved.as_os_str().encode_wide().collect();
+            let parent = parent.strip_prefix(&VERBATIM_DOS).unwrap_or(&parent);
+            if !actual
+                .parent()?
+                .as_os_str()
+                .encode_wide()
+                .eq(parent.iter().copied())
+            {
+                return None;
+            }
+            resolved.push(actual.file_name()?);
+        }
+        open_listable(&resolved, flags, true).ok()?;
+        Some(Cow::Owned(resolved))
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(in crate::search) struct MftScope {
         pub(in crate::search) identity: (u64, u64),
@@ -961,9 +1012,17 @@ mod windows_directory {
     }
 
     fn open_listable(path: &Path, flags: u32, exact: bool) -> io::Result<File> {
+        let file = open_directory(path, flags, FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)?;
+        if exact && !exact_handle_path(HANDLE(file.as_raw_handle()), path) {
+            return Err(invalid_directory());
+        }
+        Ok(file)
+    }
+
+    fn open_directory(path: &Path, flags: u32, access: u32) -> io::Result<File> {
         let file = profile::measure(profile::Api::Open, || {
             OpenOptions::new()
-                .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
+                .access_mode(access)
                 .custom_flags(flags)
                 .open(path)
         })?;
@@ -981,7 +1040,6 @@ mod windows_directory {
         .map_err(io_error)?;
         if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
             || tag.FileAttributes & REPARSE_POINT != 0
-            || (exact && !exact_handle_path(handle, path))
         {
             return Err(invalid_directory());
         }
@@ -992,21 +1050,27 @@ mod windows_directory {
         // Check the normalized name on the same handle used for enumeration.
         // A junction inserted into a previously checked ancestor can redirect a
         // later path-based open even when its final component is not a junction.
-        const VERBATIM: [u16; 4] = [92, 92, 63, 92];
+        let Some(name) = final_dos_path(handle) else {
+            return false;
+        };
+        let Some(actual) = name.strip_prefix(&VERBATIM_DOS) else {
+            return false;
+        };
+        let requested: Vec<_> = expected.as_os_str().encode_wide().collect();
+        actual == requested.strip_prefix(&VERBATIM_DOS).unwrap_or(&requested)
+    }
+
+    fn final_dos_path(handle: HANDLE) -> Option<Vec<u16>> {
         let mut name = vec![0; 512];
         loop {
             let size =
                 unsafe { GetFinalPathNameByHandleW(handle, &mut name, VOLUME_NAME_DOS) } as usize;
             if size == 0 || size >= PATH_BUFFER_UNITS {
-                return false;
+                return None;
             }
             if size < name.len() {
-                let Some(actual) = name[..size].strip_prefix(&VERBATIM) else {
-                    return false;
-                };
-                let requested: Vec<_> = expected.as_os_str().encode_wide().collect();
-                let requested = requested.strip_prefix(&VERBATIM).unwrap_or(&requested);
-                return actual == requested;
+                name.truncate(size);
+                return Some(name);
             }
             name.resize(size + 1, 0);
         }
@@ -1306,6 +1370,28 @@ mod windows_directory {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
+        }
+
+        #[test]
+        fn mft_search_scope_resolves_path_spelling_before_identity_checks() {
+            let fixture = Fixture::new();
+            let root = fs::canonicalize(&fixture.0).unwrap();
+            let exact = root.join("MixedCase").join("Leaf");
+            fs::create_dir_all(&exact).unwrap();
+            let alias = root.join("mixedcase").join("LEAF");
+
+            assert!(matches!(
+                mft_search_scope_path(&exact),
+                Some(Cow::Borrowed(_))
+            ));
+            let resolved = mft_search_scope_path(&alias).unwrap();
+            assert_eq!(resolved.as_ref(), exact.as_path());
+            assert!(mft_scope_binding(&exact) == mft_scope_binding(&resolved));
+            assert!(mft_scope_binding(&resolved).is_some());
+            assert!(mft_search_scope_path(&root.join("missing")).is_none());
+            let mut traversal = root.into_os_string();
+            traversal.push(r"\MixedCase\..\MixedCase");
+            assert!(mft_search_scope_path(Path::new(&traversal)).is_none());
         }
 
         #[test]

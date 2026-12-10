@@ -23,6 +23,7 @@ pub(super) struct VerifiedName {
     pub(super) relative: PathBuf,
     pub(super) file_ref: u64,
     pub(super) parent_ref: u64,
+    #[cfg(any(test, feature = "search-perf"))]
     pub(super) attributes: u32,
 }
 
