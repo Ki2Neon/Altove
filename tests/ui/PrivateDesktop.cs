@@ -169,6 +169,36 @@ public sealed class PrivateDesktop : IDisposable
             throw new InvalidOperationException("The additional launch failed. See " + Path.Combine(directory, logName + ".stderr.log"));
     }
 
+    public void VerifyAnotherExecutableLaunchesSeparately(string folder)
+    {
+        ThrowIfDisposed();
+        string copyDirectory = Directory.CreateDirectory(Path.Combine(artifactDirectory, "other-executable")).FullName;
+        string copy = Path.Combine(copyDirectory, "altove.exe");
+        File.Copy(Path.Combine(artifactDirectory, "altove.exe"), copy);
+        string profile = Path.GetDirectoryName(Path.GetDirectoryName(PreferencesPath));
+        var launch = Launch(copy, folder, copyDirectory, profile, Path.Combine(artifactDirectory, "tmp"),
+            logName: "second-build");
+        using var thread = new SafeFileHandle(launch.Thread, true);
+        using var otherProcess = new SafeFileHandle(launch.Process, true);
+        var timer = Stopwatch.StartNew();
+        while (timer.ElapsedMilliseconds < 10000)
+        {
+            foreach (var window in Windows(includeChildProcesses: true))
+            {
+                GetWindowThreadProcessId(window, out uint pid);
+                if (pid != launch.ProcessId || !HasClass(window, "Zed::Window"))
+                    continue;
+                Post(window, 0x0010, 0, 0); // WM_CLOSE
+                if (WaitForSingleObject(otherProcess, 6000) != ObjectSignaled)
+                    throw new TimeoutException("The second executable did not close its own window.");
+                return;
+            }
+            if (WaitForSingleObject(otherProcess, 25) == ObjectSignaled)
+                throw new InvalidOperationException("The second executable exited before opening its own window.");
+        }
+        throw new TimeoutException("The second executable did not open its own window.");
+    }
+
     public void RestartAfterExit(string folder)
     {
         ThrowIfDisposed();

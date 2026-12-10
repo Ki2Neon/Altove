@@ -2780,6 +2780,7 @@ namespace Altove.UiTests
             ExpectSelectedItem(warm, warmItem, "Warm item", "startup-selection-warm");
             desktop.CloseWindow(warm);
             WaitForState(() => desktop.ExplorerWindows().Count == 1, "The forwarded window did not close.");
+            desktop.VerifyAnotherExecutableLaunchesSeparately(warmParent);
             RequireCleanExit(desktop);
         }
 

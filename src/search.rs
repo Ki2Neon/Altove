@@ -992,19 +992,20 @@ fn execute_indexed(request: &Request) -> Option<Outcome> {
     if cancelled() {
         return None;
     }
-    let entries = match outcome {
-        Ok(entries) => entries,
+    let results = match outcome {
+        Ok(results) => results,
         Err(error) => return Some(blocked_search(mft_failure_message(error))),
     };
     #[cfg(feature = "search-perf")]
     if search_performance_trace() && perf_requested_query(&request.query) {
         let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-        let count = entries.len();
+        let count = results.entries.len();
         eprintln!("altove_perf search_mft_posting_final {elapsed:.3} {count}");
         eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {count}");
     }
     Some(Outcome {
-        entries,
+        entries: results.entries,
+        coverage: mft_coverage(results.unverified, results.changed),
         ..Outcome::default()
     })
 }
@@ -1017,12 +1018,42 @@ fn mft_failure_message(error: mft::SearchFailure) -> &'static str {
         mft::SearchFailure::Scope => {
             "検索フォルダーへのアクセス、または実際の場所を確認できませんでした。"
         }
-        mft::SearchFailure::Prepare => {
-            "MFT 索引の構築または更新に失敗しました。時間をおいてもう一度検索してください。"
-        }
+        mft::SearchFailure::Prepare(error) => match error {
+            mft::PrepareError::Interrupted => "MFT 索引の準備が中断されました。",
+            mft::PrepareError::Busy => "MFT 索引は別の処理で使用中です。",
+            mft::PrepareError::Scope => "通常権限で検索ドライブのルートを開けませんでした。",
+            mft::PrepareError::Volume => "MFT の読み取り用に NTFS ボリュームを開けませんでした。",
+            mft::PrepareError::Watch => "検索ドライブの名前変更の監視を開始できませんでした。",
+            mft::PrepareError::Journal => "検索ドライブの USN ジャーナルを読み取れませんでした。",
+            mft::PrepareError::Layout => "NTFS の MFT からファイル名の一覧を取得できませんでした。",
+            mft::PrepareError::Storage => {
+                "MFT 索引をディスクに保存できませんでした。検索索引の保存上限と空き容量を確認してください。"
+            }
+            mft::PrepareError::Memory => {
+                "MFT 索引を構築するためのメモリが不足しています。検索設定のメモリ上限を確認してください。"
+            }
+            mft::PrepareError::Transport => "MFT 索引の準備を検索ヘルパーに依頼できませんでした。",
+        },
         mft::SearchFailure::Query => {
             "MFT 索引で検索しましたが、ファイルの変更などにより結果を照合できませんでした。時間をおいてもう一度検索してください。"
         }
+    }
+}
+
+fn mft_coverage(unverified: usize, changed: bool) -> Coverage {
+    let warning = match (unverified, changed) {
+        (0, false) => None,
+        (0, true) => {
+            Some("索引の最新状態を確認できなかったため、照合できた結果を表示しています。".into())
+        }
+        (count, false) => Some(format!("検索候補のうち {count} 件を照合できませんでした。")),
+        (count, true) => Some(format!(
+            "索引の最新状態と検索候補のうち {count} 件を確認できませんでした。"
+        )),
+    };
+    Coverage {
+        warning,
+        ..Coverage::default()
     }
 }
 

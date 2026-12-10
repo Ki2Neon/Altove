@@ -22,7 +22,7 @@ use crate::search::{
 };
 
 use super::{
-    SearchFailure, SearchRequest, broker,
+    PrepareError, SearchFailure, SearchRequest, SearchResults, broker,
     fence::{LeafFence, MAX_INDEX_DIRTY_FILES},
     indexed_path::{Branches, MAX_BRANCHES},
     indexed_query,
@@ -59,14 +59,14 @@ static USER_TOKEN: LazyLock<Option<OwnedHandle>> = LazyLock::new(|| broker::audi
 
 struct Preparation {
     running: bool,
-    last: Option<(PathBuf, Instant, bool)>,
+    last: Option<(PathBuf, Instant, Result<(), PrepareError>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrepareStatus {
     Pending,
     Ready,
-    Failed,
+    Failed(PrepareError),
 }
 
 impl Preparation {
@@ -74,12 +74,15 @@ impl Preparation {
         if self.running {
             return Some(PrepareStatus::Pending);
         }
-        let (volume, finished, ready) = self.last.as_ref()?;
-        (volume == root && finished.elapsed() < RECHECK_INTERVAL).then_some(if *ready {
-            PrepareStatus::Ready
-        } else {
-            PrepareStatus::Failed
-        })
+        let (volume, finished, outcome) = self.last.as_ref()?;
+        if volume != root || finished.elapsed() >= RECHECK_INTERVAL {
+            return None;
+        }
+        match *outcome {
+            Ok(()) => Some(PrepareStatus::Ready),
+            Err(PrepareError::Busy) => None,
+            Err(error) => Some(PrepareStatus::Failed(error)),
+        }
     }
 }
 
@@ -132,13 +135,16 @@ pub(in crate::search) fn prepare_indexed(root: PathBuf, options: ListingOptions)
 
 fn start_prepare(root: &Path, options: ListingOptions) -> PrepareStatus {
     let Ok(mut preparation) = PREPARATION.lock() else {
-        return PrepareStatus::Failed;
+        return PrepareStatus::Failed(PrepareError::Busy);
     };
     if let Some(status) = preparation.status(root) {
         return status;
     }
-    if !super::available() || !native::supports_scope(root) {
-        return PrepareStatus::Failed;
+    if !super::available() {
+        return PrepareStatus::Failed(PrepareError::Transport);
+    }
+    if !native::supports_scope(root) {
+        return PrepareStatus::Failed(PrepareError::Volume);
     }
     preparation.running = true;
     let epoch = EPOCH.load(Ordering::Acquire);
@@ -149,15 +155,18 @@ fn start_prepare(root: &Path, options: ListingOptions) -> PrepareStatus {
             struct Running {
                 root: PathBuf,
                 epoch: u64,
-                ready: bool,
+                outcome: Result<(), PrepareError>,
             }
             impl Drop for Running {
                 fn drop(&mut self) {
                     if let Ok(mut preparation) = PREPARATION.lock() {
                         preparation.running = false;
                         if EPOCH.load(Ordering::Acquire) == self.epoch {
-                            preparation.last =
-                                Some((std::mem::take(&mut self.root), Instant::now(), self.ready));
+                            preparation.last = Some((
+                                std::mem::take(&mut self.root),
+                                Instant::now(),
+                                self.outcome,
+                            ));
                         }
                     }
                 }
@@ -165,7 +174,7 @@ fn start_prepare(root: &Path, options: ListingOptions) -> PrepareStatus {
             let mut running = Running {
                 root,
                 epoch,
-                ready: false,
+                outcome: Err(PrepareError::Interrupted),
             };
             let root = &running.root;
             let started = Instant::now();
@@ -173,20 +182,23 @@ fn start_prepare(root: &Path, options: ListingOptions) -> PrepareStatus {
                 started.elapsed() >= broker::INDEX_BUILD_TIME
                     || EPOCH.load(Ordering::Acquire) != epoch
             };
-            running.ready = if native::is_elevated() {
-                USER_TOKEN.as_ref().is_some_and(|token| {
-                    let memory = broker::resident_budget_bytes(memory_mib()).unwrap_or(0);
-                    prepare(
-                        root,
-                        Budget {
-                            memory,
-                            disk: disk_index::budget(),
-                        },
-                        &[],
-                        &stop,
-                        token,
-                    )
-                })
+            running.outcome = if native::is_elevated() {
+                USER_TOKEN
+                    .as_ref()
+                    .ok_or(PrepareError::Scope)
+                    .and_then(|token| {
+                        let memory = broker::resident_budget_bytes(memory_mib()).unwrap_or(0);
+                        prepare(
+                            root,
+                            Budget {
+                                memory,
+                                disk: disk_index::budget(),
+                            },
+                            &[],
+                            &stop,
+                            token,
+                        )
+                    })
             } else {
                 let stamp = resident_watch::register(root)
                     .and_then(|checkpoint| serde_json::to_vec(&checkpoint).ok())
@@ -196,7 +208,7 @@ fn start_prepare(root: &Path, options: ListingOptions) -> PrepareStatus {
             if crate::search::search_performance_trace() {
                 eprintln!(
                     "altove_perf search_mft_postings_prepare {} {:.3}",
-                    if running.ready {
+                    if running.outcome.is_ok() {
                         "ready"
                     } else {
                         "unavailable"
@@ -207,7 +219,7 @@ fn start_prepare(root: &Path, options: ListingOptions) -> PrepareStatus {
         });
     if spawn.is_err() {
         preparation.running = false;
-        PrepareStatus::Failed
+        PrepareStatus::Failed(PrepareError::Busy)
     } else {
         PrepareStatus::Pending
     }
@@ -218,7 +230,7 @@ pub(in crate::search) fn indexed_search(
     listing: ListingOptions,
     request: SearchRequest<'_>,
     stop: &dyn Fn() -> bool,
-) -> Result<Vec<Entry>, SearchFailure> {
+) -> Result<SearchResults, SearchFailure> {
     let root = if native::is_elevated() {
         let token = USER_TOKEN.as_ref().ok_or(SearchFailure::Scope)?;
         broker::with_impersonation(token, || local_directory::mft_search_scope_path(root))
@@ -236,7 +248,13 @@ pub(in crate::search) fn indexed_search(
         path: request.spec.target == Target::Path,
         nested: request.nested,
     };
-    let attempt = || indexed(&root, listing, query, Instant::now() + SEARCH_TIME, stop);
+    let attempt = || {
+        let result = indexed(&root, listing, query, Instant::now() + SEARCH_TIME, stop)?;
+        if result.changed && !stop() {
+            start_prepare(&volume, listing);
+        }
+        Some(result)
+    };
     if let Some(entries) = attempt() {
         return Ok(entries);
     }
@@ -245,11 +263,11 @@ pub(in crate::search) fn indexed_search(
     let build_wait = Instant::now() + 2 * broker::INDEX_BUILD_TIME;
     loop {
         if stop() || Instant::now() >= build_wait {
-            return Err(SearchFailure::Prepare);
+            return Err(SearchFailure::Prepare(PrepareError::Interrupted));
         }
         match start_prepare(&volume, listing) {
             PrepareStatus::Ready => break,
-            PrepareStatus::Failed => return Err(SearchFailure::Prepare),
+            PrepareStatus::Failed(error) => return Err(SearchFailure::Prepare(error)),
             PrepareStatus::Pending => std::thread::sleep(BUILD_POLL),
         }
     }
@@ -271,34 +289,60 @@ pub(super) struct Budget {
     pub(super) disk: u64,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct CandidateResults {
+    pub(super) hits: Vec<ExactMatch>,
+    pub(super) unverified: usize,
+    pub(super) changed: bool,
+}
+
+impl CandidateResults {
+    fn hydrate(self, mut read_entry: impl FnMut(&ExactMatch) -> Option<Entry>) -> SearchResults {
+        let mut unverified = self.unverified;
+        let entries = self
+            .hits
+            .iter()
+            .filter_map(|hit| {
+                let entry = read_entry(hit);
+                if entry.is_none() {
+                    unverified = unverified.saturating_add(1);
+                }
+                entry
+            })
+            .collect();
+        SearchResults {
+            entries,
+            unverified,
+            changed: self.changed,
+        }
+    }
+}
+
 fn indexed(
     root: &Path,
     options: ListingOptions,
     spec: Query<'_>,
     deadline: Instant,
     stop: &dyn Fn() -> bool,
-) -> Option<Vec<Entry>> {
+) -> Option<SearchResults> {
     let stop = || stop() || Instant::now() >= deadline;
     if stop() {
         return None;
     }
-    let read_entries = |hits: Vec<ExactMatch>, identity: MftScope| {
+    let read_entries = |hits: CandidateResults, identity: MftScope| {
         if stop() || local_directory::mft_scope_binding(root)? != identity {
             return None;
         }
-        let entries = hits
-            .iter()
-            .map(|hit| {
-                preview_index::verify_mft_identified(
-                    root,
-                    &hit.relative,
-                    options,
-                    &stop,
-                    Some((hit.parent_ref, hit.file_ref)),
-                )
-            })
-            .collect::<Option<Vec<_>>>()?;
-        (!stop() && local_directory::mft_scope_binding(root) == Some(identity)).then_some(entries)
+        let result = hits.hydrate(|hit| {
+            preview_index::verify_mft_identified(
+                root,
+                &hit.relative,
+                options,
+                &stop,
+                Some((hit.parent_ref, hit.file_ref)),
+            )
+        });
+        (!stop() && local_directory::mft_scope_binding(root) == Some(identity)).then_some(result)
     };
     if native::is_elevated() {
         let token = USER_TOKEN.as_ref()?;
@@ -565,46 +609,58 @@ pub(super) fn prepare(
     stamp: &[u8],
     stop: &dyn Fn() -> bool,
     token: &OwnedHandle,
-) -> bool {
+) -> Result<(), super::PrepareError> {
+    use super::PrepareError;
+
     let Budget {
         memory,
         disk: disk_quota,
     } = budget;
-    if memory < 8 * MIB || stop() {
-        return false;
+    if stop() {
+        return Err(PrepareError::Interrupted);
     }
-    let Some(root) = volume_root(root) else {
-        return false;
-    };
-    let Some(scope) =
-        broker::with_impersonation(token, || local_directory::mft_scope_binding(&root))
-            .ok()
-            .flatten()
-    else {
-        return false;
-    };
-    let Ok(mut state) = STATE.try_lock() else {
-        return false;
-    };
+    if memory < 8 * MIB {
+        return Err(PrepareError::Memory);
+    }
+    let root = volume_root(root).ok_or(PrepareError::Scope)?;
+    let scope = broker::with_impersonation(token, || local_directory::mft_scope_binding(&root))
+        .ok()
+        .flatten()
+        .ok_or(PrepareError::Scope)?;
+    let mut state = STATE.try_lock().map_err(|_| PrepareError::Busy)?;
     if let Some(active) = state.as_mut()
         && active.root == root
         && active.scope == scope
         && active.disk_quota == disk_quota
         && active.memory == memory
     {
-        if active.refresh(stamp, stop, token) {
-            return true;
+        if active.refresh(stamp, stop, token) || !active.watch.observed_change() {
+            return if stop() {
+                Err(PrepareError::Interrupted)
+            } else {
+                Ok(())
+            };
         }
     }
     if stop() {
-        return false;
+        return Err(PrepareError::Interrupted);
     }
     let disk = state
         .take()
         .filter(|previous| previous.disk_quota == disk_quota)
         .and_then(Snapshot::detach_disk);
-    *state = build(root, scope, disk, budget, stamp, stop, token);
-    state.is_some()
+    *state = Some(build(root, scope, disk, budget, stamp, stop, token)?);
+    Ok(())
+}
+
+fn prepare_io_error(error: io::Error) -> super::PrepareError {
+    use super::PrepareError;
+
+    match error.kind() {
+        io::ErrorKind::Interrupted => PrepareError::Interrupted,
+        io::ErrorKind::OutOfMemory => PrepareError::Memory,
+        _ => PrepareError::Storage,
+    }
 }
 
 fn build(
@@ -615,7 +671,9 @@ fn build(
     stamp: &[u8],
     stop: &dyn Fn() -> bool,
     token: &OwnedHandle,
-) -> Option<Snapshot> {
+) -> Result<Snapshot, super::PrepareError> {
+    use super::PrepareError;
+
     let Budget {
         memory,
         disk: disk_quota,
@@ -632,11 +690,32 @@ fn build(
         let (volume, id) = local_directory::mft_scope_identity(directory.path())?;
         (volume == scope.identity.0).then_some(id)
     });
-    let volume = IndexedVolume::open(&root, &scope)?;
-    let watcher = watch(&root, scope, ignored_parent, token)?;
-    let at = journal::position(&root)?;
+    let volume = IndexedVolume::open(&root, &scope).ok_or(PrepareError::Volume)?;
+    let watcher = watch(&root, scope, ignored_parent, token).ok_or(PrepareError::Watch)?;
+    let at = journal::position(&root).ok_or(PrepareError::Journal)?;
     let key = scope_key(scope);
-    let stop_build = || stop() || watcher.observed_change();
+    let scan = |push: &mut dyn FnMut(u64, Hashes) -> io::Result<()>| {
+        let mut push_error = None;
+        let complete = volume.scan(&[], stop, |row| {
+            match push(
+                row.file_ref & MAX_RECORD,
+                Hashes::from_utf16le(row.name_bytes()),
+            ) {
+                Ok(()) => true,
+                Err(error) => {
+                    push_error = Some(prepare_io_error(error));
+                    false
+                }
+            }
+        });
+        if stop() {
+            Err(PrepareError::Interrupted)
+        } else if complete {
+            Ok(())
+        } else {
+            Err(push_error.unwrap_or(PrepareError::Layout))
+        }
+    };
     let (base, cursor) = if let Some((store, directory)) = disk {
         if let Some((generation, delta, saved)) = restore(&store, &key, memory / 4, stamp)
             && let Some(cursor) = quiet_cursor(&root, &watcher, saved, ignored_parent, stop)
@@ -644,7 +723,7 @@ fn build(
             if crate::search::search_performance_trace() {
                 eprintln!("altove_perf search_mft_postings_reopen");
             }
-            return Some(Snapshot {
+            return Ok(Snapshot {
                 root,
                 scope,
                 watch: watcher,
@@ -660,36 +739,33 @@ fn build(
                 disk_quota,
             });
         }
-        let mut writer = store.begin(&key, memory / 4).ok()?;
-        let mut runs = Runs::new(directory.path(), memory / 2, writer.remaining_bytes()).ok()?;
-        if !volume.scan(&[], &stop_build, |row| {
-            runs.push(
-                row.file_ref & MAX_RECORD,
-                Hashes::from_utf16le(row.name_bytes()),
-            )
-            .is_ok()
-        }) || !runs
-            .finish(DEFAULT_BLOCK_ROWS, stop_build, |bucket, block| {
+        let mut writer = store.begin(&key, memory / 4).map_err(prepare_io_error)?;
+        let mut runs = Runs::new(directory.path(), memory / 2, writer.remaining_bytes())
+            .map_err(prepare_io_error)?;
+        scan(&mut |record, hashes| runs.push(record, hashes))?;
+        if !runs
+            .finish(DEFAULT_BLOCK_ROWS, stop, |bucket, block| {
                 writer.append(bucket, block)
             })
-            .ok()?
+            .map_err(prepare_io_error)?
         {
-            return None;
+            return Err(PrepareError::Interrupted);
         }
         let stable = quiet_cursor(&root, &watcher, at, ignored_parent, stop);
-        // A base captured alongside known name changes can be repaired from
-        // its opening cursor. An unverified base deliberately has no stamp.
-        let cursor = stable.unwrap_or(at);
-        if watcher.parents().is_none() || stop() {
-            return None;
+        // A busy capture can serve individually verified rows for this run.
+        // Only a quiet capture gets a stamp that permits a future restore.
+        let (cursor, stamp) = capture_checkpoint(stable, at, stamp);
+        if stop() {
+            return Err(PrepareError::Interrupted);
         }
         let (id, next) = cursor.parts();
-        writer
-            .commit(id, next, if stable.is_some() { stamp } else { &[] })
-            .ok()?;
-        let generation = store.open_generation(&key, memory / 4).ok()??;
+        writer.commit(id, next, stamp).map_err(prepare_io_error)?;
+        let generation = store
+            .open_generation(&key, memory / 4)
+            .map_err(prepare_io_error)?
+            .ok_or(PrepareError::Storage)?;
         if generation.usn() != (id, next) {
-            return None;
+            return Err(PrepareError::Storage);
         }
         (
             BaseIndex::Disk(Box::new(DiskIndex {
@@ -702,19 +778,10 @@ fn build(
         )
     } else {
         let mut builder = PostingBuilder::new(memory / 2);
-        if !volume.scan(&[], &stop_build, |row| {
-            builder
-                .push(
-                    row.file_ref & MAX_RECORD,
-                    Hashes::from_utf16le(row.name_bytes()),
-                )
-                .is_ok()
-        }) {
-            return None;
-        }
+        scan(&mut |record, hashes| builder.push(record, hashes))?;
         let index = builder
             .finish_with_budget(DEFAULT_BLOCK_ROWS, memory)
-            .ok()?;
+            .map_err(prepare_io_error)?;
         let cursor = quiet_cursor(&root, &watcher, at, ignored_parent, stop).unwrap_or(at);
         (BaseIndex::Memory(index), cursor)
     };
@@ -728,7 +795,23 @@ fn build(
         memory,
         disk_quota,
     };
-    prepared.refresh(stamp, stop, token).then_some(prepared)
+    prepared.refresh(stamp, stop, token);
+    if stop() {
+        Err(PrepareError::Interrupted)
+    } else {
+        Ok(prepared)
+    }
+}
+
+fn capture_checkpoint(
+    stable: Option<journal::Position>,
+    opening: journal::Position,
+    stamp: &[u8],
+) -> (journal::Position, &[u8]) {
+    match stable {
+        Some(checked) => (checked, stamp),
+        None => (opening, &[]),
+    }
 }
 
 fn restore(
@@ -783,7 +866,7 @@ pub(super) fn query(
     budget: Budget,
     stop: &dyn Fn() -> bool,
     token: &OwnedHandle,
-) -> Option<Vec<ExactMatch>> {
+) -> Option<CandidateResults> {
     let started = Instant::now();
     let mut state = STATE.try_lock().ok()?;
     let active = state.as_mut()?;
@@ -801,7 +884,13 @@ pub(super) fn query(
     {
         return None;
     }
-    let cursor = active.stable(stop)?;
+    let before = active.stable(stop);
+    if let Some(before) = before {
+        active.cursor = before;
+    }
+    if stop() {
+        return None;
+    }
     let volume = IndexedVolume::open(root, &scope)?;
     let plan = MatchPlan::new(spec.text, spec.options).ok()?;
     let mut hashes = indexed_query::required(spec.text, spec.options, spec.path);
@@ -864,11 +953,11 @@ pub(super) fn query(
         return None;
     }
     ranking.add_branches()?;
-    let top = ranking.top.finish().collect::<Vec<_>>();
-    if active.cursor != cursor {
-        active.cursor = cursor;
+    let hits = ranking.top.finish().collect::<Vec<_>>();
+    let after = active.stable(stop);
+    if let Some(after) = after {
+        active.cursor = after;
     }
-    active.cursor = active.stable(stop)?;
     let final_scope =
         broker::with_impersonation(token, || local_directory::mft_scope_binding(root)).ok()??;
     if final_scope != scope || stop() {
@@ -877,12 +966,16 @@ pub(super) fn query(
     if crate::search::search_performance_trace() {
         eprintln!(
             "altove_perf search_mft_postings_complete {} {visited} {:.3} {:.3}",
-            top.len(),
+            hits.len(),
             candidate_read.as_secs_f64() * 1_000.0,
             started.elapsed().as_secs_f64() * 1_000.0
         );
     }
-    Some(top)
+    Some(CandidateResults {
+        hits,
+        unverified: ranking.unverified,
+        changed: before.is_none() || after.is_none(),
+    })
 }
 
 fn direct_slots(
@@ -916,6 +1009,7 @@ type MftTop = Top<ExactMatch, (Rank, Reverse<Vec<usize>>)>;
 struct VerifiedShard {
     top: MftTop,
     branches: Branches,
+    unverified: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -934,6 +1028,7 @@ struct Ranking<'a> {
     mode: VerificationMode<'a>,
     branches: Branches,
     top: MftTop,
+    unverified: usize,
 }
 
 impl<'a> Ranking<'a> {
@@ -956,6 +1051,7 @@ impl<'a> Ranking<'a> {
             mode,
             branches: Branches::default(),
             top: Top::new(),
+            unverified: 0,
         }
     }
 
@@ -1005,6 +1101,7 @@ impl<'a> Ranking<'a> {
                         Some(VerifiedShard {
                             top: ranking.top,
                             branches: ranking.branches,
+                            unverified: ranking.unverified,
                         })
                     })();
                     let _ = send.send(shard);
@@ -1014,9 +1111,11 @@ impl<'a> Ranking<'a> {
             let result = (|| {
                 for _ in 0..jobs {
                     let shard = wait_shard(&receive, self.stop)?;
-                    self.branches.merge(shard.branches)?;
+                    self.mark_unverified(shard.unverified);
+                    let unverified = self.branches.merge(shard.branches);
+                    self.mark_unverified(unverified);
                     for Reverse(row) in shard.top.best {
-                        self.retain(row.rank, row.value)?;
+                        self.retain(row.rank, row.value);
                     }
                 }
                 Some(())
@@ -1046,7 +1145,8 @@ impl<'a> Ranking<'a> {
                 return None;
             }
         }
-        seen.iter().all(|&present| present).then_some(())
+        self.mark_unverified(seen.iter().filter(|&&present| !present).count());
+        Some(())
     }
 
     fn verify_name(
@@ -1078,8 +1178,13 @@ impl<'a> Ranking<'a> {
                 return Some(());
             }
         }
-        let Some(relative) = volume.relative_name(&row, scratch)? else {
-            return Some(());
+        let relative = match volume.relative_name(&row, scratch) {
+            Some(Some(relative)) => relative,
+            Some(None) => return Some(()),
+            None => {
+                self.mark_unverified(1);
+                return Some(());
+            }
         };
         let candidate = VerifiedName {
             relative,
@@ -1100,49 +1205,56 @@ impl<'a> Ranking<'a> {
         .ok()?;
         match verified {
             RankedVerification::Listed(entry, order) => {
-                if self.mode.path_seed.is_some() && crate::search::tree_folder(&entry) {
-                    self.branches
-                        .add(&entry, candidate.file_ref, order.clone())?;
+                if self.mode.path_seed.is_some()
+                    && crate::search::tree_folder(&entry)
+                    && self
+                        .branches
+                        .add(&entry, candidate.file_ref, order.clone())
+                        .is_none()
+                {
+                    self.mark_unverified(1);
                 }
-                self.record(entry, candidate.file_ref, candidate.parent_ref, &order)?;
+                self.record(entry, candidate.file_ref, candidate.parent_ref, &order);
             }
             RankedVerification::Excluded => {}
-            RankedVerification::Unresolved => return None,
+            RankedVerification::Unresolved => self.mark_unverified(1),
         }
         Some(())
     }
 
     fn add_branches(&mut self) -> Option<()> {
         let branches = std::mem::take(&mut self.branches);
-        broker::with_impersonation(self.token, || {
+        let unverified = broker::with_impersonation(self.token, || {
             branches.walk(
                 self.identity.0,
                 self.options,
                 self.stop,
-                |entry, file, parent, order| self.record(entry, file, parent, order),
+                |entry, file, parent, order| {
+                    self.record(entry, file, parent, order);
+                    Some(())
+                },
             )
         })
-        .ok()?
+        .ok()??;
+        self.mark_unverified(unverified);
+        Some(())
     }
 
-    fn record(
-        &mut self,
-        entry: Entry,
-        file_ref: u64,
-        parent_ref: u64,
-        order: &[usize],
-    ) -> Option<()> {
+    fn record(&mut self, entry: Entry, file_ref: u64, parent_ref: u64, order: &[usize]) {
         if !self.mode.query.filter.matches(&entry) {
-            return Some(());
+            return;
         }
-        let relative = entry.path.strip_prefix(self.root).ok()?;
+        let Ok(relative) = entry.path.strip_prefix(self.root) else {
+            self.mark_unverified(1);
+            return;
+        };
         let target = if self.mode.query.path {
             crate::search::path_text(&entry.path, Some(self.root))
         } else {
             entry.name.to_string_lossy()
         };
         let Some(rank) = self.matcher.rank_in_order(RowOrder::base(0), &target) else {
-            return Some(());
+            return;
         };
         self.retain(
             (rank, Reverse(order.to_vec())),
@@ -1151,10 +1263,10 @@ impl<'a> Ranking<'a> {
                 file_ref,
                 parent_ref,
             },
-        )
+        );
     }
 
-    fn retain(&mut self, priority: (Rank, Reverse<Vec<usize>>), entry: ExactMatch) -> Option<()> {
+    fn retain(&mut self, priority: (Rank, Reverse<Vec<usize>>), entry: ExactMatch) {
         if let Some(previous) = self
             .top
             .best
@@ -1162,10 +1274,16 @@ impl<'a> Ranking<'a> {
             .find(|row| row.0.value.relative == entry.relative)
         {
             let previous = &previous.0;
-            return (previous.rank == priority && previous.value == entry).then_some(());
+            if previous.rank != priority || previous.value != entry {
+                self.mark_unverified(1);
+            }
+            return;
         }
         self.top.insert(priority, entry);
-        Some(())
+    }
+
+    fn mark_unverified(&mut self, count: usize) {
+        self.unverified = self.unverified.saturating_add(count);
     }
 }
 
@@ -1271,6 +1389,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn busy_build_keeps_opening_cursor_without_a_restore_stamp() {
+        let opening = journal::Position::from_parts(7, 10);
+        let settled = journal::Position::from_parts(7, 20);
+        let (cursor, stamp) = capture_checkpoint(None, opening, b"stamp");
+        assert_eq!(cursor.parts(), opening.parts());
+        assert!(stamp.is_empty());
+        let (cursor, stamp) = capture_checkpoint(Some(settled), opening, b"stamp");
+        assert_eq!(cursor.parts(), settled.parts());
+        assert_eq!(stamp, b"stamp");
+    }
+
+    #[test]
+    fn indexed_hydration_keeps_verified_hits_when_one_moves() {
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                for name in ["moved.txt", "before.txt", "kept.txt"] {
+                    let _ = fs::remove_file(self.0.join(name));
+                }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("altove-mft-hydrate-{}-{nonce}", std::process::id())),
+        );
+        fs::create_dir(&fixture.0).unwrap();
+        let root = fixture.0.canonicalize().unwrap();
+        let parent_ref = local_directory::mft_scope_identity(&root).unwrap().1;
+        let hit = |name: &str| {
+            let path = root.join(name);
+            fs::write(&path, b"content").unwrap();
+            ExactMatch {
+                relative: PathBuf::from(name),
+                parent_ref,
+                file_ref: local_directory::file_id(&path).unwrap(),
+            }
+        };
+        let hits = vec![hit("before.txt"), hit("kept.txt")];
+        fs::rename(root.join("before.txt"), root.join("moved.txt")).unwrap();
+        let result = CandidateResults {
+            hits,
+            unverified: 3,
+            changed: true,
+        }
+        .hydrate(|hit| {
+            preview_index::verify_mft_identified(
+                &root,
+                &hit.relative,
+                ListingOptions::default(),
+                &|| false,
+                Some((hit.parent_ref, hit.file_ref)),
+            )
+        });
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, root.join("kept.txt"));
+        assert_eq!(result.unverified, 4);
+        assert!(result.changed);
+    }
+
+    #[test]
     fn preparation_waits_for_the_requested_volume_and_expires_recent_failures() {
         let c = PathBuf::from(r"C:\");
         let d = Path::new(r"D:\");
@@ -1282,13 +1470,22 @@ mod tests {
         assert_eq!(state.status(d), Some(PrepareStatus::Pending));
 
         state.running = false;
-        state.last = Some((c.clone(), Instant::now(), true));
+        state.last = Some((c.clone(), Instant::now(), Ok(())));
         assert_eq!(state.status(&c), Some(PrepareStatus::Ready));
         assert_eq!(state.status(d), None);
 
-        state.last = Some((c.clone(), Instant::now(), false));
-        assert_eq!(state.status(&c), Some(PrepareStatus::Failed));
-        state.last = Some((c.clone(), Instant::now() - RECHECK_INTERVAL, false));
+        state.last = Some((c.clone(), Instant::now(), Err(PrepareError::Busy)));
+        assert_eq!(state.status(&c), None);
+        state.last = Some((c.clone(), Instant::now(), Err(PrepareError::Journal)));
+        assert_eq!(
+            state.status(&c),
+            Some(PrepareStatus::Failed(PrepareError::Journal))
+        );
+        state.last = Some((
+            c.clone(),
+            Instant::now() - RECHECK_INTERVAL,
+            Err(PrepareError::Journal),
+        ));
         assert_eq!(state.status(&c), None);
     }
 

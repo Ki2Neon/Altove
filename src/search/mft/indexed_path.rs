@@ -3,7 +3,7 @@
 //! remain candidates even when the children's names have no matching bucket.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -23,11 +23,14 @@ impl Branches {
         self.insert(entry.path.clone(), (file_id, order))
     }
 
-    pub(super) fn merge(&mut self, other: Self) -> Option<()> {
+    pub(super) fn merge(&mut self, other: Self) -> usize {
+        let mut unverified = 0;
         for (path, identity) in other.0 {
-            self.insert(path, identity)?;
+            if self.insert(path, identity).is_none() {
+                unverified += 1;
+            }
         }
-        Some(())
+        unverified
     }
 
     fn insert(&mut self, path: PathBuf, identity: (u64, Vec<usize>)) -> Option<()> {
@@ -48,7 +51,9 @@ impl Branches {
         options: ListingOptions,
         stop: &dyn Fn() -> bool,
         mut visit: impl FnMut(Entry, u64, u64, &[usize]) -> Option<()>,
-    ) -> Option<()> {
+    ) -> Option<usize> {
+        let mut unverified = 0_usize;
+        let mut complete_roots = BTreeSet::new();
         for (path, (file, prefix)) in &self.0 {
             if stop() {
                 return None;
@@ -56,12 +61,17 @@ impl Branches {
             if path
                 .ancestors()
                 .skip(1)
-                .any(|ancestor| self.0.contains_key(ancestor))
+                .any(|ancestor| complete_roots.contains(ancestor))
             {
                 continue;
             }
             let mut order = prefix.clone();
-            let mut frames = vec![Frame::open(path, volume, *file)?];
+            let Some(root) = Frame::open(path, volume, *file) else {
+                unverified = unverified.saturating_add(1);
+                continue;
+            };
+            let mut frames = vec![root];
+            let unverified_before = unverified;
             while let Some(frame) = frames.last_mut() {
                 if stop() {
                     return None;
@@ -73,15 +83,26 @@ impl Branches {
                 };
                 let ordinal = frame.next;
                 frame.next = frame.next.checked_add(1)?;
-                let (entry, file) = row.ok()?;
+                let Ok((entry, file)) = row else {
+                    unverified = unverified.saturating_add(1);
+                    frames.pop();
+                    order.pop();
+                    continue;
+                };
                 if !visible_tree_entry(&entry, options) {
                     continue;
                 }
-                let file = file?;
+                let Some(file) = file else {
+                    unverified = unverified.saturating_add(1);
+                    continue;
+                };
                 order.push(ordinal);
-                let folder = tree_folder(&entry);
-                let child = if folder {
-                    Some(Frame::open(&entry.path, volume, file)?)
+                let child = if tree_folder(&entry) {
+                    let child = Frame::open(&entry.path, volume, file);
+                    if child.is_none() {
+                        unverified = unverified.saturating_add(1);
+                    }
+                    child
                 } else {
                     None
                 };
@@ -92,8 +113,11 @@ impl Branches {
                     order.pop();
                 }
             }
+            if unverified == unverified_before {
+                complete_roots.insert(path.as_path());
+            }
         }
-        Some(())
+        Some(unverified)
     }
 }
 
@@ -131,6 +155,7 @@ mod tests {
                 let _ = fs::remove_file(self.0.join(r"needle\nested\other.txt"));
                 let _ = fs::remove_dir(self.0.join(r"needle\nested"));
                 let _ = fs::remove_dir(self.0.join("needle"));
+                let _ = fs::remove_dir(self.0.join("gone"));
                 let _ = fs::remove_dir(&self.0);
             }
         }
@@ -155,9 +180,14 @@ mod tests {
         let mut nested = local_directory::read_mft_candidate_identified(&needle.path).unwrap();
         let (child, id) = nested.next_identified().unwrap().unwrap();
         branches.add(&child, id.unwrap(), vec![0, 0]).unwrap();
+        let gone = fixture.0.join("gone");
+        fs::create_dir(&gone).unwrap();
+        let gone_id = local_directory::mft_scope_identity(&gone).unwrap().1;
+        branches.insert(gone.clone(), (gone_id, vec![1])).unwrap();
+        fs::remove_dir(&gone).unwrap();
 
         let mut paths = Vec::new();
-        branches
+        let unverified = branches
             .walk(
                 root.0,
                 ListingOptions::default(),
@@ -171,6 +201,7 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(unverified, 1);
         assert_eq!(
             paths,
             [

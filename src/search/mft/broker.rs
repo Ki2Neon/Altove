@@ -64,19 +64,22 @@ use crate::{
     startup,
 };
 
-use super::{indexed, native, verification::ExactMatch};
+use super::{PrepareError, indexed, native, verification::ExactMatch};
 
 const WORKER: &str = "--search-mft-worker";
-const READY: &[u8; 4] = b"MFR7";
-const QUERY: &[u8; 4] = b"MFQ7";
-const CLEAR: &[u8; 4] = b"MFC7";
-const CANCEL: &[u8; 4] = b"MFX7";
+const READY: &[u8; 4] = b"MFR8";
+const QUERY: &[u8; 4] = b"MFQ8";
+const CLEAR: &[u8; 4] = b"MFC8";
+const CANCEL: &[u8; 4] = b"MFX8";
 const QUERY_POLL: Duration = Duration::from_millis(2);
 const PREPARE_POLL: Duration = Duration::from_millis(25);
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
 const END: u8 = 0;
+#[cfg(any(test, feature = "search-perf"))]
 const EXACT_COMPLETE: u8 = 4;
 const EXACT_PREPARED: u8 = 3;
+const INDEX_COMPLETE: u8 = 5;
+const INDEX_PREPARE_FAILED: u8 = 6;
 #[cfg(any(test, feature = "search-perf"))]
 const EXACT_REQUEST: u8 = 1 << 3;
 #[cfg(any(test, feature = "search-perf"))]
@@ -97,9 +100,27 @@ const REQUEST_HEADER: usize = QUERY.len() + 5 + 2 * size_of::<u32>();
 const MAX_WATCH_STAMP: usize = 512;
 const MAX_REQUEST_BYTES: usize =
     REQUEST_HEADER + MAX_PATH_UNITS * 2 + MAX_LITERAL_BYTES + FILTER_HEADER + MAX_FILTER_BYTES;
+#[cfg(any(test, feature = "search-perf"))]
 const MAX_REPLY_BYTES: usize = 1 + MAX_PATH_UNITS * 2;
+#[cfg(test)]
 const EXACT_REPLY_HEADER: usize = 1 + size_of::<u16>();
 const EXACT_MATCH_HEADER: usize = size_of::<u16>() + 2 * size_of::<u64>();
+const INDEX_REPLY_HEADER: usize = 2 + size_of::<u32>();
+const MAX_INDEX_REPLY_BYTES: usize = INDEX_REPLY_HEADER
+    + size_of::<u16>()
+    + RESULT_LIMIT * (EXACT_MATCH_HEADER + MAX_PATH_UNITS * size_of::<u16>());
+const PREPARE_ERRORS: [PrepareError; 10] = [
+    PrepareError::Interrupted,
+    PrepareError::Busy,
+    PrepareError::Scope,
+    PrepareError::Volume,
+    PrepareError::Watch,
+    PrepareError::Journal,
+    PrepareError::Layout,
+    PrepareError::Storage,
+    PrepareError::Memory,
+    PrepareError::Transport,
+];
 const READY_TIMEOUT_MS: u32 = 5_000;
 #[cfg(feature = "search-perf")]
 const EXACT_REQUEST_TIME: Duration = Duration::from_millis(825);
@@ -174,7 +195,7 @@ impl Session {
         &self,
         request: &[u8],
         stop: &dyn Fn() -> bool,
-        reply: &mut [u8],
+        reply_limit: usize,
         deadline: Instant,
         poll: Duration,
         decode: impl Fn(&[u8]) -> io::Result<T>,
@@ -189,9 +210,7 @@ impl Session {
         let result = (|| {
             write_index_frame(pipe, request)?;
             loop {
-                if pipe_ready(pipe)? {
-                    let size = startup::read(pipe, reply)?;
-                    let reply = decode(reply.get(..size).ok_or_else(protocol_error)?)?;
+                if let Some(reply) = try_index_reply(pipe, reply_limit, &decode)? {
                     return Ok(if stop() || Instant::now() >= deadline {
                         None
                     } else {
@@ -202,9 +221,7 @@ impl Session {
                     write_index_frame(pipe, CANCEL)?;
                     let drain_by = Instant::now() + CANCEL_GRACE;
                     while Instant::now() < drain_by {
-                        if pipe_ready(pipe)? {
-                            let size = startup::read(pipe, reply)?;
-                            decode(reply.get(..size).ok_or_else(protocol_error)?)?;
+                        if try_index_reply(pipe, reply_limit, &decode)?.is_some() {
                             return Ok(None);
                         }
                         std::thread::sleep(QUERY_POLL);
@@ -219,6 +236,29 @@ impl Session {
         }
         result
     }
+}
+
+fn try_index_reply<T>(
+    pipe: HANDLE,
+    limit: usize,
+    decode: &impl Fn(&[u8]) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let mut length = 0;
+    // This is a message-mode pipe with one reader holding the exchange lock.
+    // Peek obtains the next frame length without consuming it.
+    unsafe { PeekNamedPipe(pipe, None, 0, None, None, Some(&mut length))? };
+    let length = length as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    if length > limit {
+        return Err(protocol_error());
+    }
+    let mut frame = vec![0; length];
+    if startup::read(pipe, &mut frame)? != length {
+        return Err(protocol_error());
+    }
+    decode(&frame).map(Some)
 }
 
 fn pipe_ready(pipe: HANDLE) -> io::Result<bool> {
@@ -300,36 +340,38 @@ pub(super) fn prepare_indexed(
     options: ListingOptions,
     stamp: &[u8],
     stop: &dyn Fn() -> bool,
-) -> bool {
-    let Some(session) = current_session() else {
-        return false;
-    };
-    let Some(mut request) = encode_request(
+) -> Result<(), PrepareError> {
+    let session = current_session().ok_or(PrepareError::Transport)?;
+    let mut request = encode_request(
         root,
         "",
         false,
         options,
         indexed::memory_mib(),
         QueryKind::PrepareIndex,
-    ) else {
-        return false;
-    };
+    )
+    .ok_or(PrepareError::Volume)?;
     if stamp.len() > MAX_WATCH_STAMP {
-        return false;
+        return Err(PrepareError::Watch);
     }
     request.extend_from_slice(stamp);
     match session.cancellable_reply(
         &request,
         stop,
-        &mut [0],
+        2,
         Instant::now() + INDEX_BUILD_TIME + Duration::from_secs(1),
         PREPARE_POLL,
-        decode_prepare_reply,
+        decode_index_prepare_reply,
     ) {
-        Ok(prepared) if session.active() => prepared.unwrap_or(false),
+        Ok(Some(prepared)) if session.active() => prepared,
+        Ok(None) if session.active() => Err(if stop() {
+            PrepareError::Interrupted
+        } else {
+            PrepareError::Busy
+        }),
         _ => {
             retire_session(&session);
-            false
+            Err(PrepareError::Transport)
         }
     }
 }
@@ -359,17 +401,16 @@ pub(super) fn indexed_candidate(
     spec: indexed::Query<'_>,
     deadline: Instant,
     stop: &dyn Fn() -> bool,
-) -> Option<Vec<ExactMatch>> {
+) -> Option<indexed::CandidateResults> {
     let session = current_session()?;
     let request = encode_index_request(root, listing, spec, indexed::memory_mib())?;
-    let mut reply = vec![0; MAX_REPLY_BYTES];
     match session.cancellable_reply(
         &request,
         stop,
-        &mut reply,
+        MAX_INDEX_REPLY_BYTES,
         deadline,
         QUERY_POLL,
-        decode_exact_reply,
+        decode_index_reply,
     ) {
         Ok(result) if session.active() => result.flatten(),
         _ => {
@@ -641,7 +682,7 @@ fn serve_query(
         cancelled.get()
     };
     if request.kind == QueryKind::PrepareIndex {
-        let ready = indexed::prepare(
+        let prepared = indexed::prepare(
             &request.root,
             indexed::Budget {
                 memory: request.resident_budget,
@@ -653,11 +694,11 @@ fn serve_query(
         );
         return startup::write(
             pipe,
-            &[if ready && !stop() {
-                EXACT_PREPARED
+            &encode_index_prepare_reply(if stop() {
+                Err(PrepareError::Interrupted)
             } else {
-                END
-            }],
+                prepared
+            }),
         );
     }
     if matches!(request.kind, QueryKind::Index | QueryKind::IndexPath) {
@@ -678,7 +719,7 @@ fn serve_query(
             &stop,
             token,
         );
-        let reply = encode_exact_reply(if stop() { None } else { result.as_deref() });
+        let reply = encode_index_reply(if stop() { None } else { result.as_ref() });
         return startup::write(pipe, &reply);
     }
     #[cfg(feature = "search-perf")]
@@ -722,13 +763,78 @@ fn decode_prepare_reply(frame: &[u8]) -> io::Result<bool> {
     }
 }
 
-fn encode_exact_reply(result: Option<&[ExactMatch]>) -> Vec<u8> {
-    let Some(matches) = result.filter(|matches| matches.len() <= RESULT_LIMIT) else {
+fn encode_index_prepare_reply(result: Result<(), PrepareError>) -> Vec<u8> {
+    match result {
+        Ok(()) => vec![EXACT_PREPARED],
+        Err(error) => {
+            let index = PREPARE_ERRORS
+                .iter()
+                .position(|&issue| issue == error)
+                .unwrap();
+            vec![INDEX_PREPARE_FAILED, index as u8]
+        }
+    }
+}
+
+fn decode_index_prepare_reply(frame: &[u8]) -> io::Result<Result<(), PrepareError>> {
+    match frame {
+        [EXACT_PREPARED] => Ok(Ok(())),
+        [INDEX_PREPARE_FAILED, index] => PREPARE_ERRORS
+            .get(usize::from(*index))
+            .copied()
+            .map(Err)
+            .ok_or_else(protocol_error),
+        _ => Err(protocol_error()),
+    }
+}
+
+fn encode_index_reply(result: Option<&indexed::CandidateResults>) -> Vec<u8> {
+    let Some(result) = result else {
         return vec![END];
     };
+    let count = u32::try_from(result.unverified).unwrap_or(u32::MAX);
+    let mut header = [0; INDEX_REPLY_HEADER];
+    header[0] = INDEX_COMPLETE;
+    header[1] = u8::from(result.changed);
+    header[2..].copy_from_slice(&count.to_le_bytes());
+    encode_matches(&header, &result.hits, MAX_INDEX_REPLY_BYTES)
+}
+
+fn decode_index_reply(frame: &[u8]) -> io::Result<Option<indexed::CandidateResults>> {
+    if frame == [END] {
+        return Ok(None);
+    }
+    if frame.len() > MAX_INDEX_REPLY_BYTES {
+        return Err(protocol_error());
+    }
+    let (header, rows) = frame
+        .split_first_chunk::<INDEX_REPLY_HEADER>()
+        .ok_or_else(protocol_error)?;
+    let [INDEX_COMPLETE, changed @ 0..=1, unverified @ ..] = *header else {
+        return Err(protocol_error());
+    };
+    Ok(Some(indexed::CandidateResults {
+        hits: decode_matches(rows)?,
+        unverified: u32::from_le_bytes(unverified) as usize,
+        changed: changed != 0,
+    }))
+}
+
+#[cfg(any(test, feature = "search-perf"))]
+fn encode_exact_reply(result: Option<&[ExactMatch]>) -> Vec<u8> {
+    match result {
+        None => vec![END],
+        Some(matches) => encode_matches(&[EXACT_COMPLETE], matches, MAX_REPLY_BYTES),
+    }
+}
+
+fn encode_matches(header: &[u8], matches: &[ExactMatch], max_bytes: usize) -> Vec<u8> {
+    if matches.len() > RESULT_LIMIT {
+        return vec![END];
+    }
     let mut seen = HashSet::with_capacity(matches.len());
     let mut lengths = [0; RESULT_LIMIT];
-    let mut bytes = EXACT_REPLY_HEADER;
+    let mut bytes = header.len() + size_of::<u16>();
     for (item, length) in matches.iter().zip(&mut lengths) {
         let path = &item.relative;
         let units = path.as_os_str().encode_wide().count();
@@ -741,14 +847,14 @@ fn encode_exact_reply(result: Option<&[ExactMatch]>) -> Vec<u8> {
             return vec![END];
         }
         bytes += EXACT_MATCH_HEADER + units * size_of::<u16>();
-        if bytes > MAX_REPLY_BYTES {
+        if bytes > max_bytes {
             return vec![END];
         }
         *length = units as u16;
     }
 
     let mut frame = Vec::with_capacity(bytes);
-    frame.push(EXACT_COMPLETE);
+    frame.extend_from_slice(header);
     frame.extend_from_slice(&(matches.len() as u16).to_le_bytes());
     for (item, length) in matches.iter().zip(lengths) {
         frame.extend_from_slice(&length.to_le_bytes());
@@ -764,6 +870,7 @@ fn encode_exact_reply(result: Option<&[ExactMatch]>) -> Vec<u8> {
     frame
 }
 
+#[cfg(any(test, feature = "search-perf"))]
 fn decode_exact_reply(frame: &[u8]) -> io::Result<Option<Vec<ExactMatch>>> {
     if frame == [END] {
         return Ok(None);
@@ -771,9 +878,16 @@ fn decode_exact_reply(frame: &[u8]) -> io::Result<Option<Vec<ExactMatch>>> {
     let [EXACT_COMPLETE, body @ ..] = frame else {
         return Err(protocol_error());
     };
+    if frame.len() > MAX_REPLY_BYTES {
+        return Err(protocol_error());
+    }
+    decode_matches(body).map(Some)
+}
+
+fn decode_matches(body: &[u8]) -> io::Result<Vec<ExactMatch>> {
     let (count, mut body) = body.split_first_chunk::<2>().ok_or_else(protocol_error)?;
     let count = usize::from(u16::from_le_bytes(*count));
-    if frame.len() > MAX_REPLY_BYTES || count > RESULT_LIMIT {
+    if count > RESULT_LIMIT {
         return Err(protocol_error());
     }
     let mut seen = HashSet::with_capacity(count);
@@ -804,7 +918,7 @@ fn decode_exact_reply(frame: &[u8]) -> io::Result<Option<Vec<ExactMatch>>> {
     if !body.is_empty() {
         return Err(protocol_error());
     }
-    Ok(Some(matches))
+    Ok(matches)
 }
 
 fn open_token(process: HANDLE, rights: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
@@ -1249,6 +1363,59 @@ mod tests {
     }
 
     #[test]
+    fn mft_broker_index_prepare_round_trips_all_failure_stages() {
+        let ready = encode_index_prepare_reply(Ok(()));
+        assert_eq!(decode_index_prepare_reply(&ready).unwrap(), Ok(()));
+        for failure in PREPARE_ERRORS {
+            let frame = encode_index_prepare_reply(Err(failure));
+            assert_eq!(decode_index_prepare_reply(&frame).unwrap(), Err(failure));
+            assert!(decode_index_prepare_reply(&frame[..1]).is_err());
+        }
+        assert!(decode_index_prepare_reply(&[INDEX_PREPARE_FAILED, u8::MAX]).is_err());
+    }
+
+    #[test]
+    fn mft_broker_index_reply_preserves_partial_status_and_large_result_sets() {
+        let directory = "a".repeat(200);
+        let matches = (0..RESULT_LIMIT)
+            .map(|index| ExactMatch {
+                relative: PathBuf::from(format!(
+                    r"{directory}\{directory}\{directory}\{directory}\entry-{index}.txt"
+                )),
+                parent_ref: 1,
+                file_ref: (index as u64) + 2,
+            })
+            .collect();
+        let result = indexed::CandidateResults {
+            hits: matches,
+            unverified: 3,
+            changed: true,
+        };
+        let frame = encode_index_reply(Some(&result));
+        assert!(frame.len() > MAX_REPLY_BYTES);
+        assert!(decode_index_reply(&frame[..frame.len() - 1]).is_err());
+        let (session, client) = connected_session();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let client = startup::raw(&client);
+                let mut request = [0; 5];
+                assert_eq!(startup::read(client, &mut request).unwrap(), request.len());
+                assert_eq!(&request, b"query");
+                startup::write(client, &frame).unwrap();
+            });
+            let received = session.cancellable_reply(
+                b"query",
+                &|| false,
+                MAX_INDEX_REPLY_BYTES,
+                Instant::now() + Duration::from_secs(5),
+                QUERY_POLL,
+                decode_index_reply,
+            );
+            assert_eq!(received.unwrap().flatten(), Some(result));
+        });
+    }
+
+    #[test]
     fn mft_broker_cancelled_prepare_drains_its_reply_and_keeps_the_session() {
         let (session, client) = connected_session();
         let received = AtomicBool::new(false);
@@ -1270,7 +1437,7 @@ mod tests {
             let reply = session.cancellable_reply(
                 b"prepare",
                 &|| received.load(Ordering::Acquire),
-                &mut [0],
+                1,
                 Instant::now() + Duration::from_secs(2),
                 PREPARE_POLL,
                 decode_prepare_reply,
@@ -1280,7 +1447,7 @@ mod tests {
             let next = session.cancellable_reply(
                 b"another",
                 &|| false,
-                &mut [0],
+                1,
                 Instant::now() + Duration::from_secs(2),
                 PREPARE_POLL,
                 decode_prepare_reply,

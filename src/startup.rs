@@ -1,10 +1,12 @@
 use std::{
     ffi::{OsStr, OsString},
+    fs::OpenOptions,
     hash::{DefaultHasher, Hash, Hasher},
     io,
     mem::size_of,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf},
@@ -26,9 +28,10 @@ use windows::{
             TOKEN_QUERY, TokenLogonSid,
         },
         Storage::FileSystem::{
-            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE,
-            FindClose, FindFirstFileW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-            SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WIN32_FIND_DATAW, WriteFile,
+            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_ID_INFO,
+            FILE_SHARE_MODE, FileIdInfo, FindClose, FindFirstFileW, GetFileInformationByHandleEx,
+            OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT, WIN32_FIND_DATAW, WriteFile,
         },
         System::{
             IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
@@ -128,7 +131,7 @@ pub(crate) struct Request {
 
 pub(crate) fn connect(target: &Target) -> io::Result<Option<flume::Receiver<Request>>> {
     let sid = logon_sid(unsafe { GetCurrentProcess() })?;
-    let name = pipe_name(&sid)?;
+    let name = pipe_name(&sid, &std::env::current_exe()?)?;
     let frame = encode(target)?;
     let until = Instant::now() + Duration::from_secs(3);
     loop {
@@ -258,7 +261,7 @@ fn object_name(handle: HANDLE) -> io::Result<OsString> {
     Ok(OsString::from_wide(&data[..end]))
 }
 
-fn pipe_name(sid: &str) -> io::Result<Vec<u16>> {
+fn pipe_name(sid: &str, executable: &Path) -> io::Result<Vec<u16>> {
     let station = unsafe { GetProcessWindowStation()? };
     let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId())? };
     let mut scope = DefaultHasher::new();
@@ -268,8 +271,42 @@ fn pipe_name(sid: &str) -> io::Result<Vec<u16>> {
         let profile = PathBuf::from(profile);
         profile.canonicalize().unwrap_or(profile).hash(&mut scope);
     }
+    // An earlier build running in this profile must never receive the new
+    // executable's startup request. File identity also covers upgrades that
+    // reuse the install path and product version.
+    env!("CARGO_PKG_VERSION").hash(&mut scope);
+    let executable = executable
+        .canonicalize()
+        .unwrap_or_else(|_| executable.to_path_buf());
+    executable.hash(&mut scope);
+    if let Ok(file) = OpenOptions::new()
+        .read(true)
+        .access_mode(0)
+        .open(executable)
+    {
+        if let Ok(metadata) = file.metadata() {
+            metadata.creation_time().hash(&mut scope);
+            metadata.last_write_time().hash(&mut scope);
+            metadata.file_size().hash(&mut scope);
+        }
+        let mut id = FILE_ID_INFO::default();
+        // This handle is queried for metadata only. No executable data is read.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileIdInfo,
+                (&raw mut id).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        }
+        .is_ok()
+        {
+            id.VolumeSerialNumber.hash(&mut scope);
+            id.FileId.Identifier.hash(&mut scope);
+        }
+    }
     Ok(wide(format!(
-        r"\\.\pipe\Altove-v1-{sid}-{:016x}",
+        r"\\.\pipe\Altove-v2-{sid}-{:016x}",
         scope.finish()
     )))
 }
@@ -470,6 +507,31 @@ fn decode(frame: &[u8]) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_scope_matches_path_aliases_and_separates_installed_replacements() {
+        let root =
+            std::env::temp_dir().join(format!("altove-startup-image-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let image = root.join("altove.exe");
+        let replacement = root.join("update.exe");
+        let retired = root.join("retired.exe");
+        std::fs::write(&image, b"old").unwrap();
+        std::fs::write(&replacement, b"new").unwrap();
+        let before = pipe_name("test-logon", &image).unwrap();
+        let alias = pipe_name("test-logon", &root.join(r".\altove.exe")).unwrap();
+        let other = pipe_name("test-logon", &replacement).unwrap();
+        std::fs::rename(&image, &retired).unwrap();
+        std::fs::rename(&replacement, &image).unwrap();
+        let updated = pipe_name("test-logon", &image).unwrap();
+
+        std::fs::remove_file(&image).unwrap();
+        std::fs::remove_file(&retired).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(before, alias);
+        assert_ne!(before, other);
+        assert_ne!(before, updated);
+    }
 
     #[test]
     fn startup_arguments_distinguish_folder_open_from_selection() {

@@ -66,8 +66,28 @@ pub(super) struct SearchRequest<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SearchFailure {
     Scope,
-    Prepare,
+    Prepare(PrepareError),
     Query,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrepareError {
+    Interrupted,
+    Busy,
+    Scope,
+    Volume,
+    Watch,
+    Journal,
+    Layout,
+    Storage,
+    Memory,
+    Transport,
+}
+
+pub(super) struct SearchResults {
+    pub(super) entries: Vec<crate::browser::Entry>,
+    pub(super) unverified: usize,
+    pub(super) changed: bool,
 }
 
 #[cfg(not(windows))]
@@ -76,7 +96,7 @@ pub(super) fn indexed_search(
     _: ListingOptions,
     _: SearchRequest<'_>,
     _: &dyn Fn() -> bool,
-) -> Result<Vec<crate::browser::Entry>, SearchFailure> {
+) -> Result<SearchResults, SearchFailure> {
     Err(SearchFailure::Scope)
 }
 
