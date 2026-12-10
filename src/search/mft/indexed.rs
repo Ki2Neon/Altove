@@ -5,7 +5,7 @@ use std::{
     cmp::Reverse,
     collections::BTreeMap,
     io,
-    os::windows::io::OwnedHandle,
+    os::windows::{ffi::OsStrExt, io::OwnedHandle},
     path::{Path, PathBuf},
     sync::{
         LazyLock, Mutex,
@@ -17,15 +17,17 @@ use std::{
 use windows::Win32::System::Ioctl::{USN_REASON_FILE_DELETE, USN_REASON_RENAME_OLD_NAME};
 
 use crate::search::{
-    Entry, ListingOptions, MatchPlan, Options, Rank, RowOrder, Top, disk_index, journal,
+    Entry, Filter, ListingOptions, MatchPlan, Options, Rank, RowOrder, Target, Top, disk_index,
+    journal,
     local_directory::{self, MftScope},
     preview_index, resident_watch,
 };
 
 use super::{
-    broker,
+    SearchRequest, broker,
     fence::LeafFence,
-    indexed_path::Branches,
+    indexed_path::{Branches, MAX_BRANCHES},
+    indexed_query,
     layout::{LAYOUT_RANGES, LayoutName, RANGE_BUFFER_BYTES},
     native::{self, IndexedVolume},
     posting_runs::Runs,
@@ -68,6 +70,33 @@ pub(super) fn clear() {
     }
 }
 
+pub(in crate::search) fn clear_index() -> Result<(), String> {
+    clear();
+    if native::is_elevated() {
+        return clear_storage().map_err(|error| error.to_string());
+    }
+    if !broker::available() {
+        return Err("MFT 索引を消去するにはアクセス許可が必要".into());
+    }
+    broker::clear_index().map_err(|error| error.to_string())
+}
+
+pub(super) fn clear_storage() -> io::Result<()> {
+    let mut state = STATE.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+    let disk = state.take().and_then(Snapshot::detach_disk);
+    let (store, _protected_directory) = if let Some(disk) = disk {
+        disk
+    } else {
+        let directory = protected::Directory::open().ok_or(io::ErrorKind::PermissionDenied)?;
+        let store = Store::open(
+            directory.path(),
+            u64::from(crate::search::MAX_DISK_INDEX_GIB) << 30,
+        )?;
+        (store, directory)
+    };
+    store.clear()
+}
+
 pub(in crate::search) fn prepare_indexed(root: PathBuf, options: ListingOptions) {
     let Some(root) = volume_root(&root) else {
         return;
@@ -98,7 +127,7 @@ pub(in crate::search) fn prepare_indexed(root: PathBuf, options: ListingOptions)
                 }
             }
             let _running = Running;
-            if !crate::search::catalogue::fixed_drive(&root) {
+            if !native::supports_scope(&root) {
                 return;
             }
             let started = Instant::now();
@@ -140,53 +169,44 @@ pub(in crate::search) fn prepare_indexed(root: PathBuf, options: ListingOptions)
     }
 }
 
-pub(in crate::search) fn indexed_exact(
-    root: &Path,
-    options: ListingOptions,
-    term: &str,
-    match_case: bool,
-    deadline: Instant,
-    stop: &dyn Fn() -> bool,
-) -> Option<Vec<Entry>> {
-    indexed(
-        root,
-        options,
-        Query {
-            text: term,
-            match_case,
-            path: false,
-        },
-        deadline,
-        stop,
-    )
+fn is_preparing() -> bool {
+    PREPARING.load(Ordering::Acquire)
 }
 
-pub(in crate::search) fn indexed_path(
+pub(in crate::search) fn indexed_search(
     root: &Path,
-    options: ListingOptions,
-    term: &str,
-    match_case: bool,
+    listing: ListingOptions,
+    request: SearchRequest<'_>,
     deadline: Instant,
     stop: &dyn Fn() -> bool,
 ) -> Option<Vec<Entry>> {
-    indexed(
-        root,
-        options,
-        Query {
-            text: term,
-            match_case,
-            path: true,
-        },
-        deadline,
-        stop,
-    )
+    let query = Query {
+        text: request.text,
+        options: request.options,
+        filter: &request.spec.filter,
+        path: request.spec.target == Target::Path,
+        nested: request.nested,
+    };
+    if let Some(entries) = indexed(root, listing, query, deadline, stop) {
+        return Some(entries);
+    }
+    if stop() || Instant::now() >= deadline {
+        return None;
+    }
+    prepare_indexed(root.to_owned(), listing);
+    while is_preparing() && !stop() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    indexed(root, listing, query, deadline, stop)
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Query<'a> {
     pub(super) text: &'a str,
-    pub(super) match_case: bool,
+    pub(super) options: Options,
+    pub(super) filter: &'a Filter,
     pub(super) path: bool,
+    pub(super) nested: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -203,6 +223,9 @@ fn indexed(
     stop: &dyn Fn() -> bool,
 ) -> Option<Vec<Entry>> {
     let stop = || stop() || Instant::now() >= deadline;
+    if stop() {
+        return None;
+    }
     let read_entries = |hits: Vec<ExactMatch>, identity: MftScope| {
         if stop() || local_directory::mft_scope_binding(root)? != identity {
             return None;
@@ -221,7 +244,7 @@ fn indexed(
             .collect::<Option<Vec<_>>>()?;
         (!stop() && local_directory::mft_scope_binding(root) == Some(identity)).then_some(entries)
     };
-    let result = if native::is_elevated() {
+    if native::is_elevated() {
         let token = USER_TOKEN.as_ref()?;
         let scope = broker::with_impersonation(token, || local_directory::mft_scope_binding(root))
             .ok()??;
@@ -243,21 +266,9 @@ fn indexed(
         })
     } else {
         let scope = local_directory::mft_scope_binding(root)?;
-        broker::indexed_candidate(
-            root,
-            options,
-            spec.text,
-            spec.match_case,
-            spec.path,
-            deadline,
-            &stop,
-        )
-        .and_then(|hits| read_entries(hits, scope))
-    };
-    if result.is_none() && !stop() {
-        prepare_indexed(root.to_owned(), options);
+        broker::indexed_candidate(root, options, spec, deadline, &stop)
+            .and_then(|hits| read_entries(hits, scope))
     }
-    result
 }
 
 struct DiskIndex {
@@ -288,38 +299,54 @@ impl BaseIndex {
     fn visit(
         &self,
         hashes: Hashes,
+        allowed: Option<&[(u64, u8)]>,
         stop: &dyn Fn() -> bool,
         mut visit: impl FnMut(&[u64]) -> io::Result<bool>,
     ) -> io::Result<bool> {
         match self {
-            Self::Memory(index) => postings::visit_candidates(index, hashes, stop, visit),
+            Self::Memory(index) => visit_postings(index, hashes, allowed, stop, visit),
             Self::Disk(index) => {
                 let Some(delta) = &index.delta else {
-                    return postings::visit_candidates(&index.generation, hashes, stop, visit);
+                    return visit_postings(&index.generation, hashes, allowed, stop, visit);
                 };
                 let masks = delta.masked_records();
                 let mut filtered = Vec::new();
-                let complete =
-                    postings::visit_candidates(&index.generation, hashes, stop, |slots| {
-                        filtered.clear();
-                        filtered.extend(
-                            slots
-                                .iter()
-                                .copied()
-                                .filter(|slot| masks.binary_search(slot).is_err()),
-                        );
-                        if filtered.is_empty() {
-                            Ok(true)
-                        } else {
-                            visit(&filtered)
-                        }
-                    })?;
+                let complete = visit_postings(&index.generation, hashes, allowed, stop, |slots| {
+                    filtered.clear();
+                    filtered.extend(
+                        slots
+                            .iter()
+                            .copied()
+                            .filter(|slot| masks.binary_search(slot).is_err()),
+                    );
+                    if filtered.is_empty() {
+                        Ok(true)
+                    } else {
+                        visit(&filtered)
+                    }
+                })?;
                 if !complete {
                     return Ok(false);
                 }
-                postings::visit_candidates(delta.generation(), hashes, stop, visit)
+                visit_postings(delta.generation(), hashes, allowed, stop, visit)
             }
         }
+    }
+}
+
+fn visit_postings(
+    source: &impl PostingRead,
+    hashes: Hashes,
+    allowed: Option<&[(u64, u8)]>,
+    stop: &dyn Fn() -> bool,
+    visit: impl FnMut(&[u64]) -> io::Result<bool>,
+) -> io::Result<bool> {
+    if let Some(allowed) = allowed {
+        postings::visit_allowed(source, hashes, allowed, stop, visit)
+    } else if hashes.iter().next().is_some() {
+        postings::visit_candidates(source, hashes, stop, visit)
+    } else {
+        postings::visit_all(source, stop, visit)
     }
 }
 
@@ -507,7 +534,6 @@ pub(super) fn prepare(
     if stop() {
         return false;
     }
-    native::clear_resident();
     let disk = state
         .take()
         .filter(|previous| previous.disk_quota == disk_quota)
@@ -717,49 +743,54 @@ pub(super) fn query(
     }
     let cursor = active.stable(stop)?;
     let volume = IndexedVolume::open(root, &scope)?;
-    let plan = MatchPlan::new(
-        spec.text,
-        Options {
-            match_case: spec.match_case,
-            ..Options::default()
-        },
-    )
-    .ok()?;
-    let mut hashes = Hashes::default();
-    for word in spec.text.split_whitespace() {
-        if spec.path {
-            for character in word.chars().filter(|ch| !matches!(ch, '\\' | '/')) {
-                let mut buffer = [0; 4];
-                hashes.extend(Hashes::from_text(character.encode_utf8(&mut buffer)));
-            }
-        } else {
-            hashes.extend(Hashes::from_text(word));
-        }
-    }
-    hashes.iter().next()?;
-    let path_seed = if spec.path {
-        let bucket = hashes
+    let plan = MatchPlan::new(spec.text, spec.options).ok()?;
+    let mut hashes = indexed_query::required(spec.text, spec.options, spec.path);
+    let extension = spec
+        .filter
+        .extension
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(Hashes::from_text);
+    let mut path_seed = None;
+    if spec.path && spec.nested {
+        if let Some(extension) = extension {
+            // A required extension occurs in the item's own name, even if
+            // the query text occurs in an ancestor component.
+            hashes = extension;
+        } else if let Some(bucket) = hashes
             .iter()
-            .min_by_key(|&bucket| active.base.count(bucket))?;
-        hashes = Hashes::single(bucket);
-        Some(bucket)
-    } else {
-        None
-    };
-    let mut ranking = Ranking::new(
-        root,
-        options,
-        scope.identity.0,
-        &plan,
-        stop,
-        token,
+            .min_by_key(|&bucket| active.base.count(bucket))
+        {
+            if active.base.count(bucket) <= MAX_BRANCHES as u64 {
+                hashes = Hashes::single(bucket);
+                path_seed = Some(bucket);
+            } else {
+                hashes = Hashes::default();
+            }
+        }
+    } else if let Some(extension) = extension {
+        hashes.extend(extension);
+    }
+    let mode = VerificationMode {
+        query: spec,
         path_seed,
-    );
+    };
+    let mut ranking = Ranking::new(root, options, scope.identity, &plan, stop, token, mode);
+    let allowed = if spec.nested {
+        None
+    } else {
+        Some(
+            broker::with_impersonation(token, || {
+                direct_slots(root, scope, budget.memory / 4, stop)
+            })
+            .ok()??,
+        )
+    };
     let mut visited = 0;
     let mut candidate_read = Duration::ZERO;
     let query_ok = active
         .base
-        .visit(hashes, stop, |candidates| {
+        .visit(hashes, allowed.as_deref(), stop, |candidates| {
             visited += candidates.len();
             let begin = Instant::now();
             let complete = ranking
@@ -794,6 +825,32 @@ pub(super) fn query(
     Some(top)
 }
 
+fn direct_slots(
+    root: &Path,
+    scope: MftScope,
+    memory: usize,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<(u64, u8)>> {
+    type Slot = (u64, u8);
+    let mut listing = local_directory::read_mft_candidate_identified(root).ok()?;
+    if listing.mft_candidate_directory_identity() != Some(scope.identity) {
+        return None;
+    }
+    let mut records = Vec::<Slot>::new();
+    for item in std::iter::from_fn(|| listing.next_identified()) {
+        if stop() || records.len() >= memory / size_of::<Slot>() {
+            return None;
+        }
+        let (entry, id) = item.ok()?;
+        let hash = Hashes::from_units(entry.name.encode_wide()).iter().next()?;
+        records.try_reserve(1).ok()?;
+        records.push((id? & MAX_RECORD, hash));
+    }
+    records.sort_unstable();
+    records.dedup_by_key(|(id, _)| *id);
+    Some(records)
+}
+
 type MftTop = Top<ExactMatch, (Rank, Reverse<Vec<usize>>)>;
 
 struct VerifiedShard {
@@ -801,14 +858,20 @@ struct VerifiedShard {
     branches: Branches,
 }
 
+#[derive(Clone, Copy)]
+struct VerificationMode<'a> {
+    query: Query<'a>,
+    path_seed: Option<u8>,
+}
+
 struct Ranking<'a> {
     root: &'a Path,
     options: ListingOptions,
-    volume_serial: u64,
+    identity: (u64, u64),
     matcher: crate::search::MatchMode<'a>,
     stop: &'a dyn Fn() -> bool,
     token: &'a OwnedHandle,
-    path_seed: Option<u8>,
+    mode: VerificationMode<'a>,
     branches: Branches,
     top: MftTop,
 }
@@ -817,20 +880,20 @@ impl<'a> Ranking<'a> {
     fn new(
         root: &'a Path,
         options: ListingOptions,
-        volume_serial: u64,
+        identity: (u64, u64),
         plan: &'a MatchPlan,
         stop: &'a dyn Fn() -> bool,
         token: &'a OwnedHandle,
-        path_seed: Option<u8>,
+        mode: VerificationMode<'a>,
     ) -> Self {
         Self {
             root,
             options,
-            volume_serial,
+            identity,
             matcher: plan.matcher(),
             stop,
             token,
-            path_seed,
+            mode,
             branches: Branches::default(),
             top: Top::new(),
         }
@@ -861,7 +924,7 @@ impl<'a> Ranking<'a> {
         let root = self.root;
         let options = self.options;
         let token = self.token;
-        let path_seed = self.path_seed;
+        let mode = self.mode;
         pool.in_place_scope(|workers| {
             for candidates in chunks {
                 let send = send.clone();
@@ -876,15 +939,8 @@ impl<'a> Ranking<'a> {
                         // shard opens independently and impersonates only for
                         // ordinary-token checks on this same thread.
                         let volume = IndexedVolume::open(root, &scope)?;
-                        let mut ranking = Ranking::new(
-                            root,
-                            options,
-                            scope.identity.0,
-                            plan,
-                            &stop,
-                            token,
-                            path_seed,
-                        );
+                        let mut ranking =
+                            Ranking::new(root, options, scope.identity, plan, &stop, token, mode);
                         ranking.verify(&volume, candidates)?;
                         Some(VerifiedShard {
                             top: ranking.top,
@@ -940,11 +996,14 @@ impl<'a> Ranking<'a> {
         scratch: &mut Vec<u16>,
         names: &mut Vec<u16>,
     ) -> Option<()> {
-        if let Some(seed) = self.path_seed {
+        if !self.mode.query.nested && row.parent_ref != self.identity.1 {
+            return Some(());
+        }
+        if let Some(seed) = self.mode.path_seed {
             if !Hashes::from_utf16le(row.name_bytes()).contains(seed) {
                 return Some(());
             }
-        } else {
+        } else if !self.mode.query.path {
             names.clear();
             names.extend(
                 row.name_bytes()
@@ -971,7 +1030,7 @@ impl<'a> Ranking<'a> {
         let verified = broker::with_impersonation(self.token, || {
             verify_ranked_name(
                 self.root,
-                self.volume_serial,
+                self.identity.0,
                 self.options,
                 &candidate,
                 self.stop,
@@ -983,7 +1042,7 @@ impl<'a> Ranking<'a> {
                 if candidate.attributes != entry.metadata.attributes {
                     return None;
                 }
-                if self.path_seed.is_some() && crate::search::tree_folder(&entry) {
+                if self.mode.path_seed.is_some() && crate::search::tree_folder(&entry) {
                     self.branches
                         .add(&entry, candidate.file_ref, order.clone())?;
                 }
@@ -999,7 +1058,7 @@ impl<'a> Ranking<'a> {
         let branches = std::mem::take(&mut self.branches);
         broker::with_impersonation(self.token, || {
             branches.walk(
-                self.volume_serial,
+                self.identity.0,
                 self.options,
                 self.stop,
                 |entry, file, parent, order| self.record(entry, file, parent, order),
@@ -1015,8 +1074,11 @@ impl<'a> Ranking<'a> {
         parent_ref: u64,
         order: &[usize],
     ) -> Option<()> {
+        if !self.mode.query.filter.matches(&entry) {
+            return Some(());
+        }
         let relative = entry.path.strip_prefix(self.root).ok()?;
-        let target = if self.path_seed.is_some() {
+        let target = if self.mode.query.path {
             crate::search::path_text(&entry.path, Some(self.root))
         } else {
             entry.name.to_string_lossy()

@@ -14,9 +14,7 @@ use crate::{
         Preferences, Startup, ViewPrefs,
         context_layouts::{MenuKey, MenuProfile, MenuSurface},
     },
-    search::{
-        self, DEFAULT_DISK_INDEX_GIB, INDEX_MEMORY_PRESETS_MIB, MAX_DISK_INDEX_GIB, SearchBackend,
-    },
+    search::{self, DEFAULT_DISK_INDEX_GIB, INDEX_MEMORY_PRESETS_MIB, MAX_DISK_INDEX_GIB},
     shortcuts::{Command, KeyboardShortcuts, SHORTCUTS, Scope, display_key, shortcut},
     theme::{self, ColorTheme, Role, Theme, ThemeChoice, ThemeKind, color, scrim},
     ui::{
@@ -25,7 +23,7 @@ use crate::{
         layout::{LabelTooltip, TOOLBAR_COMMANDS, TOOLBAR_EXTRA, installed_font_families},
         marquee::blank_click,
         scrolling::{WheelState, scrollbars_with_wheel},
-        search_panel::{CacheClear, StoredSearchIndex},
+        search_panel::CacheClear,
     },
 };
 
@@ -356,62 +354,56 @@ fn index_memory_label(mib: u32) -> String {
 
 const DISK_INDEX_TITLE: &str = "名前・パス索引の保存上限";
 const RESIDENT_SEARCH_WATCH_TITLE: &str = "Altove終了後も検索索引を監視";
-const SEARCH_BACKEND_TITLE: &str = "名前のネスト検索方式";
-const SEARCH_BACKEND_CHOICES: [(SearchBackend, &str); 2] = [
-    (SearchBackend::Directory, "フォルダー列挙"),
-    (SearchBackend::Mft, "MFT（NTFS）"),
-];
+const SEARCH_PERMISSION_TITLE: &str = "MFT 検索の権限";
 const DISK_INDEX_PRESETS_GIB: [u32; 7] =
     [0, 1, 2, DEFAULT_DISK_INDEX_GIB, 8, 16, MAX_DISK_INDEX_GIB];
 
-fn search_backend_setting(current: SearchBackend, cx: &Context<Explorer>) -> AnyElement {
+fn search_permission_setting(cx: &Context<Explorer>) -> AnyElement {
     use crate::ui::views::{ButtonState, button_frame};
 
     let status = *cx.global::<MftSetting>();
     let requesting = status == MftSetting::Requesting;
-    let options = choices(SEARCH_BACKEND_CHOICES.into_iter().enumerate().map(
-        |(index, (backend, label))| {
-            button_frame(
-                ("search-backend", index),
-                if requesting && backend != current {
-                    ButtonState::Disabled
-                } else {
-                    ButtonState::toggle(current == backend)
-                },
-                false,
-            )
-            .child(label)
-            .when(!requesting, |button| {
-                button
-                    .tab_index(0)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_search_backend(backend, window, cx);
-                    }))
-            })
-            .into_any_element()
-        },
-    ));
-    let availability = match status {
-        MftSetting::Requesting => "Windows の管理者権限の確認を待っています。",
-        MftSetting::Denied => "管理者権限を確認できなかったため、フォルダー列挙を使用します。",
-        MftSetting::Unavailable => "MFT を利用できないため、フォルダー列挙に切り替えました。",
-        MftSetting::Idle if search::mft_access_available() => "MFT を利用できます。",
-        MftSetting::Idle => {
-            "MFT を選ぶと、同じ Windows アカウントの管理者権限で読み取り専用の補助プロセスを起動します。"
-        }
+    let granted = search::mft_access_available();
+    let can_request = !requesting && !granted;
+    let label = if requesting {
+        "確認中…"
+    } else if granted {
+        "許可済み"
+    } else {
+        "管理者権限を許可"
     };
+    let button = button_frame(
+        "allow-mft-search",
+        ButtonState::from_enabled(can_request),
+        false,
+    )
+    .child(label)
+    .when(can_request, |button| {
+        button
+            .tab_index(0)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.request_search_permission(window, cx);
+            }))
+    });
     div()
         .flex()
         .flex_col()
         .gap_1()
-        .child(setting_row(SEARCH_BACKEND_TITLE, options))
+        .child(setting_row(SEARCH_PERMISSION_TITLE, button))
         .child(
             div()
                 .text_color(color(Role::Muted))
                 .text_xs()
-                .child("対応するローカルの NTFS ドライブで名前の候補を先読みします。全件の確定にはフォルダー列挙か保存索引を使います。"),
+                .child("ローカルの NTFS ドライブで名前・パスを検索します。"),
         )
-        .child(div().text_color(color(Role::Muted)).text_xs().child(availability))
+        .when(!granted && status == MftSetting::Denied, |row| {
+            row.child(
+                div()
+                    .text_color(color(Role::Muted))
+                    .text_xs()
+                    .child("管理者権限を取得できませんでした。"),
+            )
+        })
         .into_any_element()
 }
 
@@ -509,7 +501,6 @@ fn disk_index_budget(current: u32, cx: &Context<Explorer>) -> AnyElement {
 fn clear_index_setting(
     title: &'static str,
     id: &'static str,
-    index: StoredSearchIndex,
     status: &CacheClear,
     cx: &Context<Explorer>,
 ) -> AnyElement {
@@ -525,7 +516,7 @@ fn clear_index_setting(
                     button
                         .tab_index(0)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.clear_stored_search_index(index, cx);
+                            this.clear_stored_search_index(cx);
                         }))
                 }),
         ))
@@ -1070,12 +1061,10 @@ impl Explorer {
                     rows.push(disk_index_budget(prefs.search_index_disk_gib, cx));
                 }
                 if includes(&[
-                    SEARCH_BACKEND_TITLE,
-                    SEARCH_BACKEND_CHOICES[0].1,
-                    SEARCH_BACKEND_CHOICES[1].1,
-                    "検索エンジン 管理者 backend enumeration admin",
+                    SEARCH_PERMISSION_TITLE,
+                    "NTFS 検索エンジン 管理者 許可 access admin permission",
                 ]) {
-                    rows.push(search_backend_setting(prefs.search_backend, cx));
+                    rows.push(search_permission_setting(cx));
                 }
                 if includes(&[
                     RESIDENT_SEARCH_WATCH_TITLE,
@@ -1130,58 +1119,7 @@ impl Explorer {
                     rows.push(clear_index_setting(
                         "保存した名前・パス索引",
                         "clear-disk-index",
-                        StoredSearchIndex::NameAndPath,
                         &self.search_panel.disk_index,
-                        cx,
-                    ));
-                }
-                if includes(&["本文索引を保存", "永続化 storage index save"]) {
-                    let enabled = !self.search_panel.content_index.running;
-                    rows.push(
-                        setting_row(
-                            "本文索引を保存",
-                            button_frame(
-                                "persist-content-index",
-                                if enabled {
-                                    ButtonState::toggle(prefs.cache_search_content)
-                                } else {
-                                    ButtonState::Disabled
-                                },
-                                false,
-                            )
-                            .child(toggle_value(prefs.cache_search_content))
-                            .when(enabled, |button| {
-                                button.tab_index(0).on_click(cx.listener(|this, _, _, cx| {
-                                    let enabled = !this.settings.0.0.borrow().cache_search_content;
-                                    this.change_preferences(
-                                        |prefs| prefs.cache_search_content = enabled,
-                                        cx,
-                                    );
-                                    if !enabled {
-                                        this.clear_stored_search_index(
-                                            StoredSearchIndex::Contents,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                            }),
-                        )
-                        .into_any_element(),
-                    );
-                    rows.push(
-                        div()
-                            .text_color(color(Role::Muted))
-                            .text_xs()
-                            .child("一致候補を絞る索引を保存します。抜粋は検索時に原本から取得します。")
-                            .into_any_element(),
-                    );
-                }
-                if includes(&["本文索引を消去", "clear delete cache"]) {
-                    rows.push(clear_index_setting(
-                        "本文索引",
-                        "clear-content-index",
-                        StoredSearchIndex::Contents,
-                        &self.search_panel.content_index,
                         cx,
                     ));
                 }

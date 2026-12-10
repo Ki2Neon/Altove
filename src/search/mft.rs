@@ -1,5 +1,5 @@
-//! NTFS volume enumeration supplies preview candidates only. The caller checks
-//! each returned path against the current tree before displaying it.
+//! The local NTFS posting engine proposes record numbers. Every returned link
+//! is verified against the current tree under the original Windows token.
 
 use std::{
     ffi::OsString,
@@ -7,17 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(windows))]
 use crate::browser::ListingOptions;
 
 #[cfg(all(windows, feature = "search-perf"))]
-use std::{
-    os::windows::io::OwnedHandle,
-    sync::{
-        Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
 
 #[cfg(all(windows, feature = "search-perf"))]
 pub(super) mod audit;
@@ -32,10 +28,12 @@ mod indexed;
 #[cfg(windows)]
 mod indexed_path;
 #[cfg(windows)]
+mod indexed_query;
+#[cfg(windows)]
 mod layout;
-#[cfg(windows)]
+#[cfg(all(windows, any(test, feature = "search-perf")))]
 mod matcher;
-#[cfg(windows)]
+#[cfg(all(windows, any(test, feature = "search-perf")))]
 mod namespace;
 #[cfg(windows)]
 mod posting_runs;
@@ -47,25 +45,32 @@ mod postings;
 mod protected;
 #[cfg(all(windows, feature = "search-perf"))]
 mod ranges;
-#[cfg(windows)]
+#[cfg(all(windows, any(test, feature = "search-perf")))]
 mod resident;
 #[cfg(windows)]
 mod verification;
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 mod warm;
 
 #[cfg(windows)]
 pub(super) use broker::{available, request_access};
 
 #[cfg(windows)]
-pub(super) use indexed::{indexed_exact, indexed_path, prepare_indexed};
+pub(super) use indexed::{clear_index, indexed_search, prepare_indexed};
+
+#[derive(Clone, Copy)]
+pub(super) struct SearchRequest<'a> {
+    pub(super) text: &'a str,
+    pub(super) options: super::Options,
+    pub(super) spec: &'a super::Spec,
+    pub(super) nested: bool,
+}
 
 #[cfg(not(windows))]
-pub(super) fn indexed_exact(
+pub(super) fn indexed_search(
     _: &Path,
     _: ListingOptions,
-    _: &str,
-    _: bool,
+    _: SearchRequest<'_>,
     _: Instant,
     _: &dyn Fn() -> bool,
 ) -> Option<Vec<crate::browser::Entry>> {
@@ -73,7 +78,21 @@ pub(super) fn indexed_exact(
 }
 
 #[cfg(not(windows))]
-pub(super) use indexed_exact as indexed_path;
+pub(super) fn clear_index() -> Result<(), String> {
+    Ok(())
+}
+
+pub(super) fn supports_scope(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        native::supports_scope(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
 
 #[cfg(not(windows))]
 pub(super) fn prepare_indexed(_: PathBuf, _: ListingOptions) {}
@@ -99,17 +118,10 @@ pub(super) fn release_access() {
 pub(super) fn clear_resident() {
     #[cfg(windows)]
     {
-        native::clear_resident();
         indexed::clear();
     }
     #[cfg(all(windows, feature = "search-perf"))]
-    {
-        let mut current = EXPERIMENT_PREPARATION.lock().unwrap();
-        if let Some(preparation) = current.take() {
-            preparation.cancelled.store(true, Ordering::Release);
-        }
-        exact::clear_prepared();
-    }
+    exact::clear_prepared();
 }
 
 pub(crate) fn run_worker(arguments: &mut Peekable<impl Iterator<Item = OsString>>) -> bool {
@@ -123,26 +135,6 @@ pub(crate) fn run_worker(arguments: &mut Peekable<impl Iterator<Item = OsString>
         false
     }
 }
-
-#[cfg(not(windows))]
-pub(super) fn is_elevated() -> bool {
-    false
-}
-
-#[cfg(not(windows))]
-pub(super) fn candidates(
-    _: &Path,
-    _: ListingOptions,
-    _: &str,
-    _: bool,
-    _: impl Fn() -> bool,
-    _: impl FnMut(PathBuf, Option<(u64, u64)>) -> bool,
-) -> bool {
-    false
-}
-
-#[cfg(windows)]
-pub(super) use native::is_elevated;
 
 #[cfg(all(windows, feature = "search-perf"))]
 use native::{AuditInventory, audit_names, capture_resident, query_resident, replay_paths};
@@ -161,297 +153,11 @@ enum AuditMode {
 }
 
 #[cfg(all(windows, feature = "search-perf"))]
-const PREPARE_RETRY_DELAY: Duration = Duration::from_secs(1);
-#[cfg(all(windows, feature = "search-perf"))]
 const PREPARED_LIFETIME: Duration = Duration::from_secs(30);
-
-#[cfg(all(windows, feature = "search-perf"))]
-#[derive(Debug)]
-enum PreparationOutcome {
-    Ready,
-    Unavailable { retry_at: Instant },
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-struct ExperimentPreparation {
-    root: PathBuf,
-    started: Instant,
-    cancelled: AtomicBool,
-    outcome: OnceLock<PreparationOutcome>,
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-impl ExperimentPreparation {
-    fn new(root: PathBuf, started: Instant) -> Self {
-        Self {
-            root,
-            started,
-            cancelled: AtomicBool::new(false),
-            outcome: OnceLock::new(),
-        }
-    }
-
-    fn fresh(&self, now: Instant) -> bool {
-        // Use the start rather than the arrival of the helper's reply to bound
-        // how long the frontend assumes the captured data might be valid.
-        now.saturating_duration_since(self.started) < PREPARED_LIFETIME
-    }
-
-    fn ready(&self, root: &Path, now: Instant) -> bool {
-        self.root == root
-            && !self.cancelled.load(Ordering::Acquire)
-            && self.fresh(now)
-            && matches!(self.outcome.get(), Some(PreparationOutcome::Ready))
-    }
-
-    fn coalesces(&self, root: &Path, now: Instant) -> bool {
-        self.root == root
-            && !self.cancelled.load(Ordering::Acquire)
-            && match self.outcome.get() {
-                None => true,
-                Some(PreparationOutcome::Ready) => self.fresh(now),
-                Some(PreparationOutcome::Unavailable { retry_at }) => now < *retry_at,
-            }
-    }
-
-    fn finish(self: &Arc<Self>, ready: bool, elapsed: Duration) {
-        let current = EXPERIMENT_PREPARATION.lock().unwrap();
-        if !super::mft_preview_enabled()
-            || !current
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, self))
-        {
-            return;
-        }
-        let now = Instant::now();
-        let (outcome, label) = if ready && self.fresh(now) {
-            (PreparationOutcome::Ready, "ready")
-        } else {
-            (
-                PreparationOutcome::Unavailable {
-                    retry_at: now + PREPARE_RETRY_DELAY,
-                },
-                "unavailable",
-            )
-        };
-        if self.outcome.set(outcome).is_ok() {
-            eprintln!(
-                "altove_perf search_mft_prepare {label} {:.3}",
-                elapsed.as_secs_f64() * 1_000.0
-            );
-        }
-    }
-}
-
-#[cfg(all(test, windows, feature = "search-perf"))]
-mod preparation_tests {
-    use super::*;
-
-    #[test]
-    fn preparation_coalesces_same_root_until_ready_expires() {
-        let root = Path::new(r"C:\work");
-        let started = Instant::now();
-        let preparation = ExperimentPreparation::new(root.into(), started);
-        assert!(preparation.coalesces(root, started));
-        assert!(!preparation.ready(root, started));
-        assert!(!preparation.coalesces(Path::new(r"C:\other"), started));
-
-        preparation.outcome.set(PreparationOutcome::Ready).unwrap();
-        let expiry = started + PREPARED_LIFETIME;
-        assert!(preparation.ready(root, expiry - Duration::from_nanos(1)));
-        assert!(preparation.coalesces(root, expiry - Duration::from_nanos(1)));
-        assert!(!preparation.ready(root, expiry));
-        assert!(!preparation.coalesces(root, expiry));
-    }
-
-    #[test]
-    fn preparation_retries_failure_at_backoff_boundary() {
-        let root = Path::new(r"C:\work");
-        let started = Instant::now();
-        let preparation = ExperimentPreparation::new(root.into(), started);
-        let retry_at = started + Duration::from_secs(10) + PREPARE_RETRY_DELAY;
-        preparation
-            .outcome
-            .set(PreparationOutcome::Unavailable { retry_at })
-            .unwrap();
-        let before = retry_at - Duration::from_nanos(1);
-        assert!(preparation.coalesces(root, before));
-        assert!(!preparation.ready(root, before));
-        assert!(!preparation.coalesces(root, retry_at));
-        preparation.cancelled.store(true, Ordering::Release);
-        assert!(!preparation.coalesces(root, before));
-    }
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-static EXPERIMENT_PREPARATION: Mutex<Option<Arc<ExperimentPreparation>>> = Mutex::new(None);
-
-#[cfg(all(windows, feature = "search-perf"))]
-fn direct_experiment_token() -> Option<&'static OwnedHandle> {
-    static TOKEN: LazyLock<Option<OwnedHandle>> = LazyLock::new(|| broker::audit_token().ok());
-    TOKEN.as_ref()
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-pub(super) fn prepare_experimental(root: PathBuf, options: ListingOptions) {
-    let preparation = {
-        let mut current = EXPERIMENT_PREPARATION.lock().unwrap();
-        if !super::mft_preview_enabled() {
-            return;
-        }
-        let now = Instant::now();
-        if current
-            .as_ref()
-            .is_some_and(|previous| previous.coalesces(&root, now))
-        {
-            return;
-        }
-        if let Some(previous) = current.take() {
-            previous.cancelled.store(true, Ordering::Release);
-        }
-        let preparation = Arc::new(ExperimentPreparation::new(root, now));
-        *current = Some(Arc::clone(&preparation));
-        preparation
-    };
-    if !available() {
-        preparation.finish(false, Duration::ZERO);
-        return;
-    }
-    let pending = Arc::clone(&preparation);
-    let worker = std::thread::Builder::new()
-        .name("altove-mft-exact-prepare".into())
-        .spawn(move || {
-            let started = Instant::now();
-            let stop =
-                || pending.cancelled.load(Ordering::Acquire) || !pending.fresh(Instant::now());
-            let ready = if native::is_elevated() {
-                let budget =
-                    broker::resident_budget_bytes(crate::search::mft_resident_budget_mib())
-                        .unwrap_or(0);
-                direct_experiment_token()
-                    .is_some_and(|token| exact::prepare(&pending.root, budget, &stop, token))
-            } else {
-                broker::prepare_exact(&pending.root, options, stop)
-            } && !stop();
-            pending.finish(ready, started.elapsed());
-        });
-    if worker.is_err() {
-        preparation.finish(false, Duration::ZERO);
-    }
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-pub(super) fn experimental_exact(
-    root: &Path,
-    options: ListingOptions,
-    term: &str,
-    ignore_case: bool,
-    prepared: bool,
-    deadline: Instant,
-    stop: &dyn Fn() -> bool,
-) -> Option<Vec<crate::browser::Entry>> {
-    use super::{local_directory::mft_scope_binding, preview_index::verify_mft_identified};
-
-    if prepared {
-        let ready = EXPERIMENT_PREPARATION
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|preparation| preparation.ready(root, Instant::now()));
-        if !ready {
-            if !stop() && available() {
-                prepare_experimental(root.to_path_buf(), options);
-            }
-            return None;
-        }
-    }
-
-    let read_entries = |matches: Vec<exact::ExactMatch>, root_identity| {
-        if matches.len() > super::RESULT_LIMIT
-            || stop()
-            || mft_scope_binding(root)? != root_identity
-        {
-            return None;
-        }
-        let entries = matches
-            .iter()
-            .map(|hit| {
-                verify_mft_identified(
-                    root,
-                    &hit.relative,
-                    options,
-                    &stop,
-                    Some((hit.parent_ref, hit.file_ref)),
-                )
-            })
-            .collect::<Option<Vec<_>>>()?;
-        (!stop() && mft_scope_binding(root) == Some(root_identity)).then_some(entries)
-    };
-    if native::is_elevated() {
-        // Reuse the same linked token that opened the prepared scope's watch.
-        let token = direct_experiment_token()?;
-        let root_identity = broker::with_audit_token(token, || mft_scope_binding(root)).ok()??;
-        let relative = if prepared {
-            exact::complete_prepared(root, options, term, ignore_case, stop, token)
-        } else {
-            exact::complete(root, options, term, ignore_case, stop, token)
-        }?;
-        broker::with_audit_token(token, || read_entries(relative, root_identity)).ok()?
-    } else {
-        let root_identity = mft_scope_binding(root)?;
-        let relative = if prepared {
-            broker::prepared_exact_candidate(root, options, term, ignore_case, deadline, stop)
-        } else {
-            broker::exact_candidate(root, options, term, ignore_case, deadline, stop)
-        }?;
-        read_entries(relative, root_identity)
-    }
-}
-
-#[cfg(windows)]
-pub(super) fn candidates(
-    root: &Path,
-    options: ListingOptions,
-    literal: &str,
-    ignore_case: bool,
-    stop: impl Fn() -> bool,
-    mut visit: impl FnMut(PathBuf, Option<(u64, u64)>) -> bool,
-) -> bool {
-    use super::local_directory::mft_scope_identity;
-
-    let Some(scope_identity) = mft_scope_identity(root) else {
-        return true;
-    };
-    let available = if native::is_elevated() {
-        let budget =
-            broker::resident_budget_bytes(crate::search::mft_resident_budget_mib()).unwrap_or(0);
-        native::candidates(root, options, literal, ignore_case, budget, stop, visit);
-        true
-    } else {
-        // The broker has already checked any supplied identities under this
-        // process's token before transmitting the path.
-        broker::candidates(root, options, literal, ignore_case, stop, |relative| {
-            visit(relative, None)
-        })
-    };
-    #[cfg(feature = "search-perf")]
-    if super::search_performance_trace() {
-        let scope = match mft_scope_identity(root) {
-            Some(after) if after == scope_identity => "same",
-            Some(_) => "changed",
-            None => "unavailable",
-        };
-        eprintln!("altove_perf search_mft_scope {scope}");
-    }
-    #[cfg(not(feature = "search-perf"))]
-    let _ = scope_identity;
-    available
-}
 
 #[cfg(windows)]
 mod native {
     use std::{
-        cell::Cell,
         ffi::OsString,
         os::windows::{
             ffi::{OsStrExt, OsStringExt},
@@ -459,7 +165,6 @@ mod native {
         },
         path::{Component, Prefix},
         sync::LazyLock,
-        time::{Duration, Instant},
     };
 
     use windows::{
@@ -469,42 +174,32 @@ mod native {
             Storage::FileSystem::{
                 CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
                 FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-                FILE_ID_DESCRIPTOR, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-                FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdType,
+                FILE_ID_DESCRIPTOR, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdType, GetDriveTypeW,
                 GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationW,
                 OPEN_EXISTING, OpenFileById, VOLUME_NAME_NONE,
             },
-            System::{
-                IO::DeviceIoControl,
-                Ioctl::{FSCTL_ENUM_USN_DATA, MFT_ENUM_DATA_V0},
-                Threading::{GetCurrentProcess, OpenProcessToken},
-            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
         },
         core::PCWSTR,
     };
 
+    #[cfg(any(test, feature = "search-perf"))]
+    use super::matcher::Needle;
+    use super::{Path, PathBuf, layout};
     #[cfg(feature = "search-perf")]
-    use super::verification::VerifiedName as AuditName;
     use super::{
-        ListingOptions, Path, PathBuf, layout,
-        matcher::Needle,
         resident::{Builder, Resident},
-        warm::WarmCache,
+        verification::VerifiedName as AuditName,
     };
     use crate::browser::REPARSE_POINT;
+    #[cfg(feature = "search-perf")]
+    use std::time::Instant;
 
-    const BATCH_BYTES: usize = 1024 * 1024;
     const MAX_PATH_UNITS: usize = 32_768;
-    const MAX_PARENT_LOOKUPS: usize = 256;
-    const WARM_PARENT_LOOKUPS: usize = 8;
-    const WARM_PREVIEW_TIME: Duration = Duration::from_millis(30);
-    const USN_V2_HEADER: usize = 60;
     const SEPARATOR: u16 = b'\\' as u16;
-    static RESIDENT: WarmCache = WarmCache::new();
-
-    pub(super) fn clear_resident() {
-        RESIDENT.clear();
-    }
+    #[cfg(test)]
+    const USN_V2_HEADER: usize = 60;
 
     pub(in crate::search) fn is_elevated() -> bool {
         static ELEVATED: LazyLock<bool> = LazyLock::new(|| token_elevation().unwrap_or(false));
@@ -608,7 +303,7 @@ mod native {
         if mft_scope_binding(root).as_ref() != Some(scope_binding) {
             return Err("MFT audit scope or its volume differs between access tokens".into());
         }
-        let volume = open_ntfs_volume_at(root, drive, Some(&scope_binding.volume_device))
+        let volume = open_ntfs_volume_at(drive, Some(&scope_binding.volume_device))
             .ok_or("could not open the bound fixed NTFS volume")?;
         let volume_handle = HANDLE(volume.handle.as_raw_handle());
         let mut parent_buffer = vec![0_u16; 512];
@@ -698,7 +393,7 @@ mod native {
             let Some(audit) = ranges::compare(
                 &volume.handle,
                 || {
-                    open_ntfs_volume_at(root, drive, Some(&scope_binding.volume_device))
+                    open_ntfs_volume_at(drive, Some(&scope_binding.volume_device))
                         .map(|volume| volume.handle)
                 },
                 pool,
@@ -804,7 +499,7 @@ mod native {
             return None;
         }
         let (drive, relative) = split_scope(root)?;
-        let volume = open_ntfs_volume_at(root, drive, Some(&scope.volume_device))?;
+        let volume = open_ntfs_volume_at(drive, Some(&scope.volume_device))?;
         let mut builder = Builder::new(limit);
         let outcome = layout::scan(&volume.handle, stop, |record| builder.push(record)).ok()?;
         if outcome != layout::ScanOutcome::Complete || stop() {
@@ -860,7 +555,7 @@ mod native {
                     return None;
                 }
                 let volume = volume
-                    .get_or_init(|| open_ntfs_volume_at(root, drive, Some(&scope.volume_device)))
+                    .get_or_init(|| open_ntfs_volume_at(drive, Some(&scope.volume_device)))
                     .as_ref()?;
                 if parent_buffer.is_empty() {
                     parent_buffer.resize(512, 0);
@@ -892,6 +587,7 @@ mod native {
         (!stop() && mft_scope_binding(root).as_ref() == Some(scope)).then_some(inventory)
     }
 
+    #[cfg(feature = "search-perf")]
     fn volume_root_ref(drive: u8) -> Option<u64> {
         let path = PathBuf::from(format!("{}:\\", char::from(drive.to_ascii_uppercase())));
         crate::search::local_directory::mft_scope_identity(&path).map(|(_, file)| file)
@@ -919,9 +615,7 @@ mod native {
                 }
                 let relative = resident.directory_path(parent).or_else(|| {
                     let volume = volume
-                        .get_or_init(|| {
-                            open_ntfs_volume_at(root, drive, Some(&scope.volume_device))
-                        })
+                        .get_or_init(|| open_ntfs_volume_at(drive, Some(&scope.volume_device)))
                         .as_ref()?;
                     relative_parent(
                         HANDLE(volume.handle.as_raw_handle()),
@@ -933,247 +627,6 @@ mod native {
                 Some((parent, relative))
             })
             .collect()
-    }
-
-    pub(in crate::search) fn candidates(
-        root: &Path,
-        options: ListingOptions,
-        literal: &str,
-        ignore_case: bool,
-        resident_budget: usize,
-        stop: impl Fn() -> bool,
-        mut visit: impl FnMut(PathBuf, Option<(u64, u64)>) -> bool,
-    ) {
-        if literal.is_empty() || stop() || !is_elevated() {
-            return;
-        }
-        let Some((drive, relative_scope)) = split_scope(root) else {
-            return;
-        };
-        let Some(volume) = open_ntfs_volume(root, drive) else {
-            return;
-        };
-        let volume_handle = HANDLE(volume.handle.as_raw_handle());
-        let (resident, ticket) = RESIDENT.get(volume.key, resident_budget);
-        let needle = Needle::new(literal, ignore_case);
-        let mut parent_name = vec![0_u16; 512];
-        let mut name = Vec::new();
-        let lookups = Cell::new(0);
-        let declined = Cell::new(false);
-        #[cfg(feature = "search-perf")]
-        let unresolved = Cell::new(0_u64);
-        let mut resolve =
-            |parent_ref, bytes: &[u8], file_ref: Option<u64>, cached_parent: Option<PathBuf>| {
-                let units = || wide_units(bytes);
-                if parent_ref == 0 || file_ref == Some(0) || !ordinary_name(units()) {
-                    #[cfg(feature = "search-perf")]
-                    unresolved.set(unresolved.get() + 1);
-                    return true;
-                }
-                if lookups.get() >= MAX_PARENT_LOOKUPS || stop() {
-                    return false;
-                }
-                lookups.set(lookups.get() + 1);
-                let Some(parent) = cached_parent.or_else(|| {
-                    relative_parent(
-                        volume_handle,
-                        parent_ref,
-                        &mut parent_name,
-                        FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
-                    )
-                }) else {
-                    #[cfg(feature = "search-perf")]
-                    unresolved.set(unresolved.get() + 1);
-                    return true;
-                };
-                let Ok(parent) = parent.strip_prefix(&relative_scope) else {
-                    return true;
-                };
-                name.clear();
-                name.extend(units());
-                let relative = parent.join(OsString::from_wide(&name));
-                if stop() {
-                    return false;
-                }
-                let more = visit(relative, file_ref.map(|file| (parent_ref, file)));
-                declined.set(!more);
-                more
-            };
-
-        if let Some(resident) = resident {
-            let started = Instant::now();
-            let stop_resident = || {
-                stop()
-                    || lookups.get() >= WARM_PARENT_LOOKUPS
-                    || started.elapsed() >= WARM_PREVIEW_TIME
-            };
-            resident.visit(
-                &needle,
-                &stop_resident,
-                &mut |file, parent, attributes, name| {
-                    !options.is_visible_attributes(attributes)
-                        || resolve(parent, name, Some(file), resident.directory_path(parent))
-                },
-            );
-            #[cfg(feature = "search-perf")]
-            if crate::search::search_performance_trace() {
-                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-                eprintln!(
-                    "altove_perf search_mft_resident_query {:.3} {}",
-                    elapsed,
-                    lookups.get()
-                );
-            }
-            // The names could have changed during or after the cached walk.
-            // Only a live-confirmed hit can end the provisional search early.
-            if declined.get() || stop() {
-                return;
-            }
-            lookups.set(0);
-        }
-
-        #[cfg(feature = "search-perf")]
-        let started = crate::search::search_performance_trace().then(std::time::Instant::now);
-        #[cfg(feature = "search-perf")]
-        let before = started.and_then(|_| crate::search::journal::position(root));
-        #[cfg(feature = "search-perf")]
-        let mut visited = 0_u64;
-        let layout = layout::scan(&volume.handle, &stop, |name| {
-            #[cfg(feature = "search-perf")]
-            if started.is_some() {
-                visited += 1;
-            }
-            !options.is_visible_attributes(name.attributes)
-                || !needle.matches(name.name_bytes())
-                || resolve(
-                    name.parent_ref,
-                    name.name_bytes(),
-                    Some(name.file_ref),
-                    None,
-                )
-        });
-        #[cfg(feature = "search-perf")]
-        if let Some(started) = started {
-            use crate::search::journal::{self, NameStability};
-
-            let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-            let after = journal::position(root);
-            let positions = match (before, after) {
-                (Some(before), Some(after)) if before == after => "journal_same",
-                (Some(_), Some(_)) => "journal_changed",
-                _ => "journal_unavailable",
-            };
-            let status = match &layout {
-                Ok(layout::ScanOutcome::Complete) => "eof",
-                Ok(layout::ScanOutcome::Stopped) => "stopped",
-                Err(_) => "error",
-            };
-            eprintln!("altove_perf search_mft_layout {status} {elapsed:.3} {visited} {positions}");
-            if matches!(&layout, Ok(layout::ScanOutcome::Complete)) {
-                let checking = std::time::Instant::now();
-                let stability = before
-                    .zip(after)
-                    .map_or(NameStability::Unavailable, |(before, after)| {
-                        journal::name_stability(root, before, after, &stop)
-                    });
-                let stability = match stability {
-                    NameStability::Stable => "stable",
-                    NameStability::Changed => "changed",
-                    NameStability::Unavailable => "unavailable",
-                };
-                eprintln!(
-                    "altove_perf search_mft_name_stability {stability} {:.3} {}",
-                    checking.elapsed().as_secs_f64() * 1_000.0,
-                    unresolved.get(),
-                );
-            }
-        }
-        if layout.is_err() && !stop() {
-            usn_candidates(volume_handle, &stop, |parent, bytes| {
-                !needle.matches(bytes) || resolve(parent, bytes, None, None)
-            });
-        }
-        if let Some(ticket) = ticket {
-            let root = root.to_owned();
-            RESIDENT.prepare(ticket, move |cancelled| {
-                build_resident(&root, drive, volume.key, resident_budget, cancelled)
-            });
-        }
-    }
-
-    fn build_resident(
-        root: &Path,
-        drive: u8,
-        key: u64,
-        limit: usize,
-        stop: &dyn Fn() -> bool,
-    ) -> Option<Resident> {
-        if stop() {
-            return None;
-        }
-        #[cfg(feature = "search-perf")]
-        let started = crate::search::search_performance_trace().then(Instant::now);
-        let volume = open_ntfs_volume(root, drive).filter(|volume| volume.key == key)?;
-        let mut builder = Builder::new(limit);
-        let outcome =
-            layout::scan_background(&volume.handle, stop, |record| builder.push(record)).ok()?;
-        if outcome != layout::ScanOutcome::Complete || stop() {
-            return None;
-        }
-        let mut resident = builder.finish();
-        if let Some(volume_root) = volume_root_ref(drive) {
-            resident.index_directories(volume_root, limit, stop);
-        }
-        if stop() {
-            return None;
-        }
-        #[cfg(feature = "search-perf")]
-        if let Some(started) = started {
-            let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-            eprintln!(
-                "altove_perf search_mft_resident_built {:.3} {} {}",
-                elapsed,
-                resident.len(),
-                resident.memory(),
-            );
-        }
-        (!resident.is_empty()).then_some(resident)
-    }
-
-    fn usn_candidates(
-        volume: HANDLE,
-        stop: impl Fn() -> bool,
-        mut resolve: impl FnMut(u64, &[u8]) -> bool,
-    ) {
-        let mut output = vec![0_u64; BATCH_BYTES / size_of::<u64>()];
-        let mut cursor = 0;
-        while !stop() {
-            let Some(batch) = read_batch(volume, cursor, &mut output) else {
-                return;
-            };
-            let Some((next, mut records)) = batch.split_first_chunk::<8>() else {
-                return;
-            };
-            let next = u64::from_le_bytes(*next);
-            if records.is_empty() || next <= cursor {
-                return;
-            }
-            cursor = next;
-            let mut processed = 0_usize;
-            while !records.is_empty() {
-                if processed.is_multiple_of(64) && stop() {
-                    return;
-                }
-                let Some((record, remaining)) = Record::parse(records) else {
-                    return;
-                };
-                records = remaining;
-                processed += 1;
-                if !resolve(record.parent, record.name) {
-                    return;
-                }
-            }
-        }
     }
 
     fn split_scope(root: &Path) -> Option<(u8, PathBuf)> {
@@ -1202,7 +655,6 @@ mod native {
 
     struct Volume {
         handle: OwnedHandle,
-        key: u64,
     }
 
     pub(super) struct IndexedVolume {
@@ -1220,7 +672,7 @@ mod native {
                 return None;
             }
             Some(Self {
-                volume: open_ntfs_volume_at(root, drive, Some(&scope.volume_device))?,
+                volume: open_ntfs_volume_at(drive, Some(&scope.volume_device))?,
                 scope_path,
             })
         }
@@ -1271,16 +723,16 @@ mod native {
         }
     }
 
-    fn open_ntfs_volume(root: &Path, drive: u8) -> Option<Volume> {
-        open_ntfs_volume_at(root, drive, None)
+    pub(super) fn supports_scope(root: &Path) -> bool {
+        split_scope(root).is_some_and(|(drive, _)| volume_serial(drive).is_some())
     }
 
-    fn open_ntfs_volume_at(root: &Path, drive: u8, device: Option<&[u16]>) -> Option<Volume> {
-        if !super::super::catalogue::fixed_drive(root) {
-            return None;
-        }
+    fn volume_serial(drive: u8) -> Option<u32> {
         let drive = u16::from(drive);
         let base = [drive, b':' as u16, SEPARATOR, 0];
+        if unsafe { GetDriveTypeW(PCWSTR(base.as_ptr())) } != 3 {
+            return None;
+        }
         let mut file_system = [0_u16; 16];
         let mut serial = 0_u32;
         // Both buffers remain valid throughout this synchronous query.
@@ -1295,9 +747,13 @@ mod native {
             )
         }
         .ok()?;
-        if file_system[..5] != [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0] {
-            return None;
-        }
+        (file_system[..5] == [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0])
+            .then_some(serial)
+    }
+
+    fn open_ntfs_volume_at(drive: u8, device: Option<&[u16]>) -> Option<Volume> {
+        volume_serial(drive)?;
+        let drive = u16::from(drive);
         let path = [
             SEPARATOR,
             SEPARATOR,
@@ -1324,39 +780,7 @@ mod native {
         .ok()?;
         Some(Volume {
             handle: unsafe { OwnedHandle::from_raw_handle(volume.0) },
-            key: (u64::from(drive) << 32) | u64::from(serial),
         })
-    }
-
-    fn read_batch(volume: HANDLE, cursor: u64, output: &mut [u64]) -> Option<&[u8]> {
-        let input = MFT_ENUM_DATA_V0 {
-            StartFileReferenceNumber: cursor,
-            LowUsn: 0,
-            HighUsn: i64::MAX,
-        };
-        let capacity = size_of_val(output);
-        let mut written = 0;
-        // This synchronous call cannot outlive either buffer.
-        unsafe {
-            DeviceIoControl(
-                volume,
-                FSCTL_ENUM_USN_DATA,
-                Some((&raw const input).cast()),
-                size_of::<MFT_ENUM_DATA_V0>() as u32,
-                Some(output.as_mut_ptr().cast()),
-                capacity as u32,
-                Some(&mut written),
-                None,
-            )
-        }
-        .ok()?;
-        let written = written as usize;
-        if written > capacity {
-            return None;
-        }
-        // Every byte belongs to the initialized, aligned output buffer. The
-        // parser borrows only the prefix the kernel reported as written.
-        Some(unsafe { std::slice::from_raw_parts(output.as_ptr().cast(), written) })
     }
 
     fn relative_parent(
@@ -1447,11 +871,13 @@ mod native {
             .all(|unit| !matches!(unit, 0 | 47 | 58 | 92))
     }
 
+    #[cfg(test)]
     struct Record<'a> {
         parent: u64,
         name: &'a [u8],
     }
 
+    #[cfg(test)]
     impl<'a> Record<'a> {
         fn parse(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
             let length = u32::from_le_bytes(field(bytes, 0)?) as usize;
@@ -1479,6 +905,7 @@ mod native {
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
     }
 
+    #[cfg(test)]
     fn field<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
         bytes.get(offset..offset.checked_add(N)?)?.try_into().ok()
     }

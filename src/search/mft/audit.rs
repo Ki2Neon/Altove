@@ -18,14 +18,14 @@ use std::fs;
 use serde_json::{Value, json};
 
 use crate::search::{
-    ListingOptions, MatchPlan, Options, RowOrder, catalogue, journal, local_directory, walk_tree,
+    ListingOptions, MatchPlan, Options, RowOrder, catalogue, journal, local_directory, scan_tree,
 };
 
 use super::{
     AuditInventory, AuditMode, audit_names, broker,
     fence::Fence,
-    is_elevated,
     matcher::Needle,
+    native::is_elevated,
     verification::{RankedVerification, ordinary_relative, verify_ranked_name},
 };
 
@@ -191,22 +191,16 @@ fn audit(root: &Path, term: &str, mode: AuditMode) -> (i32, Value) {
     // An impersonation token applies to this thread. The parallel ordinary
     // traversal would open read-ahead directories on elevated pool threads.
     let ordinary_coverage = broker::with_audit_token(&token, || {
-        walk_tree(
-            root,
-            options,
-            &AtomicBool::new(false),
-            None,
-            |order, entry| {
-                ordinary.visited += 1;
-                if normal_match
-                    .rank_in_order(RowOrder::base(order), &entry.name.to_string_lossy())
-                    .is_some()
-                    && !ordinary.record(root, &entry.path, started)
-                {
-                    ordinary_unresolved += 1;
-                }
-            },
-        )
+        scan_tree(root, options, &AtomicBool::new(false), |order, entry| {
+            ordinary.visited += 1;
+            if normal_match
+                .rank_in_order(RowOrder::base(order), &entry.name.to_string_lossy())
+                .is_some()
+                && !ordinary.record(root, &entry.path, started)
+            {
+                ordinary_unresolved += 1;
+            }
+        })
     });
     let ordinary_all_ms = elapsed_ms(started);
     let Ok(Some(ordinary_coverage)) = ordinary_coverage else {
@@ -379,7 +373,7 @@ mod tests {
         let options = ListingOptions::default();
         let cancelled = AtomicBool::new(false);
         let mut expected = Vec::new();
-        walk_tree(root, options, &cancelled, None, |_, entry| {
+        scan_tree(root, options, &cancelled, |_, entry| {
             if entry.name == "needle" || entry.name == "needle.txt" {
                 expected.push(entry);
             }

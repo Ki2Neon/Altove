@@ -1,7 +1,7 @@
 //! Compressed, volume-relative NTFS record lists. A posting contains only the
 //! low 48 bits of a file reference; callers resolve names and identity afresh.
 
-use std::{io, sync::Arc};
+use std::{cmp::Reverse, collections::BinaryHeap, io, sync::Arc};
 
 use rayon::prelude::*;
 
@@ -66,6 +66,10 @@ impl Hashes {
     pub(super) fn contains(self, bucket: u8) -> bool {
         let bucket = usize::from(bucket);
         self.0[bucket / 64] & (1 << (bucket % 64)) != 0
+    }
+
+    pub(super) fn intersection(self, other: Self) -> Self {
+        Self(std::array::from_fn(|index| self.0[index] & other.0[index]))
     }
 
     pub(super) fn iter(self) -> impl Iterator<Item = u8> {
@@ -573,6 +577,92 @@ pub(super) trait PostingRead {
     fn decode(&self, bucket: u8, block: usize, values: &mut Vec<u64>) -> io::Result<()>;
 }
 
+/// A pattern without mandatory characters still gets all candidates from the
+/// posting lists. Keep one block per bucket and emit unique ascending slots.
+pub(super) fn visit_all(
+    source: &(impl PostingRead + ?Sized),
+    stop: &dyn Fn() -> bool,
+    mut visit: impl FnMut(&[u64]) -> io::Result<bool>,
+) -> io::Result<bool> {
+    let mut cursors: [Cursor; BUCKETS] = std::array::from_fn(|index| Cursor::new(index as u8));
+    let mut next = BinaryHeap::with_capacity(BUCKETS);
+    for (bucket, cursor) in cursors.iter_mut().enumerate() {
+        if stop() {
+            return Ok(false);
+        }
+        if let Some(id) = cursor.next_value(source)? {
+            next.push(Reverse((id, bucket)));
+        }
+    }
+    let mut batch = Vec::with_capacity(MAX_BLOCK_ROWS);
+    let mut previous = None;
+    while let Some(Reverse((id, bucket))) = next.pop() {
+        if previous != Some(id) {
+            if stop() {
+                return Ok(false);
+            }
+            previous = Some(id);
+            batch.push(id);
+            if batch.len() == MAX_BLOCK_ROWS {
+                if !visit(&batch)? {
+                    return Ok(false);
+                }
+                batch.clear();
+            }
+        }
+        if let Some(following) = cursors[bucket].next_value(source)? {
+            next.push(Reverse((following, bucket)));
+        }
+    }
+    Ok(!stop() && (batch.is_empty() || visit(&batch)?))
+}
+
+/// Intersect the index with sorted direct-child record numbers. The selected
+/// bucket for a child proves membership in the union when no query character
+/// is mandatory. It was derived from one of that child's visible names.
+pub(super) fn visit_allowed(
+    source: &(impl PostingRead + ?Sized),
+    hashes: Hashes,
+    allowed: &[(u64, u8)],
+    stop: &dyn Fn() -> bool,
+    mut visit: impl FnMut(&[u64]) -> io::Result<bool>,
+) -> io::Result<bool> {
+    let mut required = hashes.iter().collect::<Vec<_>>();
+    required.sort_unstable_by_key(|&bucket| source.count(bucket));
+    if required.iter().any(|&bucket| source.count(bucket) == 0) {
+        return Ok(!stop());
+    }
+    let mut cursors: [Cursor; BUCKETS] = std::array::from_fn(|index| Cursor::new(index as u8));
+    let mut batch = Vec::with_capacity(MAX_BLOCK_ROWS);
+    for &(id, natural_bucket) in allowed {
+        if stop() {
+            return Ok(false);
+        }
+        let buckets = if required.is_empty() {
+            std::slice::from_ref(&natural_bucket)
+        } else {
+            &required
+        };
+        let found = buckets.iter().try_fold(true, |found, &bucket| {
+            if found {
+                cursors[usize::from(bucket)].matches(source, id)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if found {
+            batch.push(id);
+            if batch.len() == MAX_BLOCK_ROWS {
+                if !visit(&batch)? {
+                    return Ok(false);
+                }
+                batch.clear();
+            }
+        }
+    }
+    Ok(!stop() && (batch.is_empty() || visit(&batch)?))
+}
+
 /// The minimum-size list supplies each batch. Other lists retain at most one
 /// decoded block each, even for broad or very low-selectivity queries.
 pub(super) fn visit_candidates<R: PostingRead + ?Sized>(
@@ -660,6 +750,24 @@ impl Cursor {
             values: Vec::new(),
             value_index: 0,
         }
+    }
+
+    fn next_value(&mut self, source: &(impl PostingRead + ?Sized)) -> io::Result<Option<u64>> {
+        if self.value_index == self.values.len() {
+            if self.next_block == source.blocks(self.bucket).len() {
+                return Ok(None);
+            }
+            source.decode(self.bucket, self.next_block, &mut self.values)?;
+            self.next_block += 1;
+            self.value_index = 0;
+        }
+        let value = self
+            .values
+            .get(self.value_index)
+            .copied()
+            .ok_or_else(invalid)?;
+        self.value_index += 1;
+        Ok(Some(value))
     }
 
     fn intersect(

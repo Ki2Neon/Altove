@@ -45,17 +45,18 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `MarqueeSelection` は空白からの逆方向の矩形選択、下端での自動スクロール、Esc で選択が元に戻ることを検証する。
 - `DescendantAddress` は配下の候補、監視による再読込後の候補の復元、ファイル候補から親フォルダーへの移動を検証する。
 - `NestedSearch` は検索欄横の階層アイコンの位置、ボタン背景で分かるオン・オフ、検索範囲の切替を検証する。
-- `SearchHistory` は検索結果から開いたフォルダーを1段ずつ戻り、検索語、選択、スクロールが復元されることを検証する。
+- `SearchHistory` はフォルダーを戻ったときの検索語の復元を検証する。MFT を利用できる環境では検索結果の選択とスクロール位置も確認する。
 - `SearchOptions` は名前と拡張子の部分一致、半角・全角空白で区切った全語の照合、大小文字、単語全体、正規表現を検証する。
-- `SearchTargets` は名前、パス、ファイル内の切替、親フォルダー名とファイル名を組み合わせた検索、文書の一致、ネスト検索中の孫階層の変更反映を検証する。
-- `CDriveSearchRender` は非表示デスクトップで `C:\` を検索し、入力開始から上位結果すべてを含む描画を確認するまでを測る。保存索引から先行表示した場合の時間も別に記録する。再起動比較の実行例は [検索性能の測定](../tests/perf/README.md) を参照。
+- `SearchTargets` は名前とパスの切替と権限不足時の表示を検証する。昇格済みの固定 NTFS では、親フォルダー名とファイル名を組み合わせた検索、文書名の照合、ネスト検索中の孫階層の変更反映も確認する。
+- `SearchBackend` は標準権限で MFT 利用許可前と模擬拒否後の状態、検索結果が確定しないこと、自動の昇格要求が発生しないことを検証する。
+- `CDriveSearchRender` は非表示デスクトップで `C:\` を検索し、入力開始から上位結果すべてを含む描画を確認するまでを測る。再起動比較の実行例は [検索性能の測定](../tests/perf/README.md) を参照。
 - `DetailsColumns` は見出し右クリックでの列の切替、境界ドラッグによる手動幅、ダブルクリックによる自動幅への復帰と保存を検証する。
 - `DetailsGrid` は詳細一覧の横線・縦線の 0%・50%・100% 表示、表示列との整列、行の選択を検証する。
 - `ExplorerMigration` は模擬 Explorer の設定と固定フォルダーを使用し、確認画面、適用、起動時の案内抑止を検証する。
 - `PaneToolbar` はウィンドウ幅を狭めたときに余白、文字サイズの順で縮むことを確認する。左端のナビゲーション切替と区切り線、右端での詳細・プレビューの独立した切替と設定も検証する。
 - `ToolbarDropdown` は各ツールバーボタンの異なる位置をクリックし、プルダウンの位置がボタンの下端で揃うことを検証する。
 - `AddressClickMode` はパス欄の末尾への日本語入力と、Ctrl+L からのパス全体の置換を検証する。
-- `LoadingProgress` はフォルダー、検索、画像プレビュー、サムネイルを対象に、進捗バーの描画と完了後の消去を検証する。検索は4件中2件、サムネイルは可視範囲の2件中1件、プレビューは1件中0件の塗り幅を確認する。
+- `LoadingProgress` はフォルダー、検索、画像プレビュー、サムネイルを対象に、進捗バーの描画と完了後の消去を検証する。MFT 検索は待機中の表示を確認する。サムネイルは可視範囲の2件中1件、プレビューは1件中0件の塗り幅を確認する。
 - `AppIcon` は EXE の既定アイコン、設定の塗り色・輪郭色、複数ウィンドウへの反映と再起動後の保持を検証する。Windows がピン留め時に参照するウィンドウプロパティと、同じパスで更新されるアイコンファイルも確認する。
 - `IconLabels` はアイコン表示4サイズで、日本語や長い名称がアイコンと同時に表示されることを検証する。
 - `BlankClick` は空白へのクリックで選択と入力フォーカスを解除し、検索語と結果を維持することを検証する。
@@ -64,6 +65,8 @@ Windows 11 のユーザーセッションと PowerShell 7.2 以上で実行す�
 - `ActionHighlight` は閉じる・削除系のボタンの赤い強調と、無効な操作や最小化ボタンの描画を検証する。
 
 ケースはウィンドウをキャプチャし、領域の色や描画内容を検証する。`NativeMenu`、`ExplorerMigration`、`LoadingProgress` の自動ビルドには Cargo の `ui-test-visuals` 機能を追加する。`NativeMenu` は指定された非入力デスクトップ上で最前面チェックを省き、Windows のメニューを描画する。通常の Release の最前面制御は、このケースでは未検証。`ExplorerMigration` は同機能で Explorer 設定の模擬入力を受け取る。`LoadingProgress` はケースで指定したパスまたは検索語の処理を一時停止し、描画を取得する。これらのケースで `-Binary` を使う場合も、同機能でビルドした exe を渡す。 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) · [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
+
+`NestedSearch`、`SearchHistory`、`SearchOptions`、`SearchTargets`、`CDriveSearchRender` で実際の検索結果を確認する場合は、MFT の権限と索引を利用できる固定 NTFS のテスト環境を使う。一般ユーザーから権限を取得できない場合の検証には `SearchBackend` を使う。
 
 ## 証跡と隔離
 

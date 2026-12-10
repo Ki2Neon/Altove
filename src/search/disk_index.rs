@@ -1527,7 +1527,7 @@ pub(super) fn candidates(
     stop: impl Fn() -> bool + Sync,
     visit: impl FnMut(PathBuf) -> bool,
 ) -> Result<bool> {
-    if target == Target::Content || !enabled() || stop() {
+    if !enabled() || stop() {
         return Ok(false);
     }
     let epoch = EPOCH.load(Ordering::Acquire);

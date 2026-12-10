@@ -976,38 +976,12 @@ fn exact_fingerprint(text: &str) -> ExactFingerprint {
     ExactFingerprint(EXACT_FINGERPRINTS.hash_one(text))
 }
 
-fn fold_into(text: &str, folded: &mut String) {
-    folded.clear();
-    if text.is_ascii() {
-        folded.push_str(text);
-        folded.make_ascii_lowercase();
-    } else {
-        folded.extend(text.chars().flat_map(char::to_lowercase));
-    }
-}
-
-pub(super) fn folded(text: &str) -> String {
-    let mut folded = String::with_capacity(text.len());
-    fold_into(text, &mut folded);
-    folded
-}
-
-fn is_folded_ascii(text: &str) -> bool {
-    text.bytes()
-        .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
-}
+pub(super) use super::name_text::folded;
+use super::name_text::{fold_into, is_folded_ascii};
 
 pub(super) fn extension<'a>(entry: impl Into<RowRef<'a>>) -> Option<Cow<'a, str>> {
     let entry = entry.into();
-    if entry.kind() != EntryKind::File {
-        return None;
-    }
-    let extension = Path::new(entry.name()).extension()?.to_string_lossy();
-    Some(if is_folded_ascii(&extension) {
-        extension
-    } else {
-        Cow::Owned(folded(&extension))
-    })
+    super::name_text::extension(entry.kind(), entry.name())
 }
 
 fn grams(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {

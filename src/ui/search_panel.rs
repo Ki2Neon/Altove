@@ -22,7 +22,6 @@ use super::{
 pub(super) struct SearchPanel {
     pub(super) open: bool,
     pub(super) disk_index: CacheClear,
-    pub(super) content_index: CacheClear,
     extension: Entity<Input>,
     invalid_extension: bool,
 }
@@ -31,21 +30,6 @@ pub(super) struct SearchPanel {
 pub(super) struct CacheClear {
     pub(super) running: bool,
     pub(super) message: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum StoredSearchIndex {
-    NameAndPath,
-    Contents,
-}
-
-impl StoredSearchIndex {
-    fn clear_status(self, panel: &mut SearchPanel) -> &mut CacheClear {
-        match self {
-            Self::NameAndPath => &mut panel.disk_index,
-            Self::Contents => &mut panel.content_index,
-        }
-    }
 }
 
 impl SearchPanel {
@@ -63,18 +47,13 @@ impl SearchPanel {
         Self {
             open: false,
             disk_index: CacheClear::default(),
-            content_index: CacheClear::default(),
             extension,
             invalid_extension: false,
         }
     }
 }
 
-const TARGETS: [(Target, &str); 3] = [
-    (Target::Name, "名前"),
-    (Target::Path, "パス"),
-    (Target::Content, "ファイル内"),
-];
+const TARGETS: [(Target, &str); 2] = [(Target::Name, "名前"), (Target::Path, "パス")];
 
 fn extension_filter(value: &str) -> Result<Option<String>, ()> {
     let value = value.trim();
@@ -104,7 +83,6 @@ impl Explorer {
         let name = match target {
             Target::Name => "名前",
             Target::Path => "パス",
-            Target::Content => "本文",
         };
         div()
             .relative()
@@ -227,12 +205,6 @@ impl Explorer {
                                         let selected = &mut this.current_mut().search_spec;
                                         if selected.target != target {
                                             selected.target = target;
-                                            if target == Target::Content
-                                                && selected.filter.kind
-                                                    == Some(EntryKind::Directory)
-                                            {
-                                                selected.filter.kind = None;
-                                            }
                                             this.restart_search(cx);
                                         }
                                         window.focus(&this.query.read(cx).focus);
@@ -281,28 +253,19 @@ impl Explorer {
                     .into_iter()
                     .enumerate()
                     .map(|(index, (kind, label))| {
-                        let enabled =
-                            spec.target != Target::Content || kind != Some(EntryKind::Directory);
                         button_frame(
                             ("search-kind", index),
-                            if enabled {
-                                ButtonState::toggle(spec.filter.kind == kind)
-                            } else {
-                                ButtonState::Disabled
-                            },
+                            ButtonState::toggle(spec.filter.kind == kind),
                             false,
                         )
-                        .when(enabled, |button| {
-                            button
-                                .tab_index(0)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let field = &mut this.current_mut().search_spec.filter.kind;
-                                    if *field != kind {
-                                        *field = kind;
-                                        this.restart_search(cx);
-                                    }
-                                }))
-                        })
+                        .tab_index(0)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let field = &mut this.current_mut().search_spec.filter.kind;
+                            if *field != kind {
+                                *field = kind;
+                                this.restart_search(cx);
+                            }
+                        }))
                         .child(label)
                     }),
                 ),
@@ -335,18 +298,6 @@ impl Explorer {
                         })
                     })),
             )
-            .when(spec.target == Target::Content, |panel| {
-                panel.child(
-                    button_frame("search-cp932", ButtonState::toggle(spec.cp932), false)
-                        .tab_index(0)
-                        .child("BOM なしを CP932 で読む")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let spec = &mut this.current_mut().search_spec;
-                            spec.cp932 = !spec.cp932;
-                            this.restart_search(cx);
-                        })),
-                )
-            })
             .when(!spec.filter.is_empty(), |panel| {
                 panel.child(
                     button_frame("clear-search-filters", ButtonState::Off, true)
@@ -399,31 +350,24 @@ impl Explorer {
         search::set_disk_index_gib(gib);
     }
 
-    pub(super) fn clear_stored_search_index(
-        &mut self,
-        index: StoredSearchIndex,
-        cx: &mut Context<Self>,
-    ) {
-        let status = index.clear_status(&mut self.search_panel);
+    pub(super) fn clear_stored_search_index(&mut self, cx: &mut Context<Self>) {
+        let status = &mut self.search_panel.disk_index;
         if status.running {
             return;
         }
         status.running = true;
         status.message = None;
-        let clear = cx.background_executor().spawn(async move {
-            match index {
-                StoredSearchIndex::NameAndPath => ("名前・パス索引", search::clear_disk_index()),
-                StoredSearchIndex::Contents => ("本文索引", search::clear_content_cache()),
-            }
-        });
+        let clear = cx
+            .background_executor()
+            .spawn(async { search::clear_disk_index() });
         cx.spawn(async move |view, cx| {
-            let (label, result) = clear.await;
+            let result = clear.await;
             let _ = view.update(cx, |this, cx| {
-                let status = index.clear_status(&mut this.search_panel);
+                let status = &mut this.search_panel.disk_index;
                 status.running = false;
                 status.message = Some(match result {
-                    Ok(()) => format!("{label}を消去しました"),
-                    Err(error) => format!("{label}を消去できません · {error}"),
+                    Ok(()) => "名前・パス索引を消去しました".into(),
+                    Err(error) => format!("名前・パス索引を消去できません · {error}"),
                 });
                 cx.notify();
             });

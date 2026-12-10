@@ -30,6 +30,7 @@ pub(super) struct NameChange {
     pub(super) name: Vec<u16>,
 }
 
+#[cfg(test)]
 pub(super) struct Change {
     pub(super) file: u64,
     pub(super) parent: u64,
@@ -45,17 +46,21 @@ pub(super) enum NameStability {
     Unavailable,
 }
 
-#[cfg(all(windows, feature = "search-perf"))]
-pub(super) use windows_journal::{history_covers, leaf_parent_changes, name_stability};
+#[cfg(all(windows, feature = "search-perf", test))]
+pub(super) use windows_journal::history_covers;
+#[cfg(all(windows, test))]
+pub(super) use windows_journal::read;
 #[cfg(windows)]
-pub(super) use windows_journal::{index_name_changes, position, read};
+pub(super) use windows_journal::{index_name_changes, position};
+#[cfg(all(windows, feature = "search-perf"))]
+pub(super) use windows_journal::{leaf_parent_changes, name_stability};
 
 #[cfg(not(windows))]
 pub(super) fn position(_: &Path) -> Option<Position> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 pub(super) fn read(_: &Path, _: Position, _: impl Fn() -> bool) -> Option<Vec<Change>> {
     None
 }
@@ -86,22 +91,30 @@ mod windows_journal {
                 IO::DeviceIoControl,
                 Ioctl::{
                     FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
-                    FSCTL_READ_USN_JOURNAL, USN_REASON_CLOSE, USN_REASON_FILE_CREATE,
-                    USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE,
-                    USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
-                    USN_REASON_REPARSE_POINT_CHANGE, USN_REASON_SECURITY_CHANGE,
+                    FSCTL_READ_USN_JOURNAL, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+                    USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME,
+                    USN_REASON_RENAME_OLD_NAME,
                 },
             },
         },
         core::PCWSTR,
     };
 
+    #[cfg(test)]
+    use super::Change;
     #[cfg(any(test, feature = "search-perf"))]
     use super::NameStability;
-    use super::{Change, NameChange, Path, Position};
+    use super::{NameChange, Path, Position};
+    #[cfg(any(test, feature = "search-perf"))]
+    use windows::Win32::System::Ioctl::USN_REASON_CLOSE;
+    #[cfg(test)]
+    use windows::Win32::System::Ioctl::{
+        USN_REASON_REPARSE_POINT_CHANGE, USN_REASON_SECURITY_CHANGE,
+    };
 
     const MAX_RECORDS: usize = 32_768;
     const MAX_STABILITY_TIME: Duration = Duration::from_millis(100);
+    #[cfg(any(test, feature = "search-perf"))]
     const DIRECTORY: u32 = 0x10;
     #[cfg(any(test, feature = "search-perf"))]
     const DATA_REASONS: u32 =
@@ -112,6 +125,7 @@ mod windows_journal {
         | USN_REASON_RENAME_NEW_NAME;
     #[cfg(any(test, feature = "search-perf"))]
     const MAX_LEAF_PARENTS: usize = 64;
+    #[cfg(test)]
     const SUBTREE_REASONS: u32 = USN_REASON_FILE_CREATE
         | USN_REASON_FILE_DELETE
         | USN_REASON_RENAME_OLD_NAME
@@ -204,7 +218,7 @@ mod windows_journal {
         Some(bounds(&volume(root)?)?.0)
     }
 
-    #[cfg(feature = "search-perf")]
+    #[cfg(all(test, feature = "search-perf"))]
     pub(in crate::search) fn history_covers(
         root: &Path,
         before: Position,
@@ -463,6 +477,7 @@ mod windows_journal {
         Some((next, accepted))
     }
 
+    #[cfg(test)]
     pub(in crate::search) fn read(
         root: &Path,
         from: Position,
@@ -501,6 +516,7 @@ mod windows_journal {
         (end.id == to.id && oldest <= from.offset).then_some(changes)
     }
 
+    #[cfg(test)]
     fn parse(mut records: &[u8], start: i64, end: i64, changes: &mut Vec<Change>) -> Option<()> {
         let mut previous = start.checked_sub(1)?;
         while !records.is_empty() {

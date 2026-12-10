@@ -21,7 +21,6 @@ use windows::{
                 QUERY_FILE_LAYOUT_INPUT, QUERY_FILE_LAYOUT_OUTPUT, QUERY_FILE_LAYOUT_RESTART,
                 QUERY_FILE_LAYOUT_SINGLE_INSTANCED,
             },
-            Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN},
         },
     },
     core::Error,
@@ -172,33 +171,6 @@ pub(super) fn scan_ranges(
         }
     }
     Ok(ScanOutcome::Stopped)
-}
-
-/// Called only on the dedicated cache builder. Its I/O producer also lowers
-/// resource priority because the producer owns the synchronous NTFS requests.
-pub(super) fn scan_background(
-    volume: &OwnedHandle,
-    stop: impl Fn() -> bool,
-    visit: impl FnMut(LayoutName<'_>) -> bool,
-) -> Result<ScanOutcome, LayoutError> {
-    background_priority();
-    let mut started = false;
-    scan_with(
-        |restart, output| {
-            if !started {
-                background_priority();
-                started = true;
-            }
-            read_layout(volume, restart, output)
-        },
-        stop,
-        visit,
-    )
-}
-
-fn background_priority() {
-    // The pseudo-handle refers only to this dedicated thread.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
 }
 
 /// Shares validation and name matching across an existing search pool. Only

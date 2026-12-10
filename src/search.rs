@@ -1,8 +1,7 @@
 use std::{
-    borrow::{Borrow, Cow},
+    borrow::Cow,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, VecDeque},
-    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex,
@@ -12,37 +11,56 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(windows)]
+#[cfg(all(windows, any(test, feature = "search-perf")))]
 use crate::browser::REPARSE_POINT;
+#[cfg(test)]
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
+#[cfg(test)]
 use roaring::RoaringBitmap;
-#[cfg(windows)]
+#[cfg(all(windows, any(test, feature = "search-perf")))]
 use std::os::windows::fs::MetadataExt;
+#[cfg(any(test, feature = "search-perf", not(windows)))]
+use std::{fs, io};
 
-use crate::browser::{self, Entry, EntryKind, EntryMetadata, ListingOptions, RequestKey};
+#[cfg(test)]
+use crate::browser::EntryMetadata;
+use crate::browser::{self, Entry, EntryKind, ListingOptions, RequestKey};
+#[cfg(test)]
 use rows::{RowRef, RowView, Rows};
 
 #[cfg(all(test, windows))]
 mod benchmark;
+#[cfg(test)]
 mod catalogue;
-mod content;
+#[cfg(test)]
 mod disk_index;
 #[cfg(windows)]
 mod filtered_watch;
 mod journal;
+#[cfg(test)]
 mod live_tree;
 mod local_directory;
+#[cfg(test)]
 mod merged_rows;
 mod mft;
+mod name_text;
+#[cfg(not(test))]
+mod posting_budget;
+mod scope;
+#[cfg(not(test))]
+use posting_budget as disk_index;
+#[cfg(not(test))]
+use scope as catalogue;
+#[cfg(test)]
 mod name_index;
+#[cfg(test)]
 mod path_query;
 mod preview_index;
 mod resident_watch;
+#[cfg(test)]
 mod rows;
 
-pub use content::Preview;
-pub(crate) use content::run_extract_worker;
 pub(crate) use resident_watch::run_worker as run_resident_watch;
 
 pub(crate) fn run_mft_worker(
@@ -74,30 +92,10 @@ pub(crate) const INDEX_MEMORY_PRESETS_MIB: &[u32] = &[
 pub(crate) const DEFAULT_DISK_INDEX_GIB: u32 = 4;
 pub(crate) const MAX_DISK_INDEX_GIB: u32 = 32;
 static RESIDENT_WATCH_PREFERENCE: AtomicBool = AtomicBool::new(false);
-static MFT_PREVIEW: AtomicBool = AtomicBool::new(false);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SearchBackend {
-    Mft,
-    #[default]
-    #[serde(other)]
-    Directory,
-}
-
-pub(crate) fn set_backend(backend: SearchBackend) {
-    let enabled = backend == SearchBackend::Mft;
-    if MFT_PREVIEW.swap(enabled, Ordering::AcqRel) != enabled {
-        if !enabled {
-            mft::release_access();
-        }
-        notify_index_memory_change();
-    }
-}
-
 pub(crate) fn request_mft_access(owner: isize) -> bool {
     #[cfg(feature = "ui-test-visuals")]
     if deny_mft_uac_for_test() {
+        eprintln!("altove_test mft_uac_requested");
         return false;
     }
     mft::request_access(owner)
@@ -119,10 +117,6 @@ pub(crate) fn report_mft_test_hook() {
     }
 }
 
-fn mft_preview_enabled() -> bool {
-    MFT_PREVIEW.load(Ordering::Acquire)
-}
-
 #[cfg(any(test, feature = "search-perf"))]
 fn parallel_search_mode() -> &'static str {
     static MODE: LazyLock<&'static str> = LazyLock::new(|| {
@@ -139,6 +133,7 @@ fn parallel_search_mode() -> &'static str {
     *MODE
 }
 
+#[cfg(test)]
 fn parallel_catalogue_enabled() -> bool {
     #[cfg(any(test, feature = "search-perf"))]
     return matches!(parallel_search_mode(), "catalogue" | "both");
@@ -146,6 +141,7 @@ fn parallel_catalogue_enabled() -> bool {
     false
 }
 
+#[cfg(test)]
 fn parallel_vectors_enabled() -> bool {
     #[cfg(any(test, feature = "search-perf"))]
     return matches!(parallel_search_mode(), "vectors" | "both");
@@ -202,17 +198,7 @@ pub(crate) fn perf_requested_query(query: &str) -> bool {
     EXPECTED.as_ref().is_none_or(|expected| expected == query)
 }
 
-#[cfg(feature = "search-perf")]
-fn perf_lap(previous: &mut Option<Instant>) -> f64 {
-    previous.as_mut().map_or(0.0, |started| {
-        let next = Instant::now();
-        let elapsed = next.duration_since(*started).as_secs_f64() * 1_000.0;
-        *started = next;
-        elapsed
-    })
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
+#[cfg(all(windows, test, feature = "search-perf"))]
 fn process_cpu_sample() -> Option<(u64, u64)> {
     use windows::Win32::{
         Foundation::FILETIME,
@@ -246,23 +232,15 @@ pub(crate) fn set_disk_index_gib(gib: u32) {
 
 pub(crate) fn set_resident_watch(enabled: bool) {
     RESIDENT_WATCH_PREFERENCE.store(enabled, Ordering::Release);
-    resident_watch::set_enabled(enabled && disk_index::enabled());
+    resident_watch::set_enabled(enabled && disk_index::budget() > 0);
 }
 
 pub(crate) fn close_disk_index() {
-    disk_index::close();
+    mft::release_access();
 }
 
 pub(crate) fn clear_disk_index() -> Result<(), String> {
-    disk_index::clear()
-}
-
-pub(crate) fn flush_disk_index(timeout: Duration) -> bool {
-    !disk_index::enabled() || catalogue::flush_disk(Instant::now() + timeout)
-}
-
-pub(crate) fn saving_disk_index() -> bool {
-    disk_index::enabled() && catalogue::saving()
+    mft::clear_index()
 }
 
 const MIB: usize = 1_024 * 1_024;
@@ -338,27 +316,21 @@ fn unlimited_index_memory() -> bool {
 fn current_index_memory() -> (IndexMemoryLimits, u32) {
     split_index_memory(
         INDEX_MEMORY_MIB.load(Ordering::Relaxed),
-        cfg!(windows) && mft_preview_enabled(),
+        cfg!(windows),
         unlimited_index_memory(),
     )
 }
 
+#[cfg(test)]
 fn index_memory_limits() -> IndexMemoryLimits {
     current_index_memory().0
-}
-
-pub(in crate::search) fn mft_resident_budget_mib() -> u32 {
-    let mib = INDEX_MEMORY_MIB.load(Ordering::Relaxed);
-    if mib == 0 || mib >= MIN_MFT_RESIDENT_TOTAL_MIB || unlimited_index_memory() {
-        return mft_posting_budget_mib();
-    }
-    0
 }
 
 pub(in crate::search) fn mft_posting_budget_mib() -> u32 {
     current_index_memory().1
 }
 
+#[cfg(test)]
 fn notify_index_memory_change() {
     static CHANGES: LazyLock<Option<flume::Sender<()>>> = LazyLock::new(|| {
         let (sender, receiver) = flume::bounded(1);
@@ -385,6 +357,7 @@ pub(crate) fn set_index_memory_mib(mib: u32) {
         if mft_posting_budget_mib() != before {
             mft::clear_resident();
         }
+        #[cfg(test)]
         notify_index_memory_change();
     }
 }
@@ -392,11 +365,11 @@ pub(crate) fn set_index_memory_mib(mib: u32) {
 const RESULT_LIMIT: usize = 100;
 const QUEUE_CAPACITY: usize = 16;
 const DELIVERY_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(test)]
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const PARALLEL_THRESHOLD: usize = 4_096;
+#[cfg(test)]
 const RANK_CHUNK: usize = 1_024;
-const LOCAL_READS: usize = 4;
-const CONTENT_BATCH: usize = 32;
 
 static SEARCH_CPU: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
     let workers = thread::available_parallelism().map_or(1, |cores| cores.get());
@@ -412,15 +385,6 @@ static SEARCH_CPU: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
         .build()
         .ok()
 });
-
-static LOCAL_CONTENT: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(LOCAL_READS)
-        .thread_name(|index| format!("altove-search-read-{index}"))
-        .build()
-        .ok()
-});
-static REMOTE_CONTENT: Mutex<()> = Mutex::new(());
 
 fn search_pool(rows: usize) -> Option<&'static rayon::ThreadPool> {
     if rows < PARALLEL_THRESHOLD {
@@ -448,9 +412,8 @@ pub enum Event {
         query_generation: u64,
         processed: usize,
     },
-    Batch(Finished),
-    DiskBatch(Finished),
     Finished(Finished),
+    #[cfg(test)]
     ScopeChanged(PathBuf),
 }
 
@@ -460,8 +423,6 @@ pub struct Finished {
     pub entries: Arc<[Entry]>,
     pub coverage: Coverage,
     pub invalid_pattern: Option<String>,
-    pub previews: HashMap<PathBuf, Preview>,
-    pub skipped: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -470,7 +431,9 @@ pub struct Coverage {
     pub warning: Option<String>,
 }
 
+#[cfg(any(test, feature = "search-perf"))]
 impl Coverage {
+    #[cfg(test)]
     fn is_partial(&self) -> bool {
         self.denied > 0 || self.warning.is_some()
     }
@@ -505,7 +468,6 @@ pub enum Target {
     #[default]
     Name,
     Path,
-    Content,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -523,18 +485,28 @@ impl Filter {
     fn normalize(&mut self) {
         self.extension = self.extension.take().and_then(|extension| {
             let extension = extension.trim().trim_start_matches('.');
-            (!extension.is_empty()).then(|| name_index::folded(extension))
+            (!extension.is_empty()).then(|| name_text::folded(extension))
         });
     }
 
+    #[cfg(test)]
     fn matches<'a>(&self, entry: impl Into<RowRef<'a>>) -> bool {
         let entry = entry.into();
-        self.kind.is_none_or(|kind| kind == entry.kind())
-            && entry.attributes() & self.required_attributes == self.required_attributes
+        self.matches_metadata(entry.kind(), entry.attributes(), entry.name())
+    }
+
+    #[cfg(not(test))]
+    fn matches(&self, entry: &Entry) -> bool {
+        self.matches_metadata(entry.kind, entry.metadata.attributes, &entry.name)
+    }
+
+    fn matches_metadata(&self, kind: EntryKind, attributes: u32, name: &std::ffi::OsStr) -> bool {
+        self.kind.is_none_or(|required| required == kind)
+            && attributes & self.required_attributes == self.required_attributes
             && self
                 .extension
                 .as_ref()
-                .is_none_or(|ext| name_index::extension(entry).as_deref() == Some(ext.as_str()))
+                .is_none_or(|ext| name_text::extension(kind, name).as_deref() == Some(ext.as_str()))
     }
 }
 
@@ -542,8 +514,6 @@ impl Filter {
 pub struct Spec {
     pub target: Target,
     pub filter: Filter,
-    pub cp932: bool,
-    pub cache_content: bool,
 }
 
 #[derive(Clone)]
@@ -553,6 +523,7 @@ struct Request {
     query: String,
     options: Options,
     spec: Spec,
+    #[cfg(test)]
     listing_root: Option<PathBuf>,
     source: Source,
     cancelled: Arc<AtomicBool>,
@@ -561,7 +532,10 @@ struct Request {
 impl Request {
     fn root(&self) -> Option<&Path> {
         match &self.source {
+            Source::Indexed { root, .. } => Some(root),
+            #[cfg(test)]
             Source::Listing(_) => self.listing_root.as_deref(),
+            #[cfg(test)]
             Source::Tree { root, .. } => Some(root),
         }
     }
@@ -580,83 +554,28 @@ impl Request {
     }
 }
 
-pub fn clear_content_cache() -> Result<(), String> {
-    content::clear_cache()
-}
-
-pub fn invalidate_scope(path: &Path) {
-    catalogue::invalidate(path);
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-fn checkpoint_projection_enabled() -> bool {
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("ALTOVE_TEST_CHECKPOINT_PROJECTION").as_deref() == Ok("1"));
-    *ENABLED
-}
-
 pub(crate) fn prepare_nested(root: PathBuf, options: ListingOptions) {
-    #[cfg(all(windows, feature = "search-perf"))]
-    if checkpoint_projection_enabled() {
-        return;
-    }
-    #[cfg(all(windows, feature = "search-perf"))]
-    if let Some(mode) = mft_experiment_mode() {
-        if mode.is_probe() {
-            return;
-        }
-        if mode == MftExperiment::Prepared && mft_preview_enabled() {
-            mft::prepare_experimental(root, options);
-            return;
-        }
-    }
-    if mft_preview_enabled() && mft_access_available() {
+    if mft_access_available() {
         mft::prepare_indexed(root, options);
-        return;
     }
-    if stream_volume_scope(&root) {
-        return;
-    }
-    catalogue::prewarm(root, options);
-}
-
-fn stream_volume_scope(root: &Path) -> bool {
-    root.is_absolute()
-        && root.parent().is_none()
-        && index_memory_limits().catalogue
-            <= split_index_memory(MIN_BOUNDED_INDEX_MEMORY_MIB, false, false)
-                .0
-                .catalogue
 }
 
 pub(crate) fn prepare_saved_volume(root: &Path, options: ListingOptions) {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-
-        #[cfg(feature = "search-perf")]
-        if mft_experiment_mode().is_some() || checkpoint_projection_enabled() {
-            return;
-        }
-        if !disk_index::enabled() || !resident_watch::enabled() {
-            return;
-        }
-        let mut path = root.components();
-        if let Some(Component::Prefix(prefix)) = path.next()
-            && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-            && path.next() == Some(Component::RootDir)
-            && path.next().is_none()
-        {
-            catalogue::prewarm_checkpoint(root.to_path_buf(), options);
-        }
+    if root.is_absolute() && root.parent().is_none() {
+        prepare_nested(root.to_path_buf(), options);
     }
-    #[cfg(not(windows))]
-    let _ = (root, options);
 }
 
 #[derive(Clone)]
 enum Source {
+    Indexed {
+        root: PathBuf,
+        options: ListingOptions,
+        nested: bool,
+    },
+    #[cfg(test)]
     Listing(Arc<[Entry]>),
+    #[cfg(test)]
     Tree {
         root: PathBuf,
         options: ListingOptions,
@@ -665,6 +584,7 @@ enum Source {
 
 #[derive(Clone, Copy)]
 enum Lane {
+    #[cfg(test)]
     Listing,
     Classify,
     Local,
@@ -684,6 +604,7 @@ impl From<browser::Lane> for Lane {
 #[derive(Default)]
 struct SearchState {
     // The view limit bounds the queue, with at most one pending search per view.
+    #[cfg(test)]
     listing: VecDeque<Request>,
     classify: VecDeque<Request>,
     local: VecDeque<Request>,
@@ -695,6 +616,7 @@ struct SearchState {
 impl SearchState {
     fn queue(&mut self, lane: Lane) -> &mut VecDeque<Request> {
         match lane {
+            #[cfg(test)]
             Lane::Listing => &mut self.listing,
             Lane::Classify => &mut self.classify,
             Lane::Local => &mut self.local,
@@ -706,7 +628,13 @@ impl SearchState {
         if let Some(request) = self.active.remove(&view) {
             request.store(true, Ordering::Relaxed);
         }
-        for lane in [Lane::Listing, Lane::Classify, Lane::Local, Lane::Remote] {
+        for lane in [
+            #[cfg(test)]
+            Lane::Listing,
+            Lane::Classify,
+            Lane::Local,
+            Lane::Remote,
+        ] {
             self.queue(lane).retain(|request| request.key.view != view);
         }
     }
@@ -728,8 +656,14 @@ pub fn start() -> (Search, flume::Receiver<Event>) {
         available: Condvar::new(),
     });
     let (send, receive) = flume::bounded(QUEUE_CAPACITY);
+    #[cfg(test)]
     catalogue::subscribe(send.clone());
-    for lane in [Lane::Listing, Lane::Local, Lane::Remote] {
+    for lane in [
+        #[cfg(test)]
+        Lane::Listing,
+        Lane::Local,
+        Lane::Remote,
+    ] {
         let worker = shared.clone();
         let sender = send.clone();
         thread::spawn(move || work(&worker, &sender, lane));
@@ -765,6 +699,7 @@ impl Search {
                 query,
                 options,
                 spec: Spec::default(),
+                #[cfg(test)]
                 listing_root: None,
                 source: Source::Listing(entries),
                 cancelled: Arc::new(AtomicBool::new(false)),
@@ -781,16 +716,23 @@ impl Search {
         query: String,
         root: PathBuf,
     ) {
-        self.request_with_spec(
-            key,
-            query_generation,
-            query,
-            Options::default(),
-            Spec::default(),
-            root,
-            true,
-            Arc::from([]),
-            ListingOptions::default(),
+        let lane = browser::route(&root, self.system_drive).into();
+        self.enqueue(
+            Request {
+                key,
+                query_generation,
+                query,
+                options: Options::default(),
+                spec: Spec::default(),
+                #[cfg(test)]
+                listing_root: None,
+                source: Source::Tree {
+                    root,
+                    options: ListingOptions::default(),
+                },
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            lane,
         );
     }
 
@@ -804,25 +746,9 @@ impl Search {
         mut spec: Spec,
         root: PathBuf,
         recursive: bool,
-        entries: Arc<[Entry]>,
         listing_options: ListingOptions,
     ) {
-        let lane = if recursive || spec.target == Target::Content {
-            browser::route(&root, self.system_drive).into()
-        } else {
-            Lane::Listing
-        };
-        let (source, listing_root) = if recursive {
-            (
-                Source::Tree {
-                    root,
-                    options: listing_options,
-                },
-                None,
-            )
-        } else {
-            (Source::Listing(entries), Some(root))
-        };
+        let lane = browser::route(&root, self.system_drive).into();
         spec.filter.normalize();
         self.enqueue(
             Request {
@@ -831,8 +757,13 @@ impl Search {
                 query,
                 options,
                 spec,
-                listing_root,
-                source,
+                #[cfg(test)]
+                listing_root: None,
+                source: Source::Indexed {
+                    root,
+                    options: listing_options,
+                    nested: recursive,
+                },
                 cancelled: Arc::new(AtomicBool::new(false)),
             },
             lane,
@@ -895,88 +826,38 @@ fn classify(shared: &Shared) {
 
 fn work(shared: &Shared, sender: &flume::Sender<Event>, lane: Lane) {
     while let Some(request) = next(shared, lane) {
-        #[cfg(all(windows, feature = "search-perf"))]
-        let suppress_mft_preview = matches!(lane, Lane::Local)
-            && (mft_final_requested(&request)
-                || mft_experiment_mode() == Some(MftExperiment::Prepared));
-        #[cfg(not(all(windows, feature = "search-perf")))]
-        let suppress_mft_preview = false;
-        let (candidate_preview, allow_live_preview) = match &request.source {
-            Source::Tree { root, options }
-                if matches!(lane, Lane::Local)
-                    && request.spec.target != Target::Content
-                    && catalogue::ready_entries(root, *options).is_none() =>
-            {
-                let saved = disk_index::preview_available(root, *options);
-                let mft = request.spec.target == Target::Name
-                    && mft_preview_enabled()
-                    && mft_access_available()
-                    && !wants_posting_index(&request);
-                let preview = (saved != disk_index::SavedPreview::None
-                    || (mft && !suppress_mft_preview))
-                    .then(|| {
-                        preview_index::schedule(
-                            &request,
-                            sender,
-                            saved != disk_index::SavedPreview::None,
-                            mft && !suppress_mft_preview,
-                        )
-                    })
-                    .flatten();
-                let live = saved != disk_index::SavedPreview::Index || mft || preview.is_none();
-                (preview, live)
-            }
-            _ => (None, false),
+        #[cfg(test)]
+        let outcome = if !matches!(request.source, Source::Indexed { .. }) {
+            let mut report = Reporter {
+                progress: &mut |processed| {
+                    let _ = sender.try_send(Event::Progress {
+                        key: request.key,
+                        query_generation: request.query_generation,
+                        processed,
+                    });
+                },
+                batch: &mut |_| {},
+                last_batch: None,
+            };
+            execute_legacy(&request, matches!(lane, Lane::Remote), false, &mut report)
+        } else {
+            execute_indexed(&request)
         };
-        let mut last_progress = Instant::now();
-        #[cfg(feature = "ui-test-visuals")]
-        let mut pause_after = match &request.source {
-            Source::Listing(entries) if crate::loading_test::pause_search(&request.query) => {
-                Some((entries.len() / 2).max(1))
-            }
-            _ => None,
-        };
-        let mut progress = |processed| {
-            let now = Instant::now();
-            let report = now.duration_since(last_progress) >= PROGRESS_INTERVAL;
-            #[cfg(feature = "ui-test-visuals")]
-            let pause = pause_after == Some(processed);
-            #[cfg(feature = "ui-test-visuals")]
-            let report = report || pause;
-            if report {
+        #[cfg(not(test))]
+        let outcome = {
+            if !request.cancelled.load(Ordering::Relaxed) {
                 let _ = sender.try_send(Event::Progress {
                     key: request.key,
                     query_generation: request.query_generation,
-                    processed,
+                    processed: 0,
                 });
-                last_progress = now;
             }
             #[cfg(feature = "ui-test-visuals")]
-            if pause {
-                pause_after = None;
+            if crate::loading_test::pause_search(&request.query) {
                 thread::sleep(crate::loading_test::DELAY);
             }
+            execute_indexed(&request)
         };
-        let mut batch = |outcome| {
-            if let Some(preview) = &candidate_preview {
-                preview.stop();
-            }
-            if !request.cancelled.load(Ordering::Relaxed) {
-                let _ = sender.try_send(Event::Batch(completion(&request, outcome)));
-            }
-        };
-        let mut report = Reporter {
-            progress: &mut progress,
-            batch: &mut batch,
-            last_batch: None,
-        };
-        let outcome = execute(
-            &request,
-            matches!(lane, Lane::Remote),
-            allow_live_preview,
-            &mut report,
-        );
-        drop(candidate_preview);
         let Some(outcome) = outcome else {
             continue;
         };
@@ -996,8 +877,6 @@ struct Outcome {
     entries: Vec<Entry>,
     coverage: Coverage,
     invalid_pattern: Option<String>,
-    previews: HashMap<PathBuf, Preview>,
-    skipped: usize,
 }
 
 fn completion(request: &Request, outcome: Outcome) -> Finished {
@@ -1007,17 +886,17 @@ fn completion(request: &Request, outcome: Outcome) -> Finished {
         entries: outcome.entries.into(),
         coverage: outcome.coverage,
         invalid_pattern: outcome.invalid_pattern,
-        previews: outcome.previews,
-        skipped: outcome.skipped,
     }
 }
 
+#[cfg(test)]
 struct Reporter<'a> {
     progress: &'a mut dyn FnMut(usize),
     batch: &'a mut dyn FnMut(Outcome),
     last_batch: Option<Instant>,
 }
 
+#[cfg(test)]
 impl Reporter<'_> {
     fn batch(&mut self, make_outcome: impl FnOnce() -> Outcome) {
         let now = Instant::now();
@@ -1031,22 +910,96 @@ impl Reporter<'_> {
     }
 }
 
-fn wants_posting_index(request: &Request) -> bool {
-    if !mft_preview_enabled() || !mft_access_available() {
-        return false;
+fn blocked_search(message: &str) -> Outcome {
+    Outcome {
+        coverage: Coverage {
+            warning: Some(message.into()),
+            ..Coverage::default()
+        },
+        ..Outcome::default()
     }
-    #[cfg(all(windows, feature = "search-perf"))]
-    if mft_experiment_mode().is_some() {
-        return false;
-    }
-    matches!(request.spec.target, Target::Name | Target::Path)
-        && request.spec.filter.is_empty()
-        && !request.options.regex
-        && !request.options.whole_word
-        && matches!(request.source, Source::Tree { .. })
 }
 
-fn execute(
+fn execute_indexed(request: &Request) -> Option<Outcome> {
+    let cancelled = || request.cancelled.load(Ordering::Relaxed);
+    if cancelled() {
+        return None;
+    }
+    let query = request.normalized_query();
+    if query.is_empty() && request.spec.filter.is_empty() {
+        return Some(Outcome::default());
+    }
+    if let Err(error) = MatchPlan::new(&query, request.options) {
+        let message = error.to_string();
+        return Some(Outcome {
+            invalid_pattern: Some(
+                message
+                    .lines()
+                    .last()
+                    .unwrap_or(&message)
+                    .trim_start_matches("error: ")
+                    .into(),
+            ),
+            ..Outcome::default()
+        });
+    }
+    let (root, options, nested) = match &request.source {
+        Source::Indexed {
+            root,
+            options,
+            nested,
+        } => (root, options, nested),
+        #[cfg(test)]
+        _ => return None,
+    };
+    if !mft::supports_scope(root) {
+        return Some(blocked_search(
+            "名前・パス検索はローカルの固定 NTFS ドライブで利用できます。",
+        ));
+    }
+    if !mft_access_available() {
+        return Some(blocked_search(
+            "名前・パス検索には管理者権限が必要です。検索設定で許可してください。",
+        ));
+    }
+
+    let started = Instant::now();
+    let outcome = mft::indexed_search(
+        root,
+        *options,
+        mft::SearchRequest {
+            text: &query,
+            options: request.options,
+            spec: &request.spec,
+            nested: *nested,
+        },
+        started + Duration::from_secs(60),
+        &cancelled,
+    );
+    if cancelled() {
+        return None;
+    }
+    let Some(entries) = outcome else {
+        return Some(blocked_search(
+            "MFT 索引を準備または照合できませんでした。検索範囲と権限を確認してください。",
+        ));
+    };
+    #[cfg(feature = "search-perf")]
+    if search_performance_trace() && perf_requested_query(&request.query) {
+        let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+        let count = entries.len();
+        eprintln!("altove_perf search_mft_posting_final {elapsed:.3} {count}");
+        eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {count}");
+    }
+    Some(Outcome {
+        entries,
+        ..Outcome::default()
+    })
+}
+
+// Keep the previous directory matcher as an oracle for rank comparisons.
+#[cfg(test)]
+fn execute_legacy(
     request: &Request,
     remote: bool,
     allow_live_preview: bool,
@@ -1055,445 +1008,47 @@ fn execute(
     if request.cancelled.load(Ordering::Relaxed) {
         return None;
     }
-    #[cfg(all(windows, feature = "search-perf"))]
-    if mft_experiment_mode().is_some_and(MftExperiment::is_probe)
-        && !perf_requested_query(&request.query)
-    {
-        return Some(Outcome::default());
-    }
     let query = request.normalized_query();
-    if query.is_empty()
-        && (request.spec.target == Target::Content || request.spec.filter.is_empty())
-    {
+    if query.is_empty() && request.spec.filter.is_empty() {
         return Some(Outcome::default());
     }
-
-    // Validate the pattern before reading directory or file data.
-    let prepared = if request.spec.target == Target::Content {
-        content::Query::new(
-            &query,
-            request.options,
-            request.spec.cp932,
-            request.spec.cache_content && !remote,
-        )
-        .map(Box::new)
-        .map(Prepared::Content)
-    } else {
-        MatchPlan::new(&query, request.options)
-            .map(Prepared::Name)
-            .map_err(|err| err.to_string())
-    };
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(details) => {
+    let plan = match MatchPlan::new(&query, request.options) {
+        Ok(plan) => plan,
+        Err(error) => {
             return Some(Outcome {
-                invalid_pattern: Some(
-                    details
-                        .lines()
-                        .last()
-                        .unwrap_or(&details)
-                        .trim_start_matches("error: ")
-                        .to_owned(),
-                ),
+                invalid_pattern: Some(error.to_string()),
                 ..Outcome::default()
             });
         }
     };
-    if !remote
-        && wants_posting_index(request)
-        && let Source::Tree { root, options } = &request.source
-        && matches!(&prepared, Prepared::Name(MatchPlan::Terms { .. }))
-    {
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(750);
-        let cancelled = || request.cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline;
-        let exact = if request.spec.target == Target::Path {
-            mft::indexed_path
-        } else {
-            mft::indexed_exact
-        };
-        if let Some(entries) = exact(
-            root,
-            *options,
-            &query,
-            request.options.match_case,
-            deadline,
-            &cancelled,
-        )
-        .filter(|_| !cancelled())
-        {
-            #[cfg(feature = "search-perf")]
-            if search_performance_trace() && perf_requested_query(&request.query) {
-                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-                let count = entries.len();
-                eprintln!("altove_perf search_mft_posting_final {elapsed:.3} {count}");
-                eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {count}");
-            }
-            return Some(Outcome {
-                entries,
-                ..Outcome::default()
-            });
-        }
-    }
-    #[cfg(all(windows, feature = "search-perf"))]
-    if !remote
-        && checkpoint_projection_enabled()
-        && perf_requested_query(&request.query)
-        && request.spec.target == Target::Name
-        && request.spec.filter.is_empty()
-        && let Source::Tree { root, options } = &request.source
-        && let Prepared::Name(plan @ MatchPlan::Terms { terms, .. }) = &prepared
-        && terms.len() == 1
-    {
-        let started = Instant::now();
-        if let Some(outcome) =
-            catalogue::project_saved_names(root, *options, plan, &request.cancelled)
-        {
-            if search_performance_trace() {
-                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-                let rows = outcome.entries.len();
-                eprintln!("altove_perf search_checkpoint_projected {elapsed:.3} {rows}");
-                eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {rows}");
-            }
-            return Some(outcome);
-        }
-    }
-    #[cfg(all(windows, feature = "search-perf"))]
-    let mut mft_head_start = None;
-    #[cfg(all(windows, feature = "search-perf"))]
-    if !remote
-        && mft_final_requested(request)
-        && let Some(mode) = mft_experiment_mode()
-        && let (Source::Tree { root, options }, Prepared::Name(plan)) = (&request.source, &prepared)
-    {
-        let proof = || experimental_mft_outcome(request, &query, &prepared, mode);
-        let outcome = if matches!(mode, MftExperiment::Live | MftExperiment::OverlapProbe) {
-            let head_start = MftCatalogueHeadStart {
-                stop: Arc::new(AtomicBool::new(false)),
-                preview: allow_live_preview
-                    .then(|| Arc::new(LiveSearchPreview::new(request, root, plan.clone()))),
-            };
-            let outcome = head_start.during_proof(request, root, *options, proof);
-            mft_head_start = Some(head_start);
-            outcome
-        } else {
-            proof()
-        };
-        if outcome.is_some() {
-            return outcome;
-        }
-    }
-    if request.cancelled.load(Ordering::Relaxed) {
-        return None;
-    }
     if !remote
         && request.options.regex
         && request.spec.target == Target::Path
         && matches!(request.source, Source::Tree { .. })
-        && let Prepared::Name(plan) = &prepared
         && let Some(path) = path_query::AnchoredPath::parse(&query, !request.options.match_case)
     {
-        let result = rank_tree(request, plan, Some(&path), false, false, report)?;
-        return (!request.cancelled.load(Ordering::Relaxed)).then_some(result);
+        return rank_tree(request, &plan, Some(&path), false, false, report);
     }
-    #[cfg(feature = "search-perf")]
-    let mut phase = search_performance_trace().then(Instant::now);
-    let input = match &request.source {
-        Source::Listing(entries) => Some(CachedRows {
-            entries: Rows::Listing(entries.clone()),
-            coverage: Coverage::default(),
-            metadata: None,
-            delta: None,
-            restored: false,
-        }),
-        Source::Tree { root, options }
-            if !remote
-                && (!matches!(&prepared, Prepared::Name(_))
-                    || !stream_volume_scope(root)
-                    || catalogue::ready_entries(root, *options).is_some()
-                    || (resident_watch::enabled()
-                        && disk_index::has_catalogue_checkpoint(root, *options))) =>
-        {
-            #[cfg(all(windows, feature = "search-perf"))]
-            let started_preview = mft_head_start
-                .as_ref()
-                .and_then(|head| head.preview.clone());
-            #[cfg(not(all(windows, feature = "search-perf")))]
-            let started_preview: Option<Arc<LiveSearchPreview>> = None;
-            let preview = started_preview.or_else(|| match &prepared {
-                Prepared::Name(plan @ MatchPlan::Terms { .. }) if allow_live_preview => Some(
-                    Arc::new(LiveSearchPreview::new(request, root, plan.clone())),
-                ),
-                _ => None,
-            });
-            let mut emit_preview = || {
-                if let Some(entry) = preview.as_ref().and_then(|preview| preview.take()) {
-                    report.batch(|| Outcome {
-                        entries: vec![entry],
-                        ..Outcome::default()
-                    });
-                }
-            };
-            emit_preview();
-            let read = catalogue::read(
-                root,
-                *options,
-                &request.cancelled,
-                preview.as_ref(),
-                &mut |_| emit_preview(),
-            )?;
-            match read {
-                catalogue::Read::Ready(entries, coverage, metadata, delta, restored)
-                    if !restored || matches!(&prepared, Prepared::Name(_)) =>
-                {
-                    Some(CachedRows {
-                        entries: Rows::Tree(entries),
-                        coverage,
-                        metadata: (!metadata.is_empty()).then_some(metadata),
-                        delta: (!delta.added.is_empty() || !delta.removed.is_empty())
-                            .then_some(delta),
-                        restored,
-                    })
-                }
-                _ => None,
-            }
-        }
-        Source::Tree { .. } => None,
-    };
-    #[cfg(feature = "search-perf")]
-    let catalogue_ms = perf_lap(&mut phase);
-    let restored = input.as_ref().is_some_and(|cached| cached.restored);
-    let mut result = match (prepared, input) {
-        (prepared, Some(cached)) => {
-            search_cached(request, prepared, &query, cached, remote, report)?
-        }
-        (Prepared::Name(plan), None) => {
-            rank_tree(request, &plan, None, !remote, allow_live_preview, report)?
-        }
-        (Prepared::Content(query), None) => {
-            let mut search = ContentSearch::new(request, *query, remote);
-            search.tree(report)?
-        }
-    };
-    #[cfg(feature = "search-perf")]
-    let ranking_ms = perf_lap(&mut phase);
-    #[cfg(feature = "search-perf")]
-    let mut verification_ms = 0.0;
-    #[cfg(feature = "search-perf")]
-    let mut fallback_ms = 0.0;
-    if restored && let Source::Tree { root, options } = &request.source {
-        let stop = || request.cancelled.load(Ordering::Relaxed);
-        let verified = result.entries.iter_mut().all(|entry| {
-            let Some(current) = entry
-                .path
-                .strip_prefix(root)
-                .ok()
-                .and_then(|path| preview_index::verify(root, path, *options, &stop))
-            else {
-                return false;
-            };
-            if entry.path != current.path
-                || entry.kind != current.kind
-                || entry.metadata.attributes != current.metadata.attributes
-            {
-                return false;
-            }
-            *entry = current;
-            true
-        });
-        #[cfg(feature = "search-perf")]
-        {
-            verification_ms = perf_lap(&mut phase);
-        }
-        if !verified {
-            catalogue::invalidate(root);
-            let plan = MatchPlan::new(&query, request.options).ok()?;
-            result = rank_tree(request, &plan, None, true, allow_live_preview, report)?;
-            #[cfg(feature = "search-perf")]
-            {
-                fallback_ms = perf_lap(&mut phase);
-            }
-        }
-    }
-    #[cfg(feature = "search-perf")]
-    if phase.is_some()
-        && perf_requested_query(&request.query)
-        && !request.cancelled.load(Ordering::Relaxed)
-    {
-        eprintln!(
-            "altove_perf search_pipeline {catalogue_ms:.3} {ranking_ms:.3} {verification_ms:.3} {fallback_ms:.3} {}",
-            result.entries.len()
-        );
-    }
-    (!request.cancelled.load(Ordering::Relaxed)).then_some(result)
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MftExperiment {
-    Live,
-    Prepared,
-    SerialProbe,
-    OverlapProbe,
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-impl MftExperiment {
-    fn is_probe(self) -> bool {
-        matches!(self, Self::SerialProbe | Self::OverlapProbe)
+    match &request.source {
+        Source::Listing(entries) => search_cached(
+            request,
+            plan,
+            &query,
+            CachedRows {
+                entries: Rows::Listing(entries.clone()),
+                coverage: Coverage::default(),
+                metadata: None,
+                delta: None,
+                restored: false,
+            },
+            report,
+        ),
+        Source::Tree { .. } => rank_tree(request, &plan, None, !remote, allow_live_preview, report),
+        Source::Indexed { .. } => execute_indexed(request),
     }
 }
 
-#[cfg(all(windows, feature = "search-perf"))]
-fn mft_experiment_mode() -> Option<MftExperiment> {
-    static MODE: LazyLock<Option<MftExperiment>> =
-        LazyLock::new(|| match std::env::var("ALTOVE_TEST_MFT_FINAL").as_deref() {
-            Ok("1") => Some(MftExperiment::Live),
-            Ok("prepared") => Some(MftExperiment::Prepared),
-            Ok("probe-serial") => Some(MftExperiment::SerialProbe),
-            Ok("probe-overlap") => Some(MftExperiment::OverlapProbe),
-            _ => None,
-        });
-    *MODE
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-fn mft_final_requested(request: &Request) -> bool {
-    mft_experiment_mode()
-        .is_some_and(|mode| mode.is_probe() || (mft_preview_enabled() && mft_access_available()))
-        && request.spec.target == Target::Name
-        && request.spec.filter.is_empty()
-        && !request.options.regex
-        && !request.options.whole_word
-        && perf_requested_query(&request.query)
-        && request.query.split_whitespace().count() == 1
-        && matches!(&request.source, Source::Tree { root, options } if catalogue::ready_entries(root, *options).is_none())
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-struct MftCatalogueHeadStart {
-    stop: Arc<AtomicBool>,
-    preview: Option<Arc<LiveSearchPreview>>,
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-impl MftCatalogueHeadStart {
-    fn during_proof(
-        &self,
-        request: &Request,
-        root: &Path,
-        options: ListingOptions,
-        proof: impl FnOnce() -> Option<Outcome>,
-    ) -> Option<Outcome> {
-        thread::scope(|scope| {
-            let (finished, pending) = flume::bounded::<()>(0);
-            let _ = thread::Builder::new()
-                .name("altove-mft-fallback".into())
-                .spawn_scoped(scope, move || {
-                    if pending.recv_timeout(Duration::from_millis(150))
-                        == Err(flume::RecvTimeoutError::Timeout)
-                        && !request.cancelled.load(Ordering::Relaxed)
-                        && !self.stop.load(Ordering::Acquire)
-                    {
-                        catalogue::prewarm_fallback(
-                            root.to_path_buf(),
-                            options,
-                            Arc::clone(&request.cancelled),
-                            Arc::clone(&self.stop),
-                            self.preview.clone(),
-                        );
-                        eprintln!("altove_perf search_mft_fallback_prewarm");
-                    }
-                });
-            let result = proof();
-            if result.is_some() {
-                self.stop.store(true, Ordering::Release);
-            }
-            drop(finished);
-            result
-        })
-    }
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-impl Drop for MftCatalogueHeadStart {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-    }
-}
-
-#[cfg(all(windows, feature = "search-perf"))]
-fn experimental_mft_outcome(
-    request: &Request,
-    term: &str,
-    prepared: &Prepared,
-    mode: MftExperiment,
-) -> Option<Outcome> {
-    let (Source::Tree { root, options }, Prepared::Name(plan @ MatchPlan::Terms { .. })) =
-        (&request.source, prepared)
-    else {
-        return None;
-    };
-    let started = Instant::now();
-    if mode.is_probe() {
-        let decline_at = started + Duration::from_millis(825);
-        while let Some(remaining) = decline_at.checked_duration_since(Instant::now()) {
-            if request.cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
-            thread::sleep(remaining.min(DELIVERY_INTERVAL));
-        }
-        eprintln!("altove_perf search_mft_final fallback probe_delay");
-        return None;
-    }
-    let deadline = started + Duration::from_millis(900);
-    let stop = || request.cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline;
-    let candidates = mft::experimental_exact(
-        root,
-        *options,
-        term,
-        !request.options.match_case,
-        mode == MftExperiment::Prepared,
-        deadline,
-        &stop,
-    );
-    let Some(entries) = candidates.filter(|_| !stop()) else {
-        if !request.cancelled.load(Ordering::Relaxed) {
-            eprintln!("altove_perf search_mft_final fallback proof_unavailable");
-        }
-        return None;
-    };
-    let mut matcher = plan.matcher();
-    if entries.iter().enumerate().any(|(index, entry)| {
-        matcher
-            .rank_in_order(RowOrder::base(index), &entry.name.to_string_lossy())
-            .is_none()
-    }) {
-        eprintln!("altove_perf search_mft_final fallback candidate_changed");
-        return None;
-    }
-    if stop() {
-        return None;
-    }
-    let count = entries.len();
-    let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-    let signal = if mode == MftExperiment::Prepared {
-        "prepared"
-    } else {
-        "complete"
-    };
-    eprintln!("altove_perf search_mft_final {signal} {count}");
-    eprintln!("altove_perf search_pipeline {elapsed:.3} 0.000 0.000 0.000 {count}");
-    Some(Outcome {
-        entries,
-        coverage: Coverage {
-            denied: 0,
-            warning: Some("MFT の計測結果 · アクセス権で除外したフォルダー総数は未計測".into()),
-        },
-        ..Outcome::default()
-    })
-}
-
+#[cfg(test)]
 struct LiveSearchPreview {
     plan: MatchPlan,
     root: PathBuf,
@@ -1504,6 +1059,7 @@ struct LiveSearchPreview {
     first: Mutex<Option<Entry>>,
 }
 
+#[cfg(test)]
 impl LiveSearchPreview {
     fn new(request: &Request, root: &Path, plan: MatchPlan) -> Self {
         Self {
@@ -1554,6 +1110,7 @@ impl LiveSearchPreview {
     }
 }
 
+#[cfg(test)]
 struct CachedRows {
     entries: Rows,
     coverage: Coverage,
@@ -1562,12 +1119,12 @@ struct CachedRows {
     restored: bool,
 }
 
+#[cfg(test)]
 fn search_cached(
     request: &Request,
-    prepared: Prepared,
+    plan: MatchPlan,
     query: &str,
     cached: CachedRows,
-    remote: bool,
     report: &mut Reporter<'_>,
 ) -> Option<Outcome> {
     let metadata = cached.metadata.as_deref();
@@ -1592,37 +1149,20 @@ fn search_cached(
         batch: &mut distribute,
         last_batch: report.last_batch,
     };
-    let mut outcome = match prepared {
-        Prepared::Name(plan) => rank_names(
-            request,
-            &plan,
-            query,
-            &cached.entries,
-            cached.delta.as_deref(),
-            &mut report,
-        )?,
-        Prepared::Content(query) => {
-            let mut search = ContentSearch::new(request, *query, remote);
-            match (&cached.entries, cached.delta.as_deref()) {
-                (Rows::Listing(entries), None) => search.list(entries, &mut report)?,
-                (rows, None) => search.list_rows(rows.iter(), &mut report)?,
-                (rows, Some(delta)) => {
-                    search.list_rows(merged_rows::merged_rows(rows.iter(), delta), &mut report)?;
-                }
-            }
-            search.outcome()
-        }
-    };
+    let mut outcome = rank_names(
+        request,
+        &plan,
+        query,
+        &cached.entries,
+        cached.delta.as_deref(),
+        &mut report,
+    )?;
     refresh(&mut outcome);
     outcome.coverage = cached.coverage;
     Some(outcome)
 }
 
-enum Prepared {
-    Name(MatchPlan),
-    Content(Box<content::Query>),
-}
-
+#[cfg(test)]
 fn entry_text<'a>(entry: &'a Entry, target: Target, root: Option<&Path>) -> Cow<'a, str> {
     if target == Target::Path {
         return path_text(&entry.path, root);
@@ -1642,6 +1182,7 @@ fn path_text<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, str> {
     }
 }
 
+#[cfg(test)]
 fn row_text<'a>(
     entry: RowRef<'a>,
     target: Target,
@@ -1681,20 +1222,29 @@ fn row_text<'a>(
     }
 }
 
+#[cfg(any(test, feature = "search-perf"))]
 fn scan_tree(
     root: &Path,
     options: ListingOptions,
     cancelled: &AtomicBool,
     visit: impl FnMut(usize, Entry),
 ) -> Option<Coverage> {
-    walk_tree(root, options, cancelled, None, visit)
+    walk_tree(
+        root,
+        options,
+        cancelled,
+        #[cfg(test)]
+        None,
+        visit,
+    )
 }
 
+#[cfg(any(test, feature = "search-perf"))]
 fn walk_tree(
     root: &Path,
     options: ListingOptions,
     cancelled: &AtomicBool,
-    path: Option<&path_query::AnchoredPath>,
+    #[cfg(test)] path: Option<&path_query::AnchoredPath>,
     mut visit: impl FnMut(usize, Entry),
 ) -> Option<Coverage> {
     let first = match open_tree_directory(root) {
@@ -1708,6 +1258,7 @@ fn walk_tree(
     // Keep only ancestor iterators, so a wide tree does not queue every directory path.
     while let Some(index) = directories.len().checked_sub(1) {
         let directory = &mut directories[index];
+        #[cfg(test)]
         let depth = index + 1;
         if cancelled.load(Ordering::Relaxed) {
             return None;
@@ -1728,6 +1279,7 @@ fn walk_tree(
                 continue;
             }
         };
+        #[cfg(test)]
         if path.is_some_and(|path| !path.accepts(depth, &item.file_name())) {
             continue;
         }
@@ -1741,13 +1293,20 @@ fn walk_tree(
         if !visible_tree_entry(&entry, options) {
             continue;
         }
-        if path.is_none_or(|path| path.descend(depth)) && tree_folder(&entry) {
+        #[cfg(test)]
+        let (descend, visit_entry) = (
+            path.is_none_or(|path| path.descend(depth)),
+            path.is_none_or(|path| path.visit(depth)),
+        );
+        #[cfg(not(test))]
+        let (descend, visit_entry) = (true, true);
+        if descend && tree_folder(&entry) {
             match fs::read_dir(&entry.path) {
                 Ok(directory) => directories.push(directory),
                 Err(error) => issues.record(&error),
             }
         }
-        if path.is_none_or(|path| path.visit(depth)) {
+        if visit_entry {
             visit(order, entry);
             order += 1;
         }
@@ -1755,6 +1314,7 @@ fn walk_tree(
     Some(issues.finish())
 }
 
+#[cfg(any(test, feature = "search-perf", not(windows)))]
 fn open_tree_directory(path: &Path) -> io::Result<fs::ReadDir> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
@@ -1777,13 +1337,16 @@ fn tree_folder(entry: &Entry) -> bool {
 }
 
 #[derive(Default)]
+#[cfg(any(test, feature = "search-perf"))]
 struct TreeReadIssues {
     denied: usize,
     failures: usize,
     first_failure: Option<String>,
 }
 
+#[cfg(any(test, feature = "search-perf"))]
 impl TreeReadIssues {
+    #[cfg(test)]
     fn merge(&mut self, other: Self) {
         self.denied += other.denied;
         self.failures += other.failures;
@@ -1816,6 +1379,7 @@ impl TreeReadIssues {
     }
 }
 
+#[cfg(any(test, feature = "search-perf"))]
 fn read_error_label(error: &io::Error) -> String {
     if error.kind() == io::ErrorKind::PermissionDenied {
         "アクセス権がありません".into()
@@ -1824,6 +1388,7 @@ fn read_error_label(error: &io::Error) -> String {
     }
 }
 
+#[cfg(test)]
 fn rank_tree(
     request: &Request,
     plan: &MatchPlan,
@@ -1894,6 +1459,7 @@ fn rank_tree(
     })
 }
 
+#[cfg(test)]
 struct NameSearch<'a> {
     request: &'a Request,
     plan: &'a MatchPlan,
@@ -1902,6 +1468,7 @@ struct NameSearch<'a> {
     pool: Option<&'a rayon::ThreadPool>,
 }
 
+#[cfg(test)]
 impl NameSearch<'_> {
     fn outcome(&self, top: &Top<usize>) -> Outcome {
         Outcome {
@@ -2092,6 +1659,7 @@ impl NameSearch<'_> {
     }
 }
 
+#[cfg(test)]
 fn rank_names(
     request: &Request,
     plan: &MatchPlan,
@@ -2138,6 +1706,7 @@ fn rank_names(
     rank_indexed(&work, query, index.as_deref(), report)
 }
 
+#[cfg(test)]
 fn rank_indexed(
     work: &NameSearch<'_>,
     query: &str,
@@ -2179,7 +1748,7 @@ fn rank_indexed(
         } = work.plan
     {
         let folded = if *match_case {
-            Cow::Owned(name_index::folded(query))
+            Cow::Owned(name_text::folded(query))
         } else {
             Cow::Borrowed(comparable.as_str())
         };
@@ -2196,7 +1765,7 @@ fn rank_indexed(
 
         for term in terms {
             let folded_term = if *match_case {
-                Cow::Owned(name_index::folded(term))
+                Cow::Owned(name_text::folded(term))
             } else {
                 Cow::Borrowed(term.as_str())
             };
@@ -2232,174 +1801,6 @@ fn rank_indexed(
         )?;
     }
     work.finish(top)
-}
-
-struct ContentSearch<'a> {
-    request: &'a Request,
-    query: content::Query,
-    remote: bool,
-    best: Top<(Entry, Preview)>,
-    skipped: usize,
-}
-
-impl<'a> ContentSearch<'a> {
-    fn new(request: &'a Request, query: content::Query, remote: bool) -> Self {
-        Self {
-            request,
-            query,
-            remote,
-            best: Top::new(),
-            skipped: 0,
-        }
-    }
-
-    fn match_entry(&self, entry: &Entry) -> Result<Option<Preview>, content::ContentError> {
-        if self.request.cancelled.load(Ordering::Relaxed)
-            || entry.kind == EntryKind::Directory
-            || !self.request.spec.filter.matches(entry)
-        {
-            return Ok(None);
-        }
-        self.query.search(entry, &self.request.cancelled)
-    }
-
-    fn wave(
-        &mut self,
-        start: usize,
-        entries: &[impl Borrow<Entry> + Sync],
-        report: &mut Reporter<'_>,
-    ) -> Option<()> {
-        if self.request.cancelled.load(Ordering::Relaxed) {
-            return None;
-        }
-        let matches: Vec<_> = if self.remote {
-            let _slot = REMOTE_CONTENT.lock().unwrap();
-            entries
-                .iter()
-                .map(|entry| self.match_entry(entry.borrow()))
-                .collect()
-        } else if entries.len() > 1
-            && let Some(pool) = LOCAL_CONTENT.as_ref()
-        {
-            pool.install(|| {
-                entries
-                    .par_iter()
-                    .map(|entry| self.match_entry(entry.borrow()))
-                    .collect()
-            })
-        } else {
-            entries
-                .iter()
-                .map(|entry| self.match_entry(entry.borrow()))
-                .collect()
-        };
-        if self.request.cancelled.load(Ordering::Relaxed) {
-            return None;
-        }
-        let mut changed = false;
-        for (offset, matched) in matches.into_iter().enumerate() {
-            match matched {
-                Ok(Some(preview)) if self.best.len() < RESULT_LIMIT => {
-                    let rank = Rank {
-                        tier: 0,
-                        score: 0,
-                        index: Reverse(RowOrder::base(start + offset)),
-                    };
-                    self.best
-                        .insert(rank, (entries[offset].borrow().clone(), preview));
-                    changed = true;
-                }
-                Err(_) => self.skipped += 1,
-                _ => {}
-            }
-        }
-        (report.progress)(start + entries.len());
-        if changed {
-            report.batch(|| self.outcome());
-        }
-        Some(())
-    }
-
-    fn list(&mut self, entries: &[Entry], report: &mut Reporter<'_>) -> Option<()> {
-        let first_size = entries.len().min(if self.remote { 1 } else { LOCAL_READS });
-        let (first, remaining) = entries.split_at(first_size);
-        if !first.is_empty() {
-            self.wave(0, first, report)?;
-        }
-        let size = if self.remote { 1 } else { CONTENT_BATCH };
-        for (chunk, batch) in remaining.chunks(size).enumerate() {
-            self.wave(first_size + chunk * size, batch, report)?;
-        }
-        Some(())
-    }
-
-    fn list_rows<'row>(
-        &mut self,
-        mut rows: impl Iterator<Item = RowRef<'row>>,
-        report: &mut Reporter<'_>,
-    ) -> Option<()> {
-        let mut batch = Vec::with_capacity(CONTENT_BATCH);
-        let mut offset = 0;
-        let mut count = if self.remote { 1 } else { LOCAL_READS };
-        loop {
-            batch.extend(rows.by_ref().take(count).map(|row| {
-                row.as_entry()
-                    .map_or_else(|| Cow::Owned(row.to_entry()), Cow::Borrowed)
-            }));
-            if batch.is_empty() {
-                return Some(());
-            }
-            self.wave(offset, &batch, report)?;
-            offset += batch.len();
-            batch.clear();
-            if !self.remote {
-                count = CONTENT_BATCH;
-            }
-        }
-    }
-
-    fn tree(&mut self, report: &mut Reporter<'_>) -> Option<Outcome> {
-        let Source::Tree { root, options } = &self.request.source else {
-            return None;
-        };
-        let mut wave_size = if self.remote { 1 } else { LOCAL_READS };
-        let mut wave = Vec::with_capacity(CONTENT_BATCH);
-        let mut start = 0;
-        let coverage = scan_tree(root, *options, &self.request.cancelled, |index, entry| {
-            if wave.is_empty() {
-                start = index;
-            }
-            wave.push(entry);
-            if wave.len() == wave_size {
-                let _ = self.wave(start, &wave, report);
-                wave.clear();
-                if !self.remote {
-                    wave_size = CONTENT_BATCH;
-                }
-            }
-        })?;
-        if !wave.is_empty() {
-            self.wave(start, &wave, report)?;
-        }
-        let mut result = self.outcome();
-        result.coverage = coverage;
-        Some(result)
-    }
-
-    fn outcome(&self) -> Outcome {
-        let mut entries = Vec::with_capacity(self.best.len());
-        let mut previews = HashMap::with_capacity(self.best.len());
-        for (entry, preview) in self.best.ordered() {
-            entries.push(entry.clone());
-            previews.insert(entry.path.clone(), preview.clone());
-        }
-        Outcome {
-            entries,
-            previews,
-            skipped: self.skipped,
-            ..Outcome::default()
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2545,7 +1946,7 @@ impl MatchPlan {
         let query = if options.match_case {
             query.to_owned()
         } else {
-            name_index::folded(query)
+            name_text::folded(query)
         };
         let mut terms = query
             .split_whitespace()
@@ -2679,10 +2080,12 @@ impl<T, Priority: Ord> Top<T, Priority> {
         }
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.best.len()
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.best.is_empty()
     }
@@ -2702,6 +2105,7 @@ impl<T, Priority: Ord> Top<T, Priority> {
             .map(|Reverse(item)| item.value)
     }
 
+    #[cfg(test)]
     fn ordered(&self) -> Vec<&T> {
         let mut ranked: Vec<_> = self.best.iter().map(|Reverse(item)| item).collect();
         ranked.sort_unstable_by(|left, right| right.rank.cmp(&left.rank));
@@ -2712,6 +2116,34 @@ impl<T, Priority: Ord> Top<T, Priority> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_requests_report_unavailable_scope_for_direct_and_nested_search() {
+        let (search, events) = start();
+        let key = RequestKey {
+            view: 6,
+            generation: 1,
+        };
+        for (generation, target, nested) in [(1, Target::Name, false), (2, Target::Path, true)] {
+            search.request_with_spec(
+                key,
+                generation,
+                "Cargo.toml".into(),
+                Options::default(),
+                Spec {
+                    target,
+                    ..Spec::default()
+                },
+                PathBuf::from("."),
+                nested,
+                ListingOptions::default(),
+            );
+            let result = finished(&events);
+            assert_eq!(result.query_generation, generation);
+            assert!(result.entries.is_empty());
+            assert!(result.coverage.warning.unwrap().contains("NTFS"));
+        }
+    }
 
     #[test]
     fn mft_inventory_memory_is_reserved_from_existing_candidate_budget() {
@@ -2762,7 +2194,7 @@ mod tests {
     }
 
     fn perform(request: &Request, mut progress: impl FnMut(usize)) -> Option<Outcome> {
-        execute(
+        execute_legacy(
             request,
             false,
             false,
@@ -3167,10 +2599,7 @@ mod tests {
                 .expect("the worker must return a result")
             {
                 Event::Finished(result) => return result,
-                Event::Progress { .. }
-                | Event::Batch(_)
-                | Event::DiskBatch(_)
-                | Event::ScopeChanged(_) => continue,
+                Event::Progress { .. } | Event::ScopeChanged(_) => continue,
             }
         }
     }
@@ -3204,7 +2633,7 @@ mod tests {
         };
         let result = search_cached(
             &request,
-            Prepared::Name(plan),
+            plan,
             "report",
             CachedRows {
                 entries: Rows::Listing(entries.clone()),
@@ -3213,7 +2642,6 @@ mod tests {
                 delta: None,
                 restored: false,
             },
-            false,
             &mut Reporter {
                 progress: &mut |_| {},
                 batch: &mut |_| {},

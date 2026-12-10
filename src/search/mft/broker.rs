@@ -3,6 +3,7 @@
 //! a candidate path leaves the worker.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     ffi::{OsStr, OsString},
     io,
@@ -34,7 +35,10 @@ use windows::{
                 COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateGuid, CoInitializeEx,
                 CoUninitialize,
             },
-            Pipes::{ConnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
+            Pipes::{
+                ConnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+                PeekNamedPipe,
+            },
             Threading::{
                 GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
@@ -53,10 +57,9 @@ use windows::{
 };
 
 use crate::{
-    browser::ListingOptions,
+    browser::{EntryKind, ListingOptions},
     search::{
-        INDEX_MEMORY_PRESETS_MIB, MAX_DISK_INDEX_GIB, RESULT_LIMIT, disk_index,
-        mft_resident_budget_mib, preview_index,
+        Filter, INDEX_MEMORY_PRESETS_MIB, MAX_DISK_INDEX_GIB, Options, RESULT_LIMIT, disk_index,
     },
     startup,
 };
@@ -64,10 +67,13 @@ use crate::{
 use super::{indexed, native, verification::ExactMatch};
 
 const WORKER: &str = "--search-mft-worker";
-const READY: &[u8; 4] = b"MFR6";
-const QUERY: &[u8; 4] = b"MFQ6";
+const READY: &[u8; 4] = b"MFR7";
+const QUERY: &[u8; 4] = b"MFQ7";
+const CLEAR: &[u8; 4] = b"MFC7";
+const CANCEL: &[u8; 4] = b"MFX7";
+const QUERY_POLL: Duration = Duration::from_millis(2);
+const CANCEL_GRACE: Duration = Duration::from_millis(250);
 const END: u8 = 0;
-const PATH: u8 = 1;
 const EXACT_COMPLETE: u8 = 4;
 const EXACT_PREPARED: u8 = 3;
 #[cfg(any(test, feature = "search-perf"))]
@@ -82,21 +88,22 @@ const INDEX_PATH_REQUEST: u8 = 6 << 3;
 const MIB: u64 = 1_024 * 1_024;
 const INDEX_BUILD_TIME: Duration = Duration::from_secs(45);
 const MAX_PATH_UNITS: usize = 32_767;
-const MAX_LITERAL_BYTES: usize = 1_024;
+const MAX_LITERAL_BYTES: usize = 16 * 1_024;
+const INDEX_QUERY_TIME: Duration = Duration::from_secs(60);
+const FILTER_HEADER: usize = 6;
+const MAX_FILTER_BYTES: usize = 1_024;
 const REQUEST_HEADER: usize = QUERY.len() + 5 + 2 * size_of::<u32>();
 const MAX_WATCH_STAMP: usize = 512;
 const MAX_REQUEST_BYTES: usize =
-    REQUEST_HEADER + MAX_PATH_UNITS * 2 + MAX_LITERAL_BYTES + MAX_WATCH_STAMP;
+    REQUEST_HEADER + MAX_PATH_UNITS * 2 + MAX_LITERAL_BYTES + FILTER_HEADER + MAX_FILTER_BYTES;
 const MAX_REPLY_BYTES: usize = 1 + MAX_PATH_UNITS * 2;
 const EXACT_REPLY_HEADER: usize = 1 + size_of::<u16>();
 const EXACT_MATCH_HEADER: usize = size_of::<u16>() + 2 * size_of::<u64>();
 const READY_TIMEOUT_MS: u32 = 5_000;
-const REQUEST_TIME: Duration = Duration::from_millis(1_700);
+#[cfg(feature = "search-perf")]
 const EXACT_REQUEST_TIME: Duration = Duration::from_millis(825);
 #[cfg(feature = "search-perf")]
 const PREPARE_EXACT_TIME: Duration = Duration::from_secs(30);
-#[cfg(feature = "search-perf")]
-const PREPARE_REPLY_TIME: Duration = Duration::from_secs(32);
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static CONNECTING: AtomicBool = AtomicBool::new(false);
@@ -117,39 +124,6 @@ impl Session {
         }
         self.epoch == EPOCH.load(Ordering::Acquire)
             && unsafe { WaitForSingleObject(startup::raw(&self.child), 0) } == WAIT_TIMEOUT
-    }
-
-    fn query(
-        &self,
-        request: &[u8],
-        stop: impl Fn() -> bool,
-        mut visit: impl FnMut(PathBuf) -> bool,
-    ) -> io::Result<()> {
-        let Ok(_exchange) = self.exchange.try_lock() else {
-            return Ok(());
-        };
-        if stop() || !self.active() {
-            return Ok(());
-        }
-        let pipe = startup::raw(&self.pipe);
-        startup::write(pipe, request)?;
-        let mut reply = vec![0; MAX_REPLY_BYTES];
-        let mut more = true;
-        loop {
-            let size = startup::read(pipe, &mut reply)?;
-            match reply.get(..size) {
-                Some([END]) => return Ok(()),
-                Some([PATH, path @ ..]) if more => {
-                    let path = decode_path(path).filter(|path| valid_relative(path));
-                    let Some(path) = path else {
-                        return Err(protocol_error());
-                    };
-                    more = !stop() && self.active() && visit(path);
-                    startup::write(pipe, &[u8::from(more)])?;
-                }
-                _ => return Err(protocol_error()),
-            }
-        }
     }
 
     fn single_reply<T>(
@@ -193,6 +167,73 @@ impl Session {
             return Ok(None);
         }
         Ok(Some(result))
+    }
+
+    fn index_reply(
+        &self,
+        request: &[u8],
+        stop: &dyn Fn() -> bool,
+        reply: &mut [u8],
+        deadline: Instant,
+    ) -> io::Result<Option<Vec<ExactMatch>>> {
+        let Ok(_exchange) = self.exchange.try_lock() else {
+            return Ok(None);
+        };
+        if stop() || !self.active() || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let pipe = startup::raw(&self.pipe);
+        let result = (|| {
+            write_index_frame(pipe, request)?;
+            loop {
+                if pipe_ready(pipe)? {
+                    let size = startup::read(pipe, reply)?;
+                    let rows = decode_exact_reply(reply.get(..size).ok_or_else(protocol_error)?)?;
+                    return Ok(if stop() || Instant::now() >= deadline {
+                        None
+                    } else {
+                        rows
+                    });
+                }
+                if stop() || Instant::now() >= deadline {
+                    write_index_frame(pipe, CANCEL)?;
+                    let drain_by = Instant::now() + CANCEL_GRACE;
+                    while Instant::now() < drain_by {
+                        if pipe_ready(pipe)? {
+                            let size = startup::read(pipe, reply)?;
+                            decode_exact_reply(reply.get(..size).ok_or_else(protocol_error)?)?;
+                            return Ok(None);
+                        }
+                        std::thread::sleep(QUERY_POLL);
+                    }
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(QUERY_POLL);
+            }
+        })();
+        if result.is_err() {
+            self.usable.store(false, Ordering::Release);
+        }
+        result
+    }
+}
+
+fn pipe_ready(pipe: HANDLE) -> io::Result<bool> {
+    let mut available = 0;
+    unsafe {
+        PeekNamedPipe(pipe, None, 0, None, Some(&mut available), None)?;
+    }
+    Ok(available > 0)
+}
+
+fn write_index_frame(pipe: HANDLE, frame: &[u8]) -> io::Result<()> {
+    let written = startup::overlapped(pipe, Some(100), |state| unsafe {
+        WriteFile(pipe, Some(frame), None, Some(state))
+    })?;
+    if written == frame.len() {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::WriteZero.into())
     }
 }
 
@@ -251,34 +292,6 @@ pub(in crate::search) fn release_access() {
     drop(retired);
 }
 
-pub(super) fn candidates(
-    root: &Path,
-    options: ListingOptions,
-    literal: &str,
-    ignore_case: bool,
-    stop: impl Fn() -> bool,
-    visit: impl FnMut(PathBuf) -> bool,
-) -> bool {
-    let Some(session) = current_session() else {
-        return false;
-    };
-    let Some(request) = encode_request(
-        root,
-        literal,
-        ignore_case,
-        options,
-        mft_resident_budget_mib(),
-        QueryKind::Preview,
-    ) else {
-        return true;
-    };
-    if session.query(&request, stop, visit).is_ok() && session.active() {
-        return true;
-    }
-    retire_session(&session);
-    false
-}
-
 pub(super) fn prepare_indexed(
     root: &Path,
     options: ListingOptions,
@@ -317,124 +330,108 @@ pub(super) fn prepare_indexed(
     }
 }
 
-pub(super) fn indexed_candidate(
-    root: &Path,
-    options: ListingOptions,
-    query: &str,
-    match_case: bool,
-    path: bool,
-    deadline: Instant,
-    stop: &dyn Fn() -> bool,
-) -> Option<Vec<ExactMatch>> {
-    request_exact(
-        root,
-        options,
-        query,
-        !match_case,
-        deadline,
-        stop,
-        if path {
-            QueryKind::IndexPath
-        } else {
-            QueryKind::Index
-        },
-    )
-}
-
-#[cfg(feature = "search-perf")]
-pub(super) fn exact_candidate(
-    root: &Path,
-    options: ListingOptions,
-    term: &str,
-    ignore_case: bool,
-    deadline: Instant,
-    stop: impl Fn() -> bool,
-) -> Option<Vec<ExactMatch>> {
-    request_exact(
-        root,
-        options,
-        term,
-        ignore_case,
-        deadline,
-        stop,
-        QueryKind::Exact,
-    )
-}
-
-#[cfg(feature = "search-perf")]
-pub(super) fn prepare_exact(root: &Path, options: ListingOptions, stop: impl Fn() -> bool) -> bool {
-    let Some(session) = current_session() else {
-        return false;
-    };
-    let Some(request) = encode_request(
-        root,
-        "",
-        false,
-        options,
-        mft_resident_budget_mib(),
-        QueryKind::PrepareExact,
-    ) else {
-        return false;
-    };
-    match session.single_reply(
-        &request,
-        &stop,
+pub(super) fn clear_index() -> io::Result<()> {
+    let session = current_session().ok_or_else(permission_error)?;
+    let reply = session.single_reply(
+        CLEAR,
+        &|| false,
         &mut [0],
-        Instant::now() + PREPARE_REPLY_TIME,
+        Instant::now() + Duration::from_secs(5),
         decode_prepare_reply,
-    ) {
-        Ok(prepared) if session.active() => prepared.unwrap_or(false),
-        _ => {
-            retire_session(&session);
-            false
-        }
+    )?;
+    match reply {
+        Some(true) => Ok(()),
+        Some(false) => Err(io::Error::other("MFT 索引を消去できません")),
+        None => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "MFT 索引は別の処理で使用中",
+        )),
     }
 }
 
-#[cfg(feature = "search-perf")]
-pub(super) fn prepared_exact_candidate(
+pub(super) fn indexed_candidate(
     root: &Path,
-    options: ListingOptions,
-    term: &str,
-    ignore_case: bool,
+    listing: ListingOptions,
+    spec: indexed::Query<'_>,
     deadline: Instant,
-    stop: impl Fn() -> bool,
-) -> Option<Vec<ExactMatch>> {
-    request_exact(
-        root,
-        options,
-        term,
-        ignore_case,
-        deadline,
-        stop,
-        QueryKind::PreparedExact,
-    )
-}
-
-fn request_exact(
-    root: &Path,
-    options: ListingOptions,
-    term: &str,
-    ignore_case: bool,
-    deadline: Instant,
-    stop: impl Fn() -> bool,
-    kind: QueryKind,
+    stop: &dyn Fn() -> bool,
 ) -> Option<Vec<ExactMatch>> {
     let session = current_session()?;
-    let memory = if matches!(kind, QueryKind::Index | QueryKind::IndexPath) {
-        indexed::memory_mib()
-    } else {
-        0
-    };
-    let request = encode_request(root, term, ignore_case, options, memory, kind)?;
+    let request = encode_index_request(root, listing, spec, indexed::memory_mib())?;
     let mut reply = vec![0; MAX_REPLY_BYTES];
-    match session.single_reply(&request, &stop, &mut reply, deadline, decode_exact_reply) {
-        Ok(result) if session.active() => result.flatten(),
+    match session.index_reply(&request, stop, &mut reply, deadline) {
+        Ok(result) if session.active() => result,
         _ => {
             retire_session(&session);
             None
         }
     }
+}
+
+fn encode_index_request(
+    root: &Path,
+    listing: ListingOptions,
+    spec: indexed::Query<'_>,
+    memory: u32,
+) -> Option<Vec<u8>> {
+    let kind = if spec.path {
+        QueryKind::IndexPath
+    } else {
+        QueryKind::Index
+    };
+    let mut request = encode_request(
+        root,
+        spec.text,
+        !spec.options.match_case,
+        listing,
+        memory,
+        kind,
+    )?;
+    let extension = spec.filter.extension.as_deref().unwrap_or_default();
+    if extension.len() > MAX_FILTER_BYTES || extension.contains('\0') {
+        return None;
+    }
+    let flags = u8::from(spec.nested)
+        | (u8::from(spec.options.regex) << 1)
+        | (u8::from(spec.options.whole_word) << 2);
+    let kind = match spec.filter.kind {
+        None => 0,
+        Some(EntryKind::Directory) => 1,
+        Some(EntryKind::File) => 2,
+        Some(EntryKind::Other) => 3,
+    };
+    request.extend_from_slice(&[flags, kind]);
+    request.extend_from_slice(&spec.filter.required_attributes.to_le_bytes());
+    request.extend_from_slice(extension.as_bytes());
+    Some(request)
+}
+
+fn decode_index_filter(bytes: &[u8]) -> Option<(Options, Filter, bool)> {
+    let (header, extension) = bytes.split_first_chunk::<FILTER_HEADER>()?;
+    let [flags, kind, a, b, c, d] = *header;
+    if flags & !7 != 0 || extension.len() > MAX_FILTER_BYTES || extension.contains(&0) {
+        return None;
+    }
+    let extension = std::str::from_utf8(extension).ok()?;
+    Some((
+        Options {
+            match_case: false,
+            regex: flags & 2 != 0,
+            whole_word: flags & 4 != 0,
+        },
+        Filter {
+            extension: (!extension.is_empty()).then(|| extension.to_owned()),
+            kind: match kind {
+                0 => None,
+                1 => Some(EntryKind::Directory),
+                2 => Some(EntryKind::File),
+                3 => Some(EntryKind::Other),
+                _ => return None,
+            },
+            required_attributes: u32::from_le_bytes([a, b, c, d]),
+        },
+        flags & 1 != 0,
+    ))
 }
 
 fn retire_session(session: &Arc<Session>) {
@@ -576,7 +573,17 @@ fn serve(parent: u32, nonce: &str) -> io::Result<()> {
         let length = startup::overlapped(pipe_handle, None, |state| unsafe {
             ReadFile(pipe_handle, Some(&mut buffer), None, Some(state))
         })?;
-        let request = decode_request(&buffer[..length]).ok_or_else(protocol_error)?;
+        let frame = buffer.get(..length).ok_or_else(protocol_error)?;
+        if frame == CANCEL {
+            continue;
+        }
+        if frame == CLEAR {
+            indexed::clear();
+            let cleared = indexed::clear_storage().is_ok();
+            startup::write(pipe_handle, &[if cleared { EXACT_PREPARED } else { END }])?;
+            continue;
+        }
+        let request = decode_request(frame).ok_or_else(protocol_error)?;
         serve_query(pipe_handle, gui, &gui_token, request)?;
     }
 }
@@ -588,8 +595,9 @@ fn serve_query(
     request: Request<'_>,
 ) -> io::Result<()> {
     let wait = match request.kind {
-        QueryKind::Preview => REQUEST_TIME,
-        QueryKind::Index | QueryKind::IndexPath => EXACT_REQUEST_TIME,
+        #[cfg(test)]
+        QueryKind::Preview => INDEX_QUERY_TIME,
+        QueryKind::Index | QueryKind::IndexPath => INDEX_QUERY_TIME,
         QueryKind::PrepareIndex => INDEX_BUILD_TIME,
         #[cfg(feature = "search-perf")]
         QueryKind::Exact | QueryKind::PreparedExact => EXACT_REQUEST_TIME,
@@ -597,8 +605,23 @@ fn serve_query(
         QueryKind::PrepareExact => PREPARE_EXACT_TIME,
     };
     let deadline = Instant::now() + wait;
-    let stop =
-        || Instant::now() >= deadline || unsafe { WaitForSingleObject(gui, 0) } != WAIT_TIMEOUT;
+    let interactive = matches!(request.kind, QueryKind::Index | QueryKind::IndexPath);
+    let next_poll = Cell::new(Instant::now());
+    let cancelled = Cell::new(false);
+    let stop = || {
+        let now = Instant::now();
+        if now >= deadline
+            || cancelled.get()
+            || unsafe { WaitForSingleObject(gui, 0) } != WAIT_TIMEOUT
+        {
+            return true;
+        }
+        if interactive && now >= next_poll.get() {
+            next_poll.set(now + QUERY_POLL);
+            cancelled.set(pipe_ready(pipe).unwrap_or(true));
+        }
+        cancelled.get()
+    };
     if request.kind == QueryKind::PrepareIndex {
         let ready = indexed::prepare(
             &request.root,
@@ -625,8 +648,10 @@ fn serve_query(
             request.options,
             indexed::Query {
                 text: request.literal,
-                match_case: !request.ignore_case,
+                options: request.query_options,
+                filter: &request.filter,
                 path: request.kind == QueryKind::IndexPath,
+                nested: request.nested,
             },
             indexed::Budget {
                 memory: request.resident_budget,
@@ -668,45 +693,7 @@ fn serve_query(
         let reply = encode_exact_reply(if stop() { None } else { result.as_deref() });
         return startup::write(pipe, &reply);
     }
-    let mut failure = None;
-    native::candidates(
-        &request.root,
-        request.options,
-        request.literal,
-        request.ignore_case,
-        request.resident_budget,
-        stop,
-        |relative, identity| {
-            let matches = match Impersonation::new(token) {
-                Ok(_as_gui) => preview_index::verify_mft_identified(
-                    &request.root,
-                    &relative,
-                    request.options,
-                    &stop,
-                    identity,
-                )
-                .is_some(),
-                Err(error) => {
-                    failure = Some(error);
-                    return false;
-                }
-            };
-            if !matches {
-                return !stop();
-            }
-            match send_path(pipe, &relative) {
-                Ok(more) => more && !stop(),
-                Err(error) => {
-                    failure = Some(error);
-                    false
-                }
-            }
-        },
-    );
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    startup::write(pipe, &[END])
+    Err(protocol_error())
 }
 
 fn decode_prepare_reply(frame: &[u8]) -> io::Result<bool> {
@@ -800,26 +787,6 @@ fn decode_exact_reply(frame: &[u8]) -> io::Result<Option<Vec<ExactMatch>>> {
         return Err(protocol_error());
     }
     Ok(Some(matches))
-}
-
-fn send_path(pipe: HANDLE, relative: &Path) -> io::Result<bool> {
-    let mut result = Vec::with_capacity(1 + relative.as_os_str().len() * 2);
-    result.push(PATH);
-    result.extend(
-        relative
-            .as_os_str()
-            .encode_wide()
-            .flat_map(u16::to_le_bytes),
-    );
-    if result.len() > MAX_REPLY_BYTES {
-        return Ok(true);
-    }
-    startup::write(pipe, &result)?;
-    let mut answer = [0; 1];
-    if startup::read(pipe, &mut answer)? != 1 || answer[0] > 1 {
-        return Err(protocol_error());
-    }
-    Ok(answer[0] == 1)
 }
 
 fn open_token(process: HANDLE, rights: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
@@ -994,6 +961,7 @@ fn permission_error() -> io::Error {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueryKind {
+    #[cfg(test)]
     Preview,
     Index,
     IndexPath,
@@ -1009,6 +977,7 @@ enum QueryKind {
 impl QueryKind {
     fn from_flags(flags: u8) -> Option<Self> {
         match flags & !7 {
+            #[cfg(test)]
             0 => Some(Self::Preview),
             INDEX_REQUEST => Some(Self::Index),
             INDEX_PATH_REQUEST => Some(Self::IndexPath),
@@ -1025,6 +994,7 @@ impl QueryKind {
 
     fn flag(self) -> u8 {
         match self {
+            #[cfg(test)]
             Self::Preview => 0,
             Self::Index => INDEX_REQUEST,
             Self::IndexPath => INDEX_PATH_REQUEST,
@@ -1040,12 +1010,9 @@ impl QueryKind {
 
     fn valid_body(self, literal: &str, resident_budget: usize, ignore_case: bool) -> bool {
         match self {
+            #[cfg(test)]
             Self::Preview => !literal.is_empty() && !literal.contains('\0'),
-            Self::Index | Self::IndexPath => {
-                resident_budget > 0
-                    && literal.split_whitespace().next().is_some()
-                    && !literal.contains('\0')
-            }
+            Self::Index | Self::IndexPath => resident_budget > 0 && !literal.contains('\0'),
             Self::PrepareIndex => literal.is_empty() && resident_budget > 0 && !ignore_case,
             #[cfg(feature = "search-perf")]
             Self::Exact | Self::PreparedExact => resident_budget == 0 && valid_exact_term(literal),
@@ -1058,12 +1025,16 @@ impl QueryKind {
 struct Request<'a> {
     root: PathBuf,
     literal: &'a str,
+    #[cfg(any(test, feature = "search-perf"))]
     ignore_case: bool,
     options: ListingOptions,
     resident_budget: usize,
     kind: QueryKind,
     disk_budget: u64,
     watch_stamp: &'a [u8],
+    query_options: Options,
+    filter: Filter,
+    nested: bool,
 }
 
 pub(super) fn resident_budget_bytes(mib: u32) -> Option<usize> {
@@ -1134,24 +1105,36 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
         return None;
     }
     let (path, literal) = payload.split_at_checked(count * 2)?;
-    let (literal, watch_stamp) = literal.split_at_checked(literal_bytes)?;
-    if (!watch_stamp.is_empty() && kind != QueryKind::PrepareIndex)
-        || watch_stamp.len() > MAX_WATCH_STAMP
-    {
-        return None;
-    }
+    let (literal, trailer) = literal.split_at_checked(literal_bytes)?;
+    let (mut query_options, filter, nested, watch_stamp) = match kind {
+        QueryKind::Index | QueryKind::IndexPath => {
+            let (options, filter, nested) = decode_index_filter(trailer)?;
+            (options, filter, nested, &[][..])
+        }
+        QueryKind::PrepareIndex if trailer.len() <= MAX_WATCH_STAMP => {
+            (Options::default(), Filter::default(), true, trailer)
+        }
+        _ if trailer.is_empty() => (Options::default(), Filter::default(), true, &[][..]),
+        _ => return None,
+    };
     let root = decode_path(path)?;
     if !root.is_absolute() {
         return None;
     }
     let literal = std::str::from_utf8(literal).ok()?;
     let ignore_case = *flags & 1 != 0;
-    if !kind.valid_body(literal, resident_budget, ignore_case) {
+    query_options.match_case = !ignore_case;
+    if !kind.valid_body(literal, resident_budget, ignore_case)
+        || (matches!(kind, QueryKind::Index | QueryKind::IndexPath)
+            && literal.is_empty()
+            && filter.is_empty())
+    {
         return None;
     }
     Some(Request {
         root,
         literal,
+        #[cfg(any(test, feature = "search-perf"))]
         ignore_case,
         options: ListingOptions {
             show_hidden: *flags & 2 != 0,
@@ -1162,6 +1145,9 @@ fn decode_request(bytes: &[u8]) -> Option<Request<'_>> {
         kind,
         disk_budget: u64::from(disk_mib) * MIB,
         watch_stamp,
+        query_options,
+        filter,
+        nested,
     })
 }
 
@@ -1354,8 +1340,23 @@ mod tests {
             (QueryKind::IndexPath, "name"),
             (QueryKind::PrepareIndex, ""),
         ] {
-            let mut request =
-                encode_request(root, literal, false, options, u32::MAX, kind).unwrap();
+            let mut request = if matches!(kind, QueryKind::Index | QueryKind::IndexPath) {
+                encode_index_request(
+                    root,
+                    options,
+                    indexed::Query {
+                        text: literal,
+                        options: Options::default(),
+                        filter: &Filter::default(),
+                        nested: true,
+                        path: kind == QueryKind::IndexPath,
+                    },
+                    u32::MAX,
+                )
+                .unwrap()
+            } else {
+                encode_request(root, literal, false, options, u32::MAX, kind).unwrap()
+            };
             let disk_field = REQUEST_HEADER - 2 * size_of::<u32>();
             request[disk_field..disk_field + size_of::<u32>()]
                 .copy_from_slice(&17_u32.to_le_bytes());
@@ -1363,6 +1364,42 @@ mod tests {
             assert_eq!(decoded.resident_budget, usize::MAX);
             assert_eq!(decoded.disk_budget, 17 * MIB);
         }
+    }
+
+    #[test]
+    fn mft_broker_round_trips_direct_path_regex_options_and_filters() {
+        let filter = Filter {
+            extension: Some("txt".into()),
+            kind: Some(EntryKind::File),
+            required_attributes: 32,
+        };
+        let options = Options {
+            match_case: true,
+            whole_word: true,
+            regex: true,
+        };
+        let request = encode_index_request(
+            Path::new(r"C:\scope"),
+            ListingOptions::default(),
+            indexed::Query {
+                text: "",
+                options,
+                filter: &filter,
+                path: true,
+                nested: false,
+            },
+            u32::MAX,
+        )
+        .unwrap();
+        let read = decode_request(&request).unwrap();
+        assert_eq!(read.kind, QueryKind::IndexPath);
+        assert_eq!(read.filter, filter);
+        assert_eq!(read.query_options, options);
+        assert!(!read.nested);
+        let mut invalid = request;
+        let trailer = invalid.len() - "txt".len() - FILTER_HEADER;
+        invalid[trailer] |= 1 << 7;
+        assert!(decode_request(&invalid).is_none());
     }
 
     #[test]
@@ -1478,7 +1515,7 @@ mod tests {
         for malformed in [
             vec![],
             vec![EXACT_COMPLETE],
-            vec![PATH],
+            vec![1], // Legacy preview reply.
             vec![EXACT_PREPARED, 0],
             vec![END, 0],
         ] {
@@ -1525,7 +1562,7 @@ mod tests {
         for invalid in [
             Vec::new(),
             vec![END, 0],
-            vec![PATH, b'x', 0],
+            vec![1, b'x', 0], // Legacy preview reply.
             vec![EXACT_PREPARED],
             vec![2],          // MFQ4 empty response.
             vec![2, b'x', 0], // MFQ4 path response.

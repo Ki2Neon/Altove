@@ -81,9 +81,9 @@ if ($List) {
     'AddressClickMode   クリック時の末尾入力とショートカットの全選択を検証'
     'LoadingProgress    フォルダー、検索、画像の進捗バーと完了後の消去を検証'
     'AppIcon            Altove 本体の二色アイコン、設定の反映と保存を検証'
-    'SearchTargets      名前・パス・本文切替、文書と孫階層の自動更新を検証'
+    'SearchTargets      名前・パスの切替と孫階層の自動更新を検証'
     'SearchIndexMemory  検索索引のメモリ上限を設定検索から変更し、再起動後の保持を検証'
-    'SearchBackend      MFT の権限確認を拒否した場合の自動切替、保存、標準権限時の検索を検証'
+    'SearchBackend      MFT 権限の未取得と模擬拒否時の検索状態を検証'
     'CDriveSearchRender C:\ の検索で文字入力から確定結果の描画までを計測'
     return
 }

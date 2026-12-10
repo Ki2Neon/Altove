@@ -23,6 +23,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_NOTIFY_EXTENDED_INFORMATION,
     ReadDirectoryChangesExW, ReadDirectoryNotifyExtendedInformation,
 };
+#[cfg(any(test, feature = "search-perf"))]
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+};
 use windows::{
     Win32::{
         Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0},
@@ -30,10 +34,9 @@ use windows::{
             FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
             FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-            FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
-            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+            FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SECURITY, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
             GetFileInformationByHandleEx, ReadDirectoryChangesW,
         },
         System::{
@@ -96,6 +99,7 @@ pub(super) struct Watch {
 }
 
 impl Watch {
+    #[cfg(any(test, feature = "search-perf"))]
     pub(super) fn start(
         root: &Path,
         emit: impl Fn(Option<ChangeBatch>) + Send + Sync + 'static,
@@ -112,7 +116,7 @@ impl Watch {
         Self::start_subscriptions([metadata, structure], move |batch| {
             emit(match batch {
                 Some(Notification::Paths(paths)) => Some(paths),
-                _ => None,
+                Some(Notification::LeafNames(_)) | None => None,
             });
         })
     }
@@ -128,7 +132,8 @@ impl Watch {
                 Some(Notification::LeafNames(names)) => {
                     Some(names.into_iter().map(|change| change.identity).collect())
                 }
-                _ => None,
+                Some(Notification::Paths(_structure)) => None,
+                None => None,
             });
         })
     }
@@ -291,6 +296,7 @@ struct Subscription {
 }
 
 impl Subscription {
+    #[cfg(any(test, feature = "search-perf"))]
     fn metadata(root: &Path) -> Option<Self> {
         Self::open(
             root,

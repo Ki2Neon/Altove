@@ -1,5 +1,7 @@
 # Everything 検索比較
 
+フォルダー列挙を使う Altove の比較手順は、通常検索を選べる v1.0.16 以前のソースと計測ビルドが対象。現行の8ビット MFT 転置索引は下の `-CompareMftPostings` で比較する。
+
 Windows x64、PowerShell 7.4 以降、Everything x64 1.4.1 以降で実行する。標準のインストール先を使わない場合は `-EverythingExe` で実行ファイルを指定する。
 
 ```powershell
@@ -175,7 +177,13 @@ cargo build --locked --release --features search-perf --target-dir target/search
 
 低メモリ時の通常検索は `Compare-ParallelSearch.ps1` の `-Use180MiBIndexMemoryLimit -Modes baseline -Phases clean` で切り分ける。180 MiB の設定で各試行を空のプロファイルから開始し、初回描画と確定描画を別々に記録する。アプリと性能比較の既定は「制限なし」。
 
-製品の8bit転置経路は、昇格済みの PowerShell から `Compare-ParallelSearch.ps1 -Binary <Releaseのexe> -CompareMftPostings` で検証する。非表示デスクトップで名前入力から確定描画までを比較する。再起動の試行には保存世代の復元マーカーを求め、通常検索への切替や再構築は1秒の合格対象から外す。
+製品の8ビット転置経路は、現行版と v1.0.16 の両方を `search-perf` 付きで Release ビルドし、昇格済みの PowerShell で比較する。基準側は旧版を通常検索で起動する。非表示デスクトップで名前入力から確定描画までを計測し、再起動の試行では保存世代の復元マーカーを確認する。
+
+```powershell
+& ./tests/perf/Compare-ParallelSearch.ps1 -CompareMftPostings `
+    -Binary ./target/search-perf-build/release/altove.exe `
+    -BaselineBinary ../Altove-v1.0.16/target/search-perf-build/release/altove.exe
+```
 
 ```powershell
 cargo test --locked --release --features search-perf search::mft::postings::tests::compare_block_sizes_on_real_ntfs_records -- --exact --ignored --nocapture

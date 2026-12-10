@@ -8,13 +8,13 @@ pub(super) enum Api {
     Close,
 }
 
-#[cfg(not(feature = "search-perf"))]
+#[cfg(not(all(test, feature = "search-perf")))]
 #[inline]
 pub(super) fn measure<T>(_: Api, operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
-#[cfg(feature = "search-perf")]
+#[cfg(all(test, feature = "search-perf"))]
 mod sampled {
     use std::{
         cell::{Cell, RefCell},
@@ -151,7 +151,7 @@ mod sampled {
     }
 }
 
-#[cfg(feature = "search-perf")]
+#[cfg(all(test, feature = "search-perf"))]
 pub(in crate::search) use sampled::ScanProfile;
-#[cfg(feature = "search-perf")]
+#[cfg(all(test, feature = "search-perf"))]
 pub(super) use sampled::measure;

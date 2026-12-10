@@ -4518,19 +4518,7 @@ fn entry_memory(entry: &Entry) -> usize {
         + 32
 }
 
-pub(super) fn cache_dir() -> Option<&'static Path> {
-    static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    CACHE_DIR
-        .get_or_init(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|base| PathBuf::from(base).join("Altove").join("search-cache"))
-        })
-        .as_deref()
-}
-
-pub(super) fn is_cache_path(path: &Path) -> bool {
-    cache_dir().is_some_and(|dir| path.starts_with(dir))
-}
+pub(super) use super::scope::{cache_dir, fixed_drive, is_cache_path};
 
 #[cfg(windows)]
 fn is_reparse(metadata: &fs::Metadata) -> bool {
@@ -4541,21 +4529,6 @@ fn is_reparse(metadata: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
-}
-
-#[cfg(windows)]
-pub(super) fn fixed_drive(path: &Path) -> bool {
-    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
-    browser::drive_letter(path).is_some_and(|letter| {
-        let base = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
-        // DRIVE_FIXED. Removable and remote locations use the non-persistent walker.
-        unsafe { GetDriveTypeW(PCWSTR(base.as_ptr())) == 3 }
-    })
-}
-
-#[cfg(not(windows))]
-pub(super) fn fixed_drive(_: &Path) -> bool {
-    false
 }
 
 #[cfg(test)]

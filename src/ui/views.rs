@@ -1574,17 +1574,15 @@ impl Explorer {
         let id = item.id();
         let directory = item.directory();
         let path = item.path().map(Path::to_owned);
-        let search_hit = item
-            .path()
-            .and_then(|path| tab.search_previews.get(path))
-            .map(|preview| format!("{} · {}", preview.location, preview.snippet))
-            .or_else(|| {
-                if tab.search_spec.target != crate::search::Target::Path || !tab.is_searching() {
-                    return None;
-                }
-                let relative = item.path()?.strip_prefix(tab.path()?).ok()?;
-                (relative.as_os_str() != item.name()).then(|| relative.display().to_string())
-            });
+        let search_hit =
+            if tab.search_spec.target == crate::search::Target::Path && tab.is_searching() {
+                item.path().and_then(|path| {
+                    let relative = path.strip_prefix(tab.path()?).ok()?;
+                    (relative.as_os_str() != item.name()).then(|| relative.display().to_string())
+                })
+            } else {
+                None
+            };
         let allow_drag =
             tab.pending.is_none() && !matches!(tab.location, Some(Location::RecycleBin));
         let can_drop = directory && path.is_some();
@@ -1994,16 +1992,19 @@ impl Explorer {
         let tab = self.current();
         let empty = tab.displayed().is_empty();
         let pending = tab.pending.is_some();
-        let message = if pending {
-            "読み込み中…"
+        let message: gpui::SharedString = if pending {
+            "読み込み中…".into()
         } else if tab.search_run.is_some() {
-            "検索中…"
+            "検索中…".into()
         } else if tab.search_error.is_some() {
-            "正規表現が無効"
+            "正規表現が無効".into()
         } else if tab.is_searching() {
-            "該当する項目がない"
+            tab.search_coverage
+                .warning
+                .clone()
+                .map_or_else(|| "該当する項目がない".into(), Into::into)
         } else {
-            "項目がない"
+            "項目がない".into()
         };
         let details = metrics.details;
         let vertical = (!empty).then(|| tab.scroll.0.borrow().base_handle.clone());
@@ -2203,11 +2204,6 @@ impl Explorer {
             .current()
             .selected_entry()
             .map(|item| item.name().to_string_lossy().into_owned());
-        let search_preview = self
-            .current()
-            .selected_entry()
-            .and_then(Item::path)
-            .and_then(|path| self.current().search_previews.get(path));
         let mut pane = div()
             .w(px(self.layout.info_width()))
             .text_size(px(fit.size))
@@ -2222,34 +2218,18 @@ impl Explorer {
             .border_color(color(Role::Border))
             .bg(color(Role::Panel));
         let title: gpui::SharedString = title.unwrap_or_else(|| "項目を選択".into()).into();
-        pane = pane
-            .child(
-                div()
-                    .id("info-title")
-                    .flex_shrink_0()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate()
-                    .when(self.layout.info.icons_only, |row| {
-                        row.child(icon(Icon::Info, px(16.), color(Role::Muted)))
-                    })
-                    .when(!self.layout.info.icons_only, |row| row.child(title.clone()))
-                    .tooltip(move |_, app| app.new(|_| LabelTooltip(title.clone())).into()),
-            )
-            .when_some(search_preview, |pane, matched| {
-                pane.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .text_size(secondary_size)
-                        .child(matched.location.clone())
-                        .child(
-                            div()
-                                .text_color(color(Role::Muted))
-                                .child(matched.snippet.clone()),
-                        ),
-                )
-            });
+        pane = pane.child(
+            div()
+                .id("info-title")
+                .flex_shrink_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .when(self.layout.info.icons_only, |row| {
+                    row.child(icon(Icon::Info, px(16.), color(Role::Muted)))
+                })
+                .when(!self.layout.info.icons_only, |row| row.child(title.clone()))
+                .tooltip(move |_, app| app.new(|_| LabelTooltip(title.clone())).into()),
+        );
         let smooth = self.settings.0.0.borrow().appearance.smooth_wheel;
         let view = cx.entity_id();
         if details {
@@ -2433,9 +2413,8 @@ impl Explorer {
     }
 }
 
-fn search_status(results: usize, selected: usize, skipped: usize, coverage: &Coverage) -> String {
+fn search_status(results: usize, selected: usize, coverage: &Coverage) -> String {
     if results == 0
-        && skipped == 0
         && coverage.denied == 0
         && let Some(warning) = &coverage.warning
     {
@@ -2446,9 +2425,6 @@ fn search_status(results: usize, selected: usize, skipped: usize, coverage: &Cov
     } else {
         format!("{results} 件 · {selected} 件選択")
     };
-    if skipped > 0 {
-        status.push_str(&format!(" · 未検索 {skipped} 件"));
-    }
     if coverage.denied > 0 {
         status.push_str(&format!(" · アクセス権で除外 {} 件", coverage.denied));
     }
@@ -2534,19 +2510,12 @@ impl Render for Explorer {
         });
         let status = if let Some(pending) = &tab.pending {
             format!("読み込み中 · {}", pending.location.address())
-        } else if tab.search_run.is_some() && tab.search_disk_preview {
-            format!("照合中 · 確認済み {} 件", tab.results.len())
         } else if tab.search_run.is_some() {
             "検索中…".into()
         } else if let Some(error) = &tab.search_error {
             format!("正規表現が無効 · {error}")
         } else if tab.is_searching() {
-            search_status(
-                tab.results.len(),
-                tab.selected.len(),
-                tab.search_skipped,
-                &tab.search_coverage,
-            )
+            search_status(tab.results.len(), tab.selected.len(), &tab.search_coverage)
         } else if let Some(warning) = &tab.warning {
             warning.clone()
         } else {
@@ -3385,17 +3354,14 @@ mod tests {
             warning: None,
         };
         assert_eq!(
-            search_status(0, 0, 0, &coverage),
+            search_status(0, 0, &coverage),
             "0 件 · 0 件選択 · アクセス権で除外 48 件"
         );
         assert_eq!(
-            search_status(8, 1, 0, &coverage),
+            search_status(8, 1, &coverage),
             "8 件 · 1 件選択 · アクセス権で除外 48 件"
         );
-        assert_eq!(
-            search_status(0, 0, 0, &Coverage::default()),
-            "0 件 · 0 件選択"
-        );
+        assert_eq!(search_status(0, 0, &Coverage::default()), "0 件 · 0 件選択");
     }
 
     #[test]
@@ -3403,7 +3369,6 @@ mod tests {
         let warning = "検索範囲を開けません";
         assert_eq!(
             search_status(
-                0,
                 0,
                 0,
                 &Coverage {
@@ -3417,13 +3382,12 @@ mod tests {
             search_status(
                 100,
                 2,
-                3,
                 &Coverage {
                     denied: 4,
                     warning: Some("入出力エラー".into())
                 }
             ),
-            "上位100件 · 2 件選択 · 未検索 3 件 · アクセス権で除外 4 件 · 入出力エラー",
+            "上位100件 · 2 件選択 · アクセス権で除外 4 件 · 入出力エラー",
         );
     }
 

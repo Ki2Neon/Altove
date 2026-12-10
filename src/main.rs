@@ -41,9 +41,6 @@ fn main() {
     if search::run_resident_watch(&mut arguments) {
         return;
     }
-    if search::run_extract_worker(&mut arguments) {
-        return;
-    }
     if arguments
         .peek()
         .is_some_and(|argument| argument == "--restore-explorer-integration")

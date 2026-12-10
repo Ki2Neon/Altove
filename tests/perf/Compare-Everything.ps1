@@ -45,6 +45,9 @@ if ($restartMode -and (-not $LiveCDrive -or $withUpdates -or $EverythingOnly -or
 }
 if ($LiveCDrive) { $InstalledIndex = $true }
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+if (!$EverythingOnly -and !(Select-String -LiteralPath (Join-Path $repository 'src/search/benchmark.rs') -SimpleMatch 'fn everything_comparison(' -Quiet)) {
+    throw 'Run this historical folder-enumeration comparison from the v1.0.16 checkout. Use Compare-ParallelSearch.ps1 -CompareMftPostings to measure the current search engine.'
+}
 if (-not $ArtifactDirectory) {
     $ArtifactDirectory = Join-Path $repository 'target/everything-bench'
 }

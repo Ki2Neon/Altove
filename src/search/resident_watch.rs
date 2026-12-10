@@ -153,6 +153,7 @@ pub(super) fn register(root: &Path) -> Option<Checkpoint> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn changes(
     root: &Path,
     checkpoint: &Checkpoint,
@@ -175,7 +176,7 @@ pub(super) fn changes(
 
 /// Obtain the parents of every ordinary file name operation since the cursor.
 /// Independent directory, attributes, and security notifications end this proof.
-#[cfg(feature = "search-perf")]
+#[cfg(all(test, feature = "search-perf"))]
 pub(super) fn verified_leaf_changes(
     root: &Path,
     checkpoint: &Checkpoint,
@@ -197,10 +198,12 @@ pub(super) fn verified_leaf_changes(
     result.ok()
 }
 
+#[cfg(test)]
 fn continued_checkpoint(previous: &Checkpoint, next: &Checkpoint) -> bool {
     enabled() && next.watch == previous.watch && next.sequence >= previous.sequence
 }
 
+#[cfg(test)]
 fn exchange_changes(root: &Path, volume_root: bool, request: &Request) -> Option<Vec<u8>> {
     if !enabled() || !valid_root(root) || (volume_root && volume_root_letter(root).is_none()) {
         return None;
@@ -710,7 +713,7 @@ fn encode_leaf_reply(cursor: &Checkpoint, parents: &[u64]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-#[cfg(feature = "search-perf")]
+#[cfg(all(test, feature = "search-perf"))]
 fn decode_leaf_reply(mut frame: &[u8]) -> Option<(Checkpoint, Vec<u64>)> {
     if frame.split_off_first() != Some(&VERIFIED_LEAVES_REPLY) {
         return None;
@@ -748,7 +751,7 @@ enum LeafDecline {
     IncompleteRename,
 }
 
-#[cfg(feature = "search-perf")]
+#[cfg(all(test, feature = "search-perf"))]
 fn decode_leaf_refusal(frame: &[u8]) -> Option<&'static str> {
     let [VERIFIED_LEAVES_REFUSAL, code] = frame else {
         return None;

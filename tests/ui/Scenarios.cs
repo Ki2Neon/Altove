@@ -4,7 +4,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -191,6 +190,7 @@ namespace Altove.UiTests
 
         private static void NestedSearch(string executable, string artifacts)
         {
+            bool hasMftAccess = IsUserAnAdmin();
             string root = Directory.CreateDirectory(Path.Combine(artifacts, "nested-search")).FullName;
             string child = Directory.CreateDirectory(Path.Combine(root, "child", "deep")).FullName;
             File.WriteAllText(Path.Combine(child, "z match.txt"), "Nested search fixture");
@@ -220,19 +220,27 @@ namespace Altove.UiTests
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46); // Ctrl+F
             desktop.TypeText(owner, "z");
             WaitForState(() => Results(0) > 0, "The initial search included a descendant.");
+            int nestedCount = hasMftAccess ? 1 : 0;
+            int previousNested = Results(nestedCount);
             desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
-            WaitForState(() => Results(1) > 0, "Nested search did not find the descendant.");
+            WaitForState(() => Results(nestedCount) > previousNested,
+                "The selected nested scope did not complete with the expected results.");
             ExpectToggle("nested-search-on", DraculaSelected);
             int listings = Listings();
-            File.WriteAllText(Path.Combine(root, "root-note.txt"), "Triggers a direct listing notification");
-            File.WriteAllText(Path.Combine(child, "z after.txt"), "Changed while nested search was active");
-            WaitForState(() => Results(2) > 0, "Nested search did not refresh for an external change.");
-            if (Listings() != listings)
-                throw new InvalidOperationException("A change notification reloaded the hidden folder listing.");
+            if (hasMftAccess)
+            {
+                File.WriteAllText(Path.Combine(root, "root-note.txt"), "Triggers a direct listing notification");
+                File.WriteAllText(Path.Combine(child, "z after.txt"), "Changed while nested search was active");
+                WaitForState(() => Results(2) > 0, "Nested search did not refresh for an external change.");
+                if (Listings() != listings)
+                    throw new InvalidOperationException("A change notification reloaded the hidden folder listing.");
+            }
+            else
+                VerifyBlockedSearchPresentation(desktop, owner, artifacts, "nested-search-permission");
             int directSearches = Results(0);
             desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
-            WaitForState(() => Results(0) > directSearches && Listings() > listings,
-                "Turning off nested search did not reload the listing and restore the original scope.");
+            WaitForState(() => Results(0) > directSearches && (!hasMftAccess || Listings() > listings),
+                "Turning off nested search did not restore the original scope.");
             ExpectToggle("nested-search-off-again", DraculaPanel);
             RequireCleanExit(desktop);
         }
@@ -256,6 +264,24 @@ namespace Altove.UiTests
 
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
             desktop.TypeText(owner, "z");
+            if (!IsUserAnAdmin())
+            {
+                WaitForState(() => SearchResultCount(desktop, 0) > 0,
+                    "The unprivileged search did not complete.");
+                VerifyBlockedSearchPresentation(desktop, owner, artifacts, "search-history-permission");
+                desktop.Chord(owner, ConsoleModifiers.Control, 'L');
+                desktop.TypeText(owner, Path.Combine(root, last));
+                desktop.Key(owner, 0x0d);
+                desktop.WaitForWindow(last);
+                int blocked = SearchResultCount(desktop, 0);
+                Back();
+                desktop.WaitForWindow("search-history-root");
+                WaitForState(() => SearchResultCount(desktop, 0) > blocked,
+                    "Back did not restore and retry the blocked search.");
+                VerifyBlockedSearchPresentation(desktop, owner, artifacts, "search-history-permission-restored");
+                RequireCleanExit(desktop);
+                return;
+            }
             WaitForState(() => SearchResultCount(desktop, folderCount) > 0, "The history fixture did not find all matching folders.");
             desktop.Key(owner, 0x0d); // Commit the query and focus the result list.
             VisualFrame start = WaitForFrame(owner, artifacts, "search-first-results", frame =>
@@ -290,6 +316,7 @@ namespace Altove.UiTests
 
         private static void SearchOptions(string executable, string artifacts)
         {
+            bool hasMftAccess = IsUserAnAdmin();
             string root = Directory.CreateDirectory(Path.Combine(artifacts, "search-options")).FullName;
             foreach (string file in new[]
             {
@@ -316,23 +343,30 @@ namespace Altove.UiTests
             }
             void Toggle(int offset, int results, string error)
             {
-                int previous = SearchResultCount(desktop, results);
+                int expected = hasMftAccess ? results : 0;
+                int previous = SearchResultCount(desktop, expected);
                 desktop.Click(owner, Center(offset), y);
-                WaitForState(() => SearchResultCount(desktop, results) > previous, error);
+                WaitForState(() => SearchResultCount(desktop, expected) > previous,
+                    hasMftAccess ? error : "The changed search option did not retry the blocked search.");
             }
             void Search(string value, int results, string error)
             {
-                int previous = SearchResultCount(desktop, results);
+                int expected = hasMftAccess ? results : 0;
+                int previous = SearchResultCount(desktop, expected);
                 desktop.Chord(owner, ConsoleModifiers.Control, 'F');
                 desktop.TypeText(owner, value);
-                WaitForState(() => SearchResultCount(desktop, results) > previous, error);
+                WaitForState(() => SearchResultCount(desktop, expected) > previous,
+                    hasMftAccess ? error : "The new query did not complete in the permission-blocked state.");
             }
 
-            Search("報告  月次", 4, "The name query did not require both substrings.");
-            Search("月次\u3000報告", 4, "Substring terms did not support reversed order and an ideographic space.");
-            Search("報告 月次 tx", 4, "The extension did not support partial matching.");
-            Search("報告.txt", 3, "The filename and extension did not match together.");
-            Search("月次集", 1, "A substring inside the filename was omitted.");
+            if (hasMftAccess)
+            {
+                Search("報告  月次", 4, "The name query did not require both substrings.");
+                Search("月次\u3000報告", 4, "Substring terms did not support reversed order and an ideographic space.");
+                Search("報告 月次 tx", 4, "The extension did not support partial matching.");
+                Search("報告.txt", 3, "The filename and extension did not match together.");
+                Search("月次集", 1, "A substring inside the filename was omitted.");
+            }
 
             Search("cat", 3, "The plain query did not include partial names and case variants.");
             Toggle(wholeWord, 2, "Whole-word search included a partial match or omitted a case variant.");
@@ -351,15 +385,15 @@ namespace Altove.UiTests
                 On(frame, regex) && status.Count(frame, DraculaMuted, 30) > scale.Pixels(24)
                     ? null : "The invalid regular expression did not show an error in the status bar.");
 
-            int matches = SearchResultCount(desktop, 1);
-            desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
-            desktop.TypeText(owner, "^cat\\.txt$");
-            WaitForState(() => SearchResultCount(desktop, 1) > matches, "A valid anchored pattern did not recover from the syntax error.");
+            Search("^cat\\.txt$", 1, "A valid anchored pattern did not recover from the syntax error.");
+            if (!hasMftAccess)
+                VerifyBlockedSearchPresentation(desktop, owner, artifacts, "search-options-permission");
             RequireCleanExit(desktop);
         }
 
         private static void SearchTargets(string executable, string artifacts)
         {
+            bool hasMftAccess = IsUserAnAdmin();
             const string needle = "anchorqz31";
             const string marker = "markerqz55";
             string root = Directory.CreateDirectory(Path.Combine(artifacts, "search-targets")).FullName;
@@ -369,68 +403,7 @@ namespace Altove.UiTests
             File.WriteAllText(Path.Combine(root, needle + ".txt"), "Different text");
             File.WriteAllText(Path.Combine(root, "text.txt"), "first\r\n" + needle);
 
-            void Package(string name, params (string Part, string Xml)[] members)
-            {
-                using var stream = File.Create(Path.Combine(root, name));
-                using var package = new ZipArchive(stream, ZipArchiveMode.Create);
-                foreach (var (path, xml) in members)
-                {
-                    using var document = new StreamWriter(package.CreateEntry(path).Open());
-                    document.Write(xml);
-                }
-            }
-            Package("word.docx", ("word/document.xml",
-                    "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" +
-                    $"<w:body><w:p><w:r><w:t>{needle[..5]}</w:t></w:r>" +
-                    $"<w:r><w:t>{needle[5..]}</w:t></w:r></w:p></w:body></w:document>"));
-            const string documentRelationships = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-            const string packageRelationships = "http://schemas.openxmlformats.org/package/2006/relationships";
-            const string spreadsheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-            Package("spreadsheet.xlsx",
-                ("_rels/.rels", $"<Relationships xmlns=\"{packageRelationships}\">" +
-                    $"<Relationship Id=\"rId1\" Type=\"{documentRelationships}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"),
-                ("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
-                    "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>" +
-                    "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"),
-                ("xl/workbook.xml", $"<workbook xmlns=\"{spreadsheet}\" xmlns:r=\"{documentRelationships}\">" +
-                    "<sheets><sheet name=\"Test\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
-                ("xl/_rels/workbook.xml.rels", $"<Relationships xmlns=\"{packageRelationships}\">" +
-                    $"<Relationship Id=\"rId1\" Type=\"{documentRelationships}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
-                ("xl/worksheets/sheet1.xml", $"<worksheet xmlns=\"{spreadsheet}\"><sheetData>" +
-                    $"<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{needle}</t></is></c></row></sheetData></worksheet>"));
-            Package("presentation.pptx",
-                ("ppt/presentation.xml", "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"" +
-                    $" xmlns:r=\"{documentRelationships}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId3\"/></p:sldIdLst></p:presentation>"),
-                ("ppt/_rels/presentation.xml.rels", $"<Relationships xmlns=\"{packageRelationships}\">" +
-                    $"<Relationship Id=\"rId3\" Type=\"{documentRelationships}/slide\" Target=\"slides/slide2.xml\"/></Relationships>"),
-                ("ppt/slides/slide2.xml", "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"" +
-                    " xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">" +
-                    $"<p:cSld><a:p><a:r><a:t>{needle}</a:t></a:r></a:p></p:cSld></p:sld>"));
-
-            string page = $"BT /F1 12 Tf 72 720 Td ({needle}) Tj ET\n";
-            string[] objects = {
-                "<< /Type /Catalog /Pages 2 0 R >>",
-                "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
-                $"<< /Length {page.Length} >>\nstream\n{page}endstream"
-            };
-            var pdf = new System.Text.StringBuilder("%PDF-1.4\n");
-            var offsets = new List<int>();
-            foreach (var item in objects)
-            {
-                offsets.Add(pdf.Length);
-                pdf.Append($"{offsets.Count} 0 obj\n{item}\nendobj\n");
-            }
-            int xref = pdf.Length;
-            pdf.Append($"xref\n0 {objects.Length + 1}\n0000000000 65535 f \n");
-            foreach (int offset in offsets)
-                pdf.Append($"{offset:D10} 00000 n \n");
-            pdf.Append($"trailer\n<< /Size {objects.Length + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
-            File.WriteAllText(Path.Combine(root, "document.pdf"), pdf.ToString(), System.Text.Encoding.ASCII);
-
-            string settings = DraculaSettings.Insert(1, "\"cache_search_content\":true,");
-            using var desktop = new PrivateDesktop(executable, root, artifacts, settings);
+            using var desktop = new PrivateDesktop(executable, root, artifacts, DraculaSettings);
             IntPtr owner = desktop.WaitForWindow("search-targets");
             WaitForWatchedListing(desktop);
             var client = desktop.Client(owner);
@@ -439,6 +412,13 @@ namespace Altove.UiTests
                 scale.Pixels(300), scale.Pixels(105));
             var query = new Region(client.Width - scale.Pixels(307), scale.Pixels(56),
                 scale.Pixels(114), scale.Pixels(29));
+            int selectorY = scale.Pixels(116);
+            Region TargetBackground(int offset) => new Region(client.Width - scale.Pixels(offset),
+                selectorY - scale.Pixels(4), scale.Pixels(16), scale.Pixels(8));
+            var nameTarget = TargetBackground(337);
+            var pathTarget = TargetBackground(279);
+            bool Selected(VisualFrame frame, Region target) =>
+                target.Count(frame, DraculaSelected, 8) > target.Area / 2;
 
             void TypeQuery(string value, string capture)
             {
@@ -450,31 +430,35 @@ namespace Altove.UiTests
                 desktop.Chord(owner, ConsoleModifiers.Control, 'A');
                 desktop.TypeText(owner, value);
             }
-            void Mode(string capture, int offset)
+            void OpenMode(string capture, bool showPathSelected)
             {
                 desktop.Click(owner, client.Width - scale.Pixels(159), scale.Pixels(70));
                 WaitForFrame(owner, artifacts, capture, frame =>
                     popup.Count(frame, DraculaPanel, 6) > popup.Area / 3
-                        ? null : "The search target selector did not open.");
-                desktop.Click(owner, client.Width - scale.Pixels(offset), scale.Pixels(116));
+                    && Selected(frame, nameTarget) == !showPathSelected
+                    && Selected(frame, pathTarget) == showPathSelected
+                        ? null : "The two search targets did not show the expected selection.");
             }
             TypeQuery(needle, "search-targets-name-focus");
-            WaitForState(() => SearchResultCount(desktop, 1) > 0, "Default target did not search filenames.");
-            int prior = SearchResultCount(desktop, 5);
-            Mode("search-targets-content-menu", 195);
-            WaitForState(() => SearchResultCount(desktop, 5) > prior,
-                "Content search did not find the text, PDF, Word, Excel, and PowerPoint documents.");
-            string bodyIndex = Path.Combine(Path.GetDirectoryName(desktop.PreferencesPath)!,
-                "search-cache", "content-v1.redb");
-            WaitForState(() => File.Exists(bodyIndex), "Enabling the content index did not create its database.");
-            prior = SearchResultCount(desktop, 6);
-            File.WriteAllText(Path.Combine(root, needle + ".txt"), "Changed to include " + needle);
-            WaitForState(() => SearchResultCount(desktop, 6) > prior,
-                "An edited file was still excluded by its earlier content index.");
+            WaitForState(() => SearchResultCount(desktop, hasMftAccess ? 1 : 0) > 0,
+                "Name search did not finish in the expected permission state.");
 
-            Mode("search-targets-path-menu", 302);
+            OpenMode("search-targets-name-selected", showPathSelected: false);
+            desktop.Click(owner, client.Width - scale.Pixels(221), selectorY);
+            OpenMode("search-targets-path-selected", showPathSelected: true);
+            desktop.Key(owner, Escape);
             desktop.Click(owner, client.Width - scale.Pixels(24), scale.Pixels(70));
-            prior = SearchResultCount(desktop, 3);
+            if (!hasMftAccess)
+            {
+                int blocked = SearchResultCount(desktop, 0);
+                TypeQuery(marker, "search-targets-path-focus");
+                WaitForState(() => SearchResultCount(desktop, 0) > blocked,
+                    "The selected path target did not finish in the permission-blocked state.");
+                VerifyBlockedSearchPresentation(desktop, owner, artifacts, "search-targets-permission");
+                RequireCleanExit(desktop);
+                return;
+            }
+            int prior = SearchResultCount(desktop, 3);
             TypeQuery(marker, "search-targets-path-focus");
             WaitForState(() => SearchResultCount(desktop, 3) > prior,
                 "Nested path search did not return descendants with unrelated filenames.");
@@ -496,6 +480,20 @@ namespace Altove.UiTests
 
         private static int SearchResultCount(PrivateDesktop desktop, int count) =>
             Regex.Matches(desktop.ReadStandardError(), $@"altove_perf search_results [\d.]+ {count}\b").Count;
+
+        private static void VerifyBlockedSearchPresentation(PrivateDesktop desktop, IntPtr window,
+            string output, string capture)
+        {
+            if (Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf search_results [\d.]+ [1-9]\d*\b"))
+                throw new InvalidOperationException("Unprivileged search returned results without MFT permission.");
+            var client = desktop.Client(window);
+            var scale = new Scale(client.Dpi);
+            var status = new Region(scale.Pixels(190), client.Height - scale.Pixels(27),
+                scale.Pixels(390), scale.Pixels(25));
+            WaitForFrame(window, output, capture, frame =>
+                status.Count(frame, DraculaMuted, 30) > scale.Pixels(70)
+                    ? null : "The blocked search did not render its permission message.");
+        }
 
         private static void ActionHighlight(string executable, string artifacts)
         {
@@ -1139,8 +1137,10 @@ namespace Altove.UiTests
                 Bar(owner, scale, "folder-finished", false);
                 desktop.Chord(owner, ConsoleModifiers.Control, 'F');
                 desktop.TypeText(owner, query);
-                Bar(owner, scale, "search-progress", true, 0.5);
-                WaitForState(() => SearchResultCount(desktop, 1) > 0, "The delayed search did not find its item.");
+                Bar(owner, scale, "search-progress", true);
+                int expected = IsUserAnAdmin() ? 1 : 0;
+                WaitForState(() => SearchResultCount(desktop, expected) > 0,
+                    "The delayed search did not finish with the expected permission state.");
                 Bar(owner, scale, "search-finished", false);
                 RequireCleanExit(desktop);
             }
@@ -1255,8 +1255,9 @@ namespace Altove.UiTests
             var query = new Region(client.Width - scale.Pixels(293), scale.Pixels(54), scale.Pixels(94), scale.Pixels(30));
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46); // Ctrl+F
             desktop.TypeText(owner, "find-target");
-            WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf search_results [\d.]+ 1"),
-                "The focused search did not find its fixture.");
+            int expected = IsUserAnAdmin() ? 1 : 0;
+            WaitForState(() => SearchResultCount(desktop, expected) > 0,
+                "The focused search did not complete before testing defocus.");
             desktop.Chord(owner, ConsoleModifiers.Control, 0x41); // Ctrl+A
             VisualFrame selectedQuery = WaitForFrame(owner, artifacts, "blank-search-focused", frame =>
                 query.Count(frame, DraculaSelected, 5) > scale.Pixels(45) ? null : "The search text was not selected.");
@@ -1267,8 +1268,9 @@ namespace Altove.UiTests
             desktop.Chord(owner, ConsoleModifiers.Control, 0x46);
             WaitForFrame(owner, artifacts, "blank-search-unchanged", frame =>
                 query.CountDifferent(selectedQuery, frame, 8) < scale.Pixels(10) ? null : "Defocus changed the active search query.");
+            int prior = SearchResultCount(desktop, 0);
             desktop.TypeText(owner, "no-matching-file-name-847");
-            WaitForState(() => Regex.IsMatch(desktop.ReadStandardError(), @"altove_perf search_results [\d.]+ 0"),
+            WaitForState(() => SearchResultCount(desktop, 0) > prior,
                 "The search did not reach an empty file list.");
             desktop.Chord(owner, ConsoleModifiers.Control, 0x41);
             WaitForFrame(owner, artifacts, "blank-empty-search-focused", frame =>
@@ -1751,9 +1753,6 @@ namespace Altove.UiTests
 
         private static void SearchBackend(string executable, string artifacts)
         {
-            if (IsUserAnAdmin())
-                throw new InvalidOperationException("Run the SearchBackend fallback scenario with a standard Windows token.");
-
             const string folderName = "search-backend";
             const string query = "mftmatch.txt";
             string root = Directory.CreateDirectory(Path.Combine(artifacts, folderName)).FullName;
@@ -1762,41 +1761,37 @@ namespace Altove.UiTests
             File.WriteAllText(Path.Combine(root, query + "9"), "Substring match");
             string settings = DraculaSettings[..^1]
                 + ",\"search_backend\":\"mft\",\"search_index_disk_gib\":0,\"show_extensions\":true}";
-            using var desktop = new PrivateDesktop(executable, root, artifacts, settings,
-                extraEnvironment: new Dictionary<string, string> { ["ALTOVE_TEST_DENY_MFT_UAC"] = "1" });
+            var deny = new Dictionary<string, string> { ["ALTOVE_TEST_DENY_MFT_UAC"] = "1" };
+            bool useLimitedToken = IsUserAnAdmin();
 
-            bool DirectoryModeWasSaved()
-            {
-                using var saved = JsonDocument.Parse(ReadShared(desktop.PreferencesPath));
-                return saved.RootElement.TryGetProperty("search_backend", out var mode)
-                    && mode.GetString() == "directory";
-            }
+            int Requests(PrivateDesktop desktop) => Regex.Matches(desktop.ReadStandardError(),
+                "altove_test mft_uac_requested").Count;
 
-            VisualFrame VerifyNestedSearch(IntPtr window, string capture)
+            void VerifyBlockedSearch(PrivateDesktop desktop, IntPtr window, string output, string capture)
             {
                 WaitForWatchedListing(desktop);
                 var client = desktop.Client(window);
                 var scale = new Scale(client.Dpi);
                 desktop.Click(window, client.Width - scale.Pixels(24), scale.Pixels(70));
                 desktop.Chord(window, ConsoleModifiers.Control, 'F');
+                int previous = SearchResultCount(desktop, 0);
                 desktop.TypeText(window, query);
-                WaitForState(() =>
-                {
-                    string log = desktop.ReadStandardError();
-                    return log.Contains("altove_perf search_catalogue_enumeration ")
-                        && SearchFrame.Matches(log).Any(frame => frame.Groups[1].Value == "final"
-                            && frame.Groups[3].Value == "2");
-                }, "Directory enumeration did not return both the exact and substring match.");
-                var first = new Region(scale.Pixels(29), scale.Pixels(163), scale.Pixels(106), scale.Pixels(23));
-                var second = new Region(scale.Pixels(29), scale.Pixels(194), scale.Pixels(106), scale.Pixels(23));
-                return WaitForFrame(window, artifacts, capture, frame =>
-                    first.Count(frame, DraculaInk, 32) >= scale.Pixels(10)
-                    && second.Count(frame, DraculaInk, 32) >= scale.Pixels(10)
-                        ? null : "The completed search did not display both matches.");
+                WaitForState(() => SearchResultCount(desktop, 0) > previous,
+                    "The unprivileged search did not finish with zero results.");
+                VerifyBlockedSearchPresentation(desktop, window, output, capture);
             }
 
-            void VerifyDirectoryMode(IntPtr window, string capture, bool requestMft)
+            string persisted;
+            using (var desktop = new PrivateDesktop(executable, root, artifacts, settings,
+                extraEnvironment: deny, useLinkedLimitedToken: useLimitedToken))
             {
+                IntPtr window = desktop.WaitForWindow(folderName);
+                VerifyBlockedSearch(desktop, window, artifacts, "search-permission-missing");
+                if (!desktop.ReadStandardError().Contains("altove_test mft_uac_denial_ready"))
+                    throw new InvalidOperationException("Build Altove with ui-test-visuals for the UAC denial fixture.");
+                if (Requests(desktop) != 0)
+                    throw new InvalidOperationException("Altove requested elevation during startup or typing.");
+
                 var client = desktop.Client(window);
                 var scale = new Scale(client.Dpi);
                 int left = Math.Max(scale.Pixels(16), (client.Width - scale.Pixels(840)) / 2);
@@ -1805,56 +1800,42 @@ namespace Altove.UiTests
                     (client.Height - scale.Pixels(TabRowHeight) - scale.Pixels(650)) / 2);
                 var header = new Region(left + scale.Pixels(12), top + scale.Pixels(8),
                     scale.Pixels(62), scale.Pixels(32));
-                var choices = new Region(right - scale.Pixels(235), top + scale.Pixels(90),
-                    scale.Pixels(205), scale.Pixels(100));
-                int ModeRow(VisualFrame frame) => choices.FindFirstRow(frame, DraculaSelected);
-                bool DirectorySelected(VisualFrame frame)
-                {
-                    int row = ModeRow(frame);
-                    if (row < 0)
-                        return false;
-                    var rightButton = new Region(right - scale.Pixels(42), row + scale.Pixels(8),
-                        scale.Pixels(10), scale.Pixels(8));
-                    return rightButton.Count(frame, DraculaSelected, 8) < rightButton.Area / 2;
-                }
+                var permissionButton = new Region(right - scale.Pixels(165), top + scale.Pixels(90),
+                    scale.Pixels(135), scale.Pixels(100));
+                var permissionStatus = new Region(left + scale.Pixels(156), top + scale.Pixels(122),
+                    scale.Pixels(475), scale.Pixels(100));
 
                 desktop.Click(window, client.Width - scale.Pixels(28), scale.Pixels(108));
-                WaitForFrame(window, artifacts, capture + "-settings", frame =>
+                WaitForFrame(window, artifacts, "search-permission-settings", frame =>
                     header.Count(frame, DraculaInk, 25) > scale.Pixels(10) ? null : "Settings did not open.");
                 desktop.TypeText(window, "MFT");
-                VisualFrame before = WaitForFrame(window, artifacts, capture + "-filtered", frame =>
-                    DirectorySelected(frame) ? null : "Directory enumeration was not highlighted.");
-                if (requestMft)
-                {
-                    if (!desktop.ReadStandardError().Contains("altove_test mft_uac_denial_ready"))
-                        throw new InvalidOperationException("Build Altove with ui-test-visuals for the UAC denial fixture.");
-                    desktop.Click(window, right - scale.Pixels(54), ModeRow(before) + scale.Pixels(10));
-                    desktop.MovePointer(window, left + scale.Pixels(350), top + scale.Pixels(250));
-                    WaitForState(() => desktop.ReadStandardError().Contains("altove_test mft_uac_denial_applied"),
-                        "The rejected MFT elevation did not return to directory enumeration.");
-                    WaitForFrame(window, artifacts, capture + "-denied", frame =>
-                        DirectorySelected(frame) ? null : "MFT was selected after the elevation request was denied.");
-                }
-                WaitForState(DirectoryModeWasSaved, "Directory enumeration was not persisted.");
+                VisualFrame before = WaitForFrame(window, artifacts, "search-permission-button", frame =>
+                    permissionButton.FindFirstRow(frame, DraculaInk) >= 0
+                        ? null : "The MFT permission action was not visible in settings.");
+                desktop.Click(window, right - scale.Pixels(80),
+                    permissionButton.FindFirstRow(before, DraculaInk) + scale.Pixels(6));
+                desktop.MovePointer(window, left + scale.Pixels(350), top + scale.Pixels(250));
+                WaitForState(() => desktop.ReadStandardError().Contains("altove_test mft_uac_denial_applied"),
+                    "The explicit MFT permission action did not complete the denied request.");
+                if (Requests(desktop) != 1)
+                    throw new InvalidOperationException("The permission action must issue exactly one request.");
+                WaitForFrame(window, artifacts, "search-permission-denied", frame =>
+                    permissionStatus.CountDifferent(frame, before, 20) > scale.Pixels(35)
+                        ? null : "The denied MFT permission status was not rendered.");
+                RequireCleanExit(desktop);
+                persisted = ReadShared(desktop.PreferencesPath);
             }
 
-            IntPtr window = desktop.WaitForWindow(folderName);
-            WaitForState(DirectoryModeWasSaved, "The stale MFT selection was not reset at startup.");
-            VisualFrame directory = VerifyNestedSearch(window, "search-backend-directory-result");
-            VerifyDirectoryMode(window, "search-backend-mft", requestMft: true);
-            RequireCleanExit(desktop);
-            desktop.RestartAfterExit(root);
-            if (!DirectoryModeWasSaved())
-                throw new InvalidOperationException("The restarted profile lost the directory enumeration setting.");
-            window = desktop.WaitForWindow(folderName);
-            VisualFrame fallback = VerifyNestedSearch(window, "search-backend-fallback-result");
-            var displayScale = new Scale(desktop.Client(window).Dpi);
-            var name = new Region(displayScale.Pixels(49), displayScale.Pixels(163),
-                displayScale.Pixels(100), displayScale.Pixels(54));
-            if (name.CountDifferent(fallback, directory, 24) > displayScale.Pixels(15))
-                throw new InvalidOperationException("The fallback displayed different result names.");
-            VerifyDirectoryMode(window, "search-backend-directory", requestMft: false);
-            RequireCleanExit(desktop);
+            using (var saved = JsonDocument.Parse(persisted))
+                if (saved.RootElement.TryGetProperty("search_backend", out var backend) && backend.GetString() == "directory")
+                    throw new InvalidOperationException("The denial persisted a legacy directory backend.");
+            string restart = Path.Combine(artifacts, "reopened");
+            using var reopened = new PrivateDesktop(executable, root, restart, persisted,
+                extraEnvironment: deny, useLinkedLimitedToken: useLimitedToken);
+            VerifyBlockedSearch(reopened, reopened.WaitForWindow(folderName), restart, "search-permission-reopened");
+            if (Requests(reopened) != 0)
+                throw new InvalidOperationException("The restarted app requested elevation without permission.");
+            RequireCleanExit(reopened);
         }
 
         [DllImport("shell32.dll", ExactSpelling = true)]

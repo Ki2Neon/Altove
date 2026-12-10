@@ -73,6 +73,7 @@ pub(super) fn verify_ranked_name(
             match listing.map_next(|row| {
                 let matches = match row.name {
                     DirectoryName::Wide(units) => units == wide_name,
+                    #[cfg(test)]
                     DirectoryName::Os(value) => value == name,
                 };
                 matches.then_some((row.kind, row.metadata, row.file_id))

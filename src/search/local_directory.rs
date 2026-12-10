@@ -1,10 +1,14 @@
 use std::{
     ffi::{OsStr, OsString},
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
-use crate::browser::{Entry, EntryKind, EntryMetadata, REPARSE_POINT};
+#[cfg(any(test, not(windows)))]
+use crate::browser::REPARSE_POINT;
+use crate::browser::{Entry, EntryKind, EntryMetadata};
+#[cfg(any(test, not(windows)))]
+use std::fs;
 
 #[cfg(windows)]
 pub(super) mod profile;
@@ -12,6 +16,7 @@ pub(super) mod profile;
 pub(super) enum DirectoryName<'a> {
     #[cfg(windows)]
     Wide(&'a [u16]),
+    #[cfg(any(test, not(windows)))]
     Os(&'a OsStr),
 }
 
@@ -27,13 +32,16 @@ pub(super) struct LocalDirectory(Directory);
 enum Directory {
     #[cfg(windows)]
     Native(windows_directory::NativeDirectory),
+    #[cfg(any(test, not(windows)))]
     Standard(Box<fs::ReadDir>),
 }
 
+#[cfg(any(test, not(windows)))]
 pub(super) fn read(path: &Path) -> io::Result<LocalDirectory> {
     open(path, false)
 }
 
+#[cfg(any(test, not(windows)))]
 pub(super) fn read_identified(path: &Path) -> io::Result<LocalDirectory> {
     open(path, true)
 }
@@ -52,19 +60,22 @@ pub(super) fn read_mft_candidate_identified(path: &Path) -> io::Result<LocalDire
 
 #[cfg(windows)]
 pub(super) use windows_directory::{MftScope, mft_scope_binding};
+#[cfg(all(windows, test))]
+pub(super) use windows_directory::{file_id, link_parents};
 #[cfg(windows)]
-pub(super) use windows_directory::{file_id, find_mft_candidate, link_parents, mft_scope_identity};
+pub(super) use windows_directory::{find_mft_candidate, mft_scope_identity};
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 pub(super) fn file_id(_: &Path) -> Option<u64> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 pub(super) fn link_parents(_: &Path, _: &Path, _: u64) -> Option<Vec<PathBuf>> {
     None
 }
 
+#[cfg(any(test, not(windows)))]
 fn open(path: &Path, with_ids: bool) -> io::Result<LocalDirectory> {
     #[cfg(windows)]
     if !windows_directory::standard_only() {
@@ -108,10 +119,11 @@ impl Iterator for LocalDirectory {
 impl LocalDirectory {
     #[cfg(windows)]
     pub(super) fn mft_candidate_directory_identity(&self) -> Option<(u64, u64)> {
-        let Directory::Native(directory) = &self.0 else {
-            return None;
-        };
-        directory.directory_identity()
+        match &self.0 {
+            Directory::Native(directory) => directory.directory_identity(),
+            #[cfg(test)]
+            Directory::Standard(_) => None,
+        }
     }
 
     pub(super) fn map_next<R>(
@@ -121,6 +133,7 @@ impl LocalDirectory {
         match &mut self.0 {
             #[cfg(windows)]
             Directory::Native(directory) => directory.map_next(|row, _| consume(row)),
+            #[cfg(any(test, not(windows)))]
             Directory::Standard(directory) => directory
                 .next()
                 .map(|item| item.and_then(|item| map_std_row(item, consume))),
@@ -131,6 +144,7 @@ impl LocalDirectory {
         match &mut self.0 {
             #[cfg(windows)]
             Directory::Native(directory) => directory.next_identified(),
+            #[cfg(any(test, not(windows)))]
             Directory::Standard(directory) => directory.next().map(|entry| {
                 entry
                     .and_then(|entry| Entry::from_dir_entry(&entry))
@@ -140,6 +154,7 @@ impl LocalDirectory {
     }
 }
 
+#[cfg(any(test, not(windows)))]
 fn map_std_row<R>(
     item: fs::DirEntry,
     consume: impl FnOnce(DirectoryRow<'_>) -> R,
@@ -232,7 +247,6 @@ impl ChildPaths {
 mod windows_directory {
     use std::{
         cell::RefCell,
-        collections::HashSet,
         ffi::{OsStr, OsString},
         fs::{File, OpenOptions},
         io,
@@ -242,7 +256,7 @@ mod windows_directory {
             fs::OpenOptionsExt,
             io::AsRawHandle,
         },
-        path::{Component, Path, PathBuf, Prefix},
+        path::Path,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -255,22 +269,37 @@ mod windows_directory {
     };
     use windows::{
         Win32::{
+            Foundation::{ERROR_NO_MORE_FILES, HANDLE},
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
+                FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileAttributeTagInfo,
+                FileFullDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo,
+                GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+            },
+        },
+        core::HRESULT,
+    };
+
+    #[cfg(test)]
+    use std::{
+        collections::HashSet,
+        path::{Component, PathBuf, Prefix},
+    };
+    #[cfg(test)]
+    use windows::{
+        Win32::{
             Foundation::{
                 ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF,
                 ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
-                ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, HANDLE,
+                ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION,
             },
             Storage::FileSystem::{
-                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TAG_INFO,
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-                FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-                FileAttributeTagInfo, FileFullDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo,
-                FindClose, FindFirstFileNameW, FindNextFileNameW, GetFileInformationByHandle,
-                GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
-                VOLUME_NAME_NONE,
+                BY_HANDLE_FILE_INFORMATION, FindClose, FindFirstFileNameW, FindNextFileNameW,
+                GetFileInformationByHandle, VOLUME_NAME_NONE,
             },
         },
-        core::{HRESULT, PCWSTR, PWSTR},
+        core::{PCWSTR, PWSTR},
     };
 
     use super::{ChildPaths, DirectoryName, DirectoryRow, invalid_directory, profile};
@@ -279,10 +308,12 @@ mod windows_directory {
     const HEADER_SIZE: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
     const BUFFER_SIZE: usize = 64 * 1024;
     const NAME_SURROGATE: u32 = 0x2000_0000;
+    #[cfg(test)]
     const MAX_LINKS: usize = 1_024;
     const PATH_BUFFER_UNITS: usize = 32_768;
     const BACKSLASH: u16 = b'\\' as u16;
 
+    #[cfg(test)]
     pub(in crate::search) fn file_id(path: &Path) -> Option<u64> {
         file_identity(&open_without_follow(path)?).map(|(_, id)| id)
     }
@@ -306,6 +337,7 @@ mod windows_directory {
             let entry = directory.map_next(|row, root| {
                 let name_matches = match &row.name {
                     DirectoryName::Wide(units) => *units == wide_name.as_slice(),
+                    #[cfg(test)]
                     DirectoryName::Os(value) => *value == name,
                 };
                 (name_matches && identity.is_none_or(|(_, id)| row.file_id == Some(id)))
@@ -318,6 +350,7 @@ mod windows_directory {
         None
     }
 
+    #[cfg(test)]
     fn open_without_follow(path: &Path) -> Option<File> {
         let (_, flags) = enumeration_options();
         OpenOptions::new()
@@ -349,12 +382,14 @@ mod windows_directory {
     }
 
     #[derive(PartialEq, Eq)]
+    #[cfg(test)]
     struct LinkInfo {
         volume: u64,
         id: u64,
         count: usize,
     }
 
+    #[cfg(test)]
     fn link_info(file: &File) -> Option<LinkInfo> {
         let (volume, id) = file_identity(file)?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -366,8 +401,10 @@ mod windows_directory {
         .then_some(LinkInfo { volume, id, count })
     }
 
+    #[cfg(test)]
     struct LinkSearch(HANDLE);
 
+    #[cfg(test)]
     impl Drop for LinkSearch {
         fn drop(&mut self) {
             // Only a successful FindFirstFileNameW creates this search handle.
@@ -375,6 +412,7 @@ mod windows_directory {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::search) fn link_parents(
         scope: &Path,
         known_path: &Path,
@@ -484,6 +522,7 @@ mod windows_directory {
         Some(parents)
     }
 
+    #[cfg(test)]
     fn absolute_disk(path: &Path) -> Option<u8> {
         let mut components = path.components();
         let Component::Prefix(prefix) = components.next()? else {
@@ -497,6 +536,7 @@ mod windows_directory {
         .then_some(drive)
     }
 
+    #[cfg(test)]
     fn matches_volume_path(file: &File, root: &Path, path: &Path, buffer: &mut [u16]) -> bool {
         // VOLUME_NAME_NONE provides the actual volume-relative name, independent of its mount.
         let length = unsafe {
@@ -507,6 +547,7 @@ mod windows_directory {
             && volume_member(root, &buffer[..length]).as_deref() == Some(path)
     }
 
+    #[cfg(test)]
     fn volume_member(root: &Path, name: &[u16]) -> Option<PathBuf> {
         let relative = name.strip_prefix(&[BACKSLASH])?;
         if relative.is_empty() {
@@ -523,6 +564,7 @@ mod windows_directory {
         valid.then(|| root.join(OsString::from_wide(relative)))
     }
 
+    #[cfg(test)]
     fn possibly_within_scope(path: &Path, scope: &Path) -> bool {
         let mut path = path.components();
         scope.components().all(|part| {
@@ -577,6 +619,7 @@ mod windows_directory {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn standard_only() -> bool {
         #[cfg(test)]
         {
@@ -614,6 +657,7 @@ mod windows_directory {
         (BUFFER_SIZE, OPEN_FLAGS)
     }
 
+    #[cfg(test)]
     pub(super) fn can_retry_with_std(error: &io::Error) -> bool {
         error.raw_os_error().is_some_and(|code| {
             [
@@ -640,10 +684,12 @@ mod windows_directory {
     }
 
     impl NativeDirectory {
+        #[cfg(test)]
         pub(super) fn open(path: &Path) -> io::Result<Self> {
             Self::open_with_ids(path, false)
         }
 
+        #[cfg(test)]
         pub(super) fn open_with_ids(path: &Path, with_ids: bool) -> io::Result<Self> {
             Self::open_path(path, with_ids, false)
         }
@@ -1012,6 +1058,7 @@ mod windows_directory {
     fn into_identified_entry(row: DirectoryRow<'_>, root: &ChildPaths) -> (Entry, Option<u64>) {
         let name = match row.name {
             DirectoryName::Wide(name) => OsString::from_wide(name),
+            #[cfg(test)]
             DirectoryName::Os(name) => name.to_owned(),
         };
         let entry = Entry {

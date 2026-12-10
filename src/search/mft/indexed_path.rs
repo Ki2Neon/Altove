@@ -13,7 +13,7 @@ use crate::search::{
     tree_folder, visible_tree_entry,
 };
 
-const MAX_BRANCHES: usize = 128;
+pub(super) const MAX_BRANCHES: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Branches(BTreeMap<PathBuf, (u64, Vec<usize>)>);

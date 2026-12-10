@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Binary,
+    [string] $BaselineBinary,
     [string] $Fixture,
     [string] $SeedDatabase,
     [string] $OutputRoot = 'target/parallel-search',
@@ -25,6 +26,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The private desktop benchmark needs Windows.' }
+if ($BaselineBinary -and !$CompareMftPostings) {
+    throw 'Use -BaselineBinary with -CompareMftPostings.'
+}
 if ($CompareMftPostings) {
     if ($CompareMftPrepared -or $MftReplay) { throw 'Choose either the production postings or the experimental prepared MFT path.' }
     $CompareMft = $true
@@ -104,6 +108,7 @@ if (!$CompareMft) {
     }
 }
 $original = Get-FileHash -LiteralPath $Binary
+$baseline = if ($BaselineBinary) { Get-FileHash -LiteralPath $BaselineBinary } else { $original }
 $seed = if ($SeedDatabase) { Get-FileHash -LiteralPath $SeedDatabase }
 $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
 if ($CompareMft -and [IO.Path]::GetPathRoot($outputPath) -ne $scope) {
@@ -179,8 +184,18 @@ if ($CompareMft) {
 $pinned = Join-Path $run.FullName 'altove-benchmark.exe'
 Copy-Item -LiteralPath $original.Path -Destination $pinned
 if ((Get-FileHash -LiteralPath $pinned).Hash -cne $original.Hash) { throw 'The pinned benchmark copy differs.' }
+$pinnedBaseline = $pinned
+if ($BaselineBinary) {
+    $pinnedBaseline = Join-Path $run.FullName 'altove-baseline.exe'
+    Copy-Item -LiteralPath $baseline.Path -Destination $pinnedBaseline
+    if ((Get-FileHash -LiteralPath $pinnedBaseline).Hash -cne $baseline.Hash) {
+        throw 'The pinned baseline copy differs.'
+    }
+}
 
 function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
+    $trialBinary = if ($Mode -eq 'baseline') { $pinnedBaseline } else { $pinned }
+    $trialHash = if ($Mode -eq 'baseline') { $baseline.Hash } else { $original.Hash }
     $case = if ($GroupedRestart) { 'grouped' } else { $CaseOrder[0] }
     $trial = $run.CreateSubdirectory(('{0:d2}-{1}-{2}' -f $Pair, $case, $Mode))
     $profile = $trial.CreateSubdirectory('local')
@@ -243,7 +258,7 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
     else { $start.Environment['ALTOVE_TEST_PARALLEL_SEARCH'] = $Mode }
     foreach ($argument in @(
         '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $caseRunner,
-        '-Scenario', 'ParallelSearchRender', '-Binary', $pinned, '-Directory', $artifacts.FullName,
+        '-Scenario', 'ParallelSearchRender', '-Binary', $trialBinary, '-Directory', $artifacts.FullName,
         '-SearchProfile', $profile.FullName, '-SearchDiskIndexGiB', [string]$diskIndexGiB
     )) { $start.ArgumentList.Add($argument) }
 
@@ -272,7 +287,7 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
             continue
         }
         $timing = Get-Content -LiteralPath $timingPath -Raw | ConvertFrom-Json -AsHashtable
-        if ($timing.binary_sha256 -cne $original.Hash -or $timing.scope -cne $scope -or
+        if ($timing.binary_sha256 -cne $trialHash -or $timing.scope -cne $scope -or
             $timing.Id -cne $query.Id -or $timing.Mode -cne $settings.Mode -or $timing.Seeded -ne [bool]$seed -or
             [bool]$timing.grouped_restart -ne [bool]$GroupedRestart -or
             ($Phases -contains 'restart' -and !$timing.watcher_pids.Count)) {
@@ -287,7 +302,9 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
         if ($CompareMft) {
             $stored = Get-Content -LiteralPath (Join-Path $profile.FullName 'Altove/settings.json') -Raw |
                 ConvertFrom-Json -AsHashtable
-            if ($stored.search_backend -cne $settings.SearchBackend -or $stored.search_index_disk_gib -ne $diskIndexGiB -or
+            $requiresLegacyBackendSetting = !$CompareMftPostings -or !$BaselineBinary -or $Mode -eq 'baseline'
+            if (($requiresLegacyBackendSetting -and $stored.search_backend -cne $settings.SearchBackend) -or
+                $stored.search_index_disk_gib -ne $diskIndexGiB -or
                 ($diskIndexGiB -eq 0 -and (Test-Path -LiteralPath (Join-Path $cache.FullName 'names-v2.redb')))) {
                 $problems.Add("The configured backend or disk index setting was not verified; see $timingPath.")
                 continue
@@ -402,7 +419,9 @@ function Measure-Trial([int] $Pair, [string] $Mode, [string[]] $CaseOrder) {
             }
             if ($CompareMftFinal -and $Mode -eq 'mft') {
                 $sample.mft_final_route = if ($CompareMftPostings) {
-                    if ($null -eq $sample.posting_ms) { 'directory_fallback' }
+                    if ($null -eq $sample.posting_ms) {
+                        if ($BaselineBinary) { 'posting_unavailable' } else { 'directory_fallback' }
+                    }
                     elseif ($sample.phase -eq 'restart' -and !$sample.posting_reopened) { 'mft_rebuilt' }
                     else { 'mft_postings' }
                 } else { $mftFinalRoute }
@@ -572,6 +591,7 @@ if ($CompareMft) { $result.compare_mft = $true }
 if ($CompareMftFinal) { $result.compare_mft_final = $true }
 if ($CompareMftPrepared) { $result.compare_mft_prepared = $true }
 if ($CompareMftPostings) { $result.compare_mft_postings = $true }
+if ($BaselineBinary) { $result.baseline_binary = $baseline; $result.pinned_baseline_binary = $pinnedBaseline }
 if ($MftHardLink) { $result.mft_hardlink = $true }
 if ($MftMultiple) { $result.mft_multiple = $true }
 if ($MftReplay) { $result.mft_replay = $true }

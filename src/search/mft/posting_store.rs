@@ -100,6 +100,20 @@ impl Store {
         self.begin_segment(scope, directory_budget, lease, None)
     }
 
+    pub(super) fn clear(&self) -> io::Result<()> {
+        let _writer = self.writer_lease()?;
+        {
+            let _publish = self.publication.lock().map_err(other)?;
+            let transaction = self.database.begin_write().map_err(other)?;
+            transaction.delete_table(MANIFESTS).map_err(other)?;
+            transaction.delete_table(DELTAS).map_err(other)?;
+            transaction.open_table(MANIFESTS).map_err(other)?;
+            transaction.open_table(DELTAS).map_err(other)?;
+            transaction.commit().map_err(other)?;
+        }
+        self.collect_orphans()
+    }
+
     /// Replaces the cumulative sparse overlay for a base, whose identity and
     /// latest committed head the caller observed before applying changes.
     pub(super) fn begin_delta(
